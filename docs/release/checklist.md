@@ -1,8 +1,20 @@
 # 0.1.0 release checklist
 
-**For the publisher to run after review/merge.** These commands are not an
-authorization for automation to publish or submit. Preparation has not published
-packages, opened a release PR, or contacted either registry/catalog.
+**For the publisher to run after review/merge.** These commands are not
+authorization for automation to publish or submit. npm publication remains
+optional; registry/catalog contacts are tracked in `paseo-submission.md`.
+
+
+## Version identity
+
+The tag is the human-facing release label; the 40-character commit SHA is the
+install identity. Keep `paseo-plugin/package.json`, `hermes-plugin/plugin.yaml`
+and the Hermes catalog `version` on the same number.
+
+- Tag the exact reviewed runtime commit, not a docs-only or listing-media commit.
+- Use a lightweight tag matching the version, for example `0.1.0`, and push it.
+- Paseo and Hermes still pin the SHA; bump those pins through their review PRs.
+  `requires_hermes` is a Hermes compatibility floor, not a plugin version.
 
 ## 1. Select the reviewed release
 
