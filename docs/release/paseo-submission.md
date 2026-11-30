@@ -1,6 +1,6 @@
 # Paseo registry submission draft — Git source
 
-**Draft only.** Nothing has been pushed, published to npm, or submitted to `getpaseo/plugins`.
+**Status (2026-11-30):** The original submission was approved in `getpaseo/plugins` PR #3590 at pin `353ea920f588848f3a8866a250539fcc03716a88`. The Hermes catalog PR (#161061) is still awaiting review. This file keeps the original submission notes; the current action is the listing thumbnail update below.
 
 Submit through the official template so the issue receives the `submission` label:
 `https://github.com/getpaseo/plugins/issues/new?template=submit-plugin.yml`
@@ -29,6 +29,15 @@ Replace the placeholder with the final reviewed SHA and verify public HTTP 200 /
 
 The images were refreshed from an isolated Paseo 0.18.1 sandbox using synthetic workspaces, actor IDs, and messages. The first shows the current four-button header beside the matching chat and outline; the second shows a hidden message, its original preview, and the Unhide control. `paseo-plugin.json` keeps `"media": []` intentionally; image URLs belong in the submission/review PR.
 
+## Card thumbnail update (2026-11-30)
+
+The plugin `icon` stays the simple, legible glyph at `paseo-plugin/assets/icon.png`; no manifest change is needed. The detailed 512×512 artwork is added as `docs/media/07-session-navigator-icon.png` and becomes the first listing media URL so it renders as the card thumbnail, while the existing interface screenshots remain behind it for the visual-plugin requirement.
+
+- Public URL after push: `https://raw.githubusercontent.com/pureliture/session-navigation/<UPDATE_SHA>/docs/media/07-session-navigator-icon.png`
+- Replace `<UPDATE_SHA>` with the 40-character commit that contains this file, verify HTTP 200 and `image/png`, then ask the registry reviewer to put this URL first in `listing.media` for `plugins/pureliture/session-navigation.json`.
+- Keeping the artwork out of the `icon` field preserves 32px/64px legibility. The Git source pin may stay at `353ea920…` because the reviewer can add public media URLs without a new plugin release.
+- Hermes catalog entry installs only `hermes-plugin/` and has no icon reference, so PR #161061 needs no change.
+
 ## Distribution, runtime and data access
 
 - Runtime manifest ID remains `paseo-plugin` to preserve installed state; it is independent of the requested registry ID.
@@ -50,10 +59,8 @@ The images were refreshed from an isolated Paseo 0.18.1 sandbox using synthetic 
 - Local SQLite state only; reversible hide/summarize; no telemetry or credential-file access.
 ```
 
-## Blockers before submission
+## Remaining actions
 
-1. Current UI images are captured and committed locally. After the release candidate is merged and pushed to `origin/main`, replace the SHA placeholder and re-check image URLs.
-2. No external `getpaseo/plugins` issue or PR has been opened.
+1. Paseo listing thumbnail: push this branch, fill `<UPDATE_SHA>` in the card thumbnail section, verify the URL, and ask the registry reviewer to put it first in `listing.media`. The source pin stays at `353ea920…`.
+2. Hermes catalog PR #161061 remains open and unreviewed; this icon change does not affect it.
 3. npm publication remains optional and unauthenticated (`npm whoami` was previously 401); no publish was attempted.
-
-After the final SHA is known, replace `<FILL_AFTER_MERGE>` in Source, both image URLs and the reviewer comment, then verify each image URL with `curl -sSI`.
