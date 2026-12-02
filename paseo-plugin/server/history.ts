@@ -23,6 +23,7 @@ import type { Item } from "../../packages/core/src/index.ts";
 import { loadHermesTimeline } from "./hermesHistory.ts";
 import { HistoryTooLargeError, MAX_HISTORY_BYTES, MAX_HISTORY_ROWS } from "./historyLimits.ts";
 import { ompInvocationArgs, toolResultText } from "../../packages/omp/src/context.ts";
+import { recordServerPerf, sanitizeErrorCode } from "./diagnostics.ts";
 
 export type Message = Record<string, any>;
 export type History = {
@@ -73,6 +74,31 @@ export interface MeasuredTokenSummary {
   externalContext?: { used_tokens: number; max_tokens: number | null; source: string };
 }
 
+export interface TokenSummaryState {
+  segments: MeasuredTokenSegment[];
+  alwaysIncomplete: string[];
+  hasAnchors: boolean;
+  previousIndex?: number;
+  previousTokens?: number;
+  previousTimestamp?: number;
+  segWeightTotal: number;
+  segHasUnknown: boolean;
+  segHasBoundary: boolean;
+  segKeyWeights: Array<[string, number]>;
+  segAllKeys: string[];
+  lastUsage?: MeasuredTokenSummary["lastUsage"];
+}
+
+export interface OmpPendingCall {
+  id: string;
+  name: string;
+  index: number;
+  callLineOffset: number;
+  callLineLength: number;
+  invocationDigest?: string;
+  hasManageableArgs: boolean;
+}
+
 export interface OmpTimelineSlot {
   item_id: string;
   tool_call_id: string;
@@ -103,6 +129,12 @@ export interface OmpTimelineIndex {
   summary: MeasuredTokenSummary;
   chunkAuthoritative: boolean;
   recordsCapped: boolean;
+  indexedBytes: number;
+  messageCount: number;
+  pendingCalls: OmpPendingCall[];
+  knownCallIds: string[];
+  duplicateCallIds: string[];
+  summaryState: TokenSummaryState;
   estimatedBytes: number;
 }
 
@@ -183,7 +215,12 @@ function setTimelineCache(cacheKey: string, entry: CachedTimelineEntry): void {
   }
 }
 
-function estimateIndexBytes(slots: readonly OmpTimelineSlot[], summary: MeasuredTokenSummary): number {
+function estimateIndexBytes(
+  slots: readonly OmpTimelineSlot[],
+  summary: MeasuredTokenSummary,
+  callIdCount = 0,
+  pendingCount = 0,
+): number {
   let total = 512;
   for (const slot of slots) {
     total += 220 + estimateStringBytes(slot.item_id) + estimateStringBytes(slot.summary_line);
@@ -192,6 +229,8 @@ function estimateIndexBytes(slots: readonly OmpTimelineSlot[], summary: Measured
     total += 96 + seg.weights.length * 64 + seg.keys.length * 48;
   }
   total += summary.alwaysIncomplete.length * 48;
+  total += callIdCount * 48;
+  total += pendingCount * 120;
   return total;
 }
 
@@ -251,7 +290,7 @@ export function cloneTimeline(timeline: Timeline): Timeline {
 
 function forEachJsonlLine(
   filename: string,
-  onLine: (line: string, offset: number, byteLength: number) => void,
+  onLine: (line: string, offset: number, byteLength: number, terminated: boolean) => void,
   startByte = 0,
 ): { ino: number; size: number; mtimeMs: number; ctimeMs: number } {
   const fd = openSync(filename, "r");
@@ -294,14 +333,14 @@ function forEachJsonlLine(
           pending = [];
           pendingBytes = 0;
         }
-        onLine(line, lineStart, lineLen);
+        onLine(line, lineStart, lineLen, true);
         lineStart += lineLen + 1;
         cursor = nlIdx + 1;
       }
     }
     if (pendingBytes > 0) {
       const line = Buffer.concat(pending, pendingBytes).toString("utf8");
-      onLine(line, lineStart, pendingBytes);
+      onLine(line, lineStart, pendingBytes, false);
     }
     return {
       ino: Number(stat.ino),
@@ -777,13 +816,79 @@ class StreamingTokenSummaryBuilder {
       lastUsage: this.lastUsage,
     };
   }
+
+  snapshot(): TokenSummaryState {
+    return {
+      segments: this.segments.map((segment) => ({
+        ...segment,
+        weights: segment.weights.map(([key, weight]) => [key, weight] as [string, number]),
+        keys: [...segment.keys],
+      })),
+      alwaysIncomplete: [...this.alwaysIncomplete],
+      hasAnchors: this.hasAnchors,
+      previousIndex: this.previousIndex,
+      previousTokens: this.previousTokens,
+      previousTimestamp: this.previousTimestamp,
+      segWeightTotal: this.segWeightTotal,
+      segHasUnknown: this.segHasUnknown,
+      segHasBoundary: this.segHasBoundary,
+      segKeyWeights: [...this.segKeyWeights.entries()],
+      segAllKeys: [...this.segAllKeys],
+      lastUsage: this.lastUsage,
+    };
+  }
+
+  static fromState(state: TokenSummaryState): StreamingTokenSummaryBuilder {
+    const builder = new StreamingTokenSummaryBuilder();
+    builder.segments.push(
+      ...state.segments.map((segment) => ({
+        ...segment,
+        weights: segment.weights.map(([key, weight]) => [key, weight] as [string, number]),
+        keys: [...segment.keys],
+      })),
+    );
+    for (const key of state.alwaysIncomplete) builder.alwaysIncomplete.add(key);
+    builder.hasAnchors = state.hasAnchors;
+    builder.previousIndex = state.previousIndex;
+    builder.previousTokens = state.previousTokens;
+    builder.previousTimestamp = state.previousTimestamp;
+    builder.segWeightTotal = state.segWeightTotal;
+    builder.segHasUnknown = state.segHasUnknown;
+    builder.segHasBoundary = state.segHasBoundary;
+    for (const [key, weight] of state.segKeyWeights) builder.segKeyWeights.set(key, weight);
+    for (const key of state.segAllKeys) builder.segAllKeys.add(key);
+    builder.lastUsage = state.lastUsage;
+    return builder;
+  }
 }
+
+type OmpIndexAppendSeed = {
+  messageIndexBase: number;
+  pendingCalls: readonly OmpPendingCall[];
+  knownCallIds: readonly string[];
+  duplicateCallIds: readonly string[];
+  summaryState: TokenSummaryState;
+  acceptedBytes: number;
+  acceptedCount: number;
+  recordsCapped: boolean;
+};
 
 type BuildOmpIndexResult = {
   slots: OmpTimelineSlot[];
   summary: MeasuredTokenSummary;
   recordsCapped: boolean;
   messageCount: number;
+  indexedBytes: number;
+  pendingCalls: OmpPendingCall[];
+  knownCallIds: string[];
+  duplicateCallIds: string[];
+  summaryState: TokenSummaryState;
+  restartRequired: boolean;
+};
+type OmpIndexBuildPass = {
+  result: BuildOmpIndexResult;
+  stat: { ino: number; size: number; mtimeMs: number; ctimeMs: number };
+  chunkStartOffset: number;
 };
 
 function buildOmpIndexFromByteOffset(
@@ -791,11 +896,8 @@ function buildOmpIndexFromByteOffset(
   scope: string,
   startByte: number,
   requireBoundaryScan: boolean,
-): {
-  result: BuildOmpIndexResult;
-  stat: { ino: number; size: number; mtimeMs: number; ctimeMs: number };
-  chunkStartOffset: number;
-} {
+  append?: OmpIndexAppendSeed,
+): OmpIndexBuildPass {
   type CallEntry = {
     name: string;
     index: number;
@@ -813,21 +915,43 @@ function buildOmpIndexFromByteOffset(
   };
 
   const calls = new Map<string, CallEntry>();
-  const duplicate = new Set<string>();
+  for (const pending of append?.pendingCalls ?? []) {
+    calls.set(pending.id, {
+      name: pending.name,
+      index: pending.index,
+      callLineOffset: pending.callLineOffset,
+      callLineLength: pending.callLineLength,
+      invocationDigest: pending.invocationDigest,
+      hasManageableArgs: pending.hasManageableArgs,
+    });
+  }
+  const duplicate = new Set<string>(append?.duplicateCallIds);
+  const knownCallIds = new Set<string>(append?.knownCallIds);
   const results = new Map<string, number>();
   const messageIndexById = new Map<string, number>();
   const entryIndexById = new Map<string, number>();
   const compactionClaims: Array<string | undefined> = [];
   const messageOffsets: number[] = [];
 
-  const tokenBuilder = new StreamingTokenSummaryBuilder();
+  const tokenBuilder = append
+    ? StreamingTokenSummaryBuilder.fromState(append.summaryState)
+    : new StreamingTokenSummaryBuilder();
   const slots: OmpTimelineSlot[] = [];
   const toolCandidates: ToolCandidate[] = [];
-  let msgIndex = 0;
+  let msgIndex = append?.messageIndexBase ?? 0;
+  let restartRequired = false;
+  let lastLineOffset = startByte;
+  let lastLineLength = 0;
+  let lastLineParsed = false;
+  let lastLineTerminated = false;
 
   const stat = forEachJsonlLine(
     filename,
-    (line, offset, byteLength) => {
+    (line, offset, byteLength, terminated) => {
+      lastLineOffset = offset;
+      lastLineLength = byteLength;
+      lastLineParsed = false;
+      lastLineTerminated = terminated;
       let data: Message;
       try {
         data = JSON.parse(line);
@@ -835,6 +959,7 @@ function buildOmpIndexFromByteOffset(
         return;
       }
       if (!data || typeof data !== "object") return;
+      lastLineParsed = true;
 
       let message: Message | undefined;
       if (
@@ -851,6 +976,10 @@ function buildOmpIndexFromByteOffset(
           entryIndexById.set(data.id, msgIndex);
         }
         if (["compaction", "branch_summary", "reset_boundary"].includes(data.type)) {
+          if (append) {
+            restartRequired = true;
+            return;
+          }
           tokenBuilder.onBoundary();
           if (requireBoundaryScan && data.type === "compaction") {
             compactionClaims.push(
@@ -890,6 +1019,9 @@ function buildOmpIndexFromByteOffset(
           }
           if (calls.has(block.id)) {
             duplicate.add(block.id);
+          } else if (append && knownCallIds.has(block.id)) {
+            restartRequired = true;
+            duplicate.add(block.id);
           } else {
             const arguments_ = block.arguments;
             let digest: string | undefined;
@@ -917,9 +1049,18 @@ function buildOmpIndexFromByteOffset(
               invocationDigest: digest,
               hasManageableArgs,
             });
+            knownCallIds.add(block.id);
           }
         }
       } else if (message.role === "toolResult") {
+        if (
+          append &&
+          typeof message.toolCallId === "string" &&
+          !calls.has(message.toolCallId) &&
+          knownCallIds.has(message.toolCallId)
+        ) {
+          restartRequired = true;
+        }
         results.set(
           message.toolCallId,
           (results.get(message.toolCallId) ?? 0) + 1,
@@ -1019,6 +1160,12 @@ function buildOmpIndexFromByteOffset(
           summary: { segments: [], alwaysIncomplete: [], hasAnchors: false },
           recordsCapped: false,
           messageCount: 0,
+          indexedBytes: stat.size,
+          pendingCalls: [],
+          knownCallIds: [],
+          duplicateCallIds: [],
+          summaryState: tokenBuilder.snapshot(),
+          restartRequired: false,
         },
         stat,
         chunkStartOffset: messageOffsets[chunkStart],
@@ -1031,6 +1178,12 @@ function buildOmpIndexFromByteOffset(
           summary: { segments: [], alwaysIncomplete: [], hasAnchors: false },
           recordsCapped: false,
           messageCount: 0,
+          indexedBytes: stat.size,
+          pendingCalls: [],
+          knownCallIds: [],
+          duplicateCallIds: [],
+          summaryState: tokenBuilder.snapshot(),
+          restartRequired: false,
         },
         stat,
         chunkStartOffset: stat.size,
@@ -1045,9 +1198,12 @@ function buildOmpIndexFromByteOffset(
   }
 
   // Finalize manageable records from newest to oldest, matching loadTimeline().
-  let totalBytes = 0;
-  let recordCount = 0;
-  let recordsCapped = false;
+  let totalBytes = append?.acceptedBytes ?? 0;
+  let recordCount = append?.acceptedCount ?? 0;
+  let recordsCapped = append?.recordsCapped ?? false;
+  if (append && recordsCapped && toolCandidates.length > 0) {
+    restartRequired = true;
+  }
   const acceptedCallIds = new Set<string>();
   for (let i = toolCandidates.length - 1; i >= 0; i--) {
     const candidate = toolCandidates[i];
@@ -1072,17 +1228,34 @@ function buildOmpIndexFromByteOffset(
       );
       slot.manageable = true;
       slot.source = "unrecorded";
+    } else if (append) {
+      restartRequired = true;
     } else {
       recordsCapped = true;
     }
   }
 
+  const summary = tokenBuilder.finalize();
+  const indexedBytes =
+    lastLineLength === 0
+      ? stat.size
+      : lastLineTerminated || lastLineParsed
+        ? stat.size
+        : lastLineOffset;
   return {
     result: {
       slots,
-      summary: tokenBuilder.finalize(),
+      summary,
       recordsCapped,
       messageCount: msgIndex,
+      indexedBytes,
+      pendingCalls: [...calls.entries()]
+        .filter(([id]) => (results.get(id) ?? 0) === 0)
+        .map(([id, entry]) => ({ id, ...entry })),
+      knownCallIds: [...knownCallIds],
+      duplicateCallIds: [...duplicate],
+      summaryState: tokenBuilder.snapshot(),
+      restartRequired,
     },
     stat,
     chunkStartOffset: 0,
@@ -1090,6 +1263,7 @@ function buildOmpIndexFromByteOffset(
 }
 
 export function loadOmpTimelineIndex(home: string, scope: string): OmpTimelineIndex | null {
+  const started = performance.now();
   const [adapter, , session] = scope.split(":");
   const filename = ["omp", "pi"].includes(adapter) ? findSession(home, session) : undefined;
   if (!filename) return null;
@@ -1102,6 +1276,15 @@ export function loadOmpTimelineIndex(home: string, scope: string): OmpTimelineIn
     return null;
   }
   if (stat.size > MAX_HISTORY_BYTES) {
+    recordServerPerf({
+      op: "omp_timeline_index",
+      duration_ms: performance.now() - started,
+      ok: false,
+      error_code: "history_too_large",
+      adapter: "omp",
+      lane: "read",
+      byte_count: stat.size,
+    });
     throw new HistoryTooLargeError(
       `history file exceeds ${MAX_HISTORY_BYTES} bytes (${stat.size})`,
     );
@@ -1113,12 +1296,104 @@ export function loadOmpTimelineIndex(home: string, scope: string): OmpTimelineIn
   if (cached && cached.statKey === statKey) {
     ompIndexCache.delete(cacheKey);
     ompIndexCache.set(cacheKey, cached);
+    recordServerPerf({
+      op: "omp_timeline_index",
+      duration_ms: performance.now() - started,
+      ok: true,
+      adapter: "omp",
+      lane: "read",
+      cache_hit: true,
+      row_count: cached.slots.length,
+      byte_count: stat.size,
+      index_bytes: cached.estimatedBytes,
+    });
     return cached;
   }
 
-  let pass = buildOmpIndexFromByteOffset(absPath, scope, 0, true);
-  if (pass.chunkStartOffset > 0) {
-    pass = buildOmpIndexFromByteOffset(absPath, scope, pass.chunkStartOffset, false);
+  if (
+    cached &&
+    cached.ino === Number(stat.ino) &&
+    cached.chunkAuthoritative &&
+    stat.size > cached.indexedBytes
+  ) {
+    const accepted = cached.slots.filter((slot) => slot.manageable);
+    let appended: OmpIndexBuildPass | undefined;
+    try {
+      appended = buildOmpIndexFromByteOffset(absPath, scope, cached.indexedBytes, false, {
+        messageIndexBase: cached.messageCount,
+        pendingCalls: cached.pendingCalls,
+        knownCallIds: cached.knownCallIds,
+        duplicateCallIds: cached.duplicateCallIds,
+        summaryState: cached.summaryState,
+        acceptedBytes: accepted.reduce((sum, slot) => sum + slot.bytes_size, 0),
+        acceptedCount: accepted.length,
+        recordsCapped: cached.recordsCapped,
+      });
+    } catch {
+      appended = undefined;
+    }
+    if (appended && !appended.result.restartRequired) {
+      const slots = [...cached.slots, ...appended.result.slots];
+      const index: OmpTimelineIndex = {
+        absPath,
+        scope,
+        statKey: statIdentity(appended.stat),
+        ino: appended.stat.ino,
+        size: appended.stat.size,
+        mtimeMs: appended.stat.mtimeMs,
+        ctimeMs: appended.stat.ctimeMs,
+        slots,
+        summary: appended.result.summary,
+        chunkAuthoritative: cached.chunkAuthoritative,
+        recordsCapped: appended.result.recordsCapped,
+        indexedBytes: appended.result.indexedBytes,
+        messageCount: appended.result.messageCount,
+        pendingCalls: appended.result.pendingCalls,
+        knownCallIds: appended.result.knownCallIds,
+        duplicateCallIds: appended.result.duplicateCallIds,
+        summaryState: appended.result.summaryState,
+        estimatedBytes: estimateIndexBytes(
+          slots,
+          appended.result.summary,
+          appended.result.knownCallIds.length,
+          appended.result.pendingCalls.length,
+        ),
+      };
+      setOmpIndexCache(cacheKey, index);
+      recordServerPerf({
+        op: "omp_timeline_index",
+        duration_ms: performance.now() - started,
+        ok: true,
+        adapter: "omp",
+        lane: "read",
+        cache_hit: false,
+        index_mode: "append",
+        row_count: index.slots.length,
+        byte_count: index.size,
+        index_bytes: index.estimatedBytes,
+      });
+      return index;
+    }
+  }
+
+  let pass: OmpIndexBuildPass;
+  try {
+    pass = buildOmpIndexFromByteOffset(absPath, scope, 0, true);
+    if (pass.chunkStartOffset > 0) {
+      pass = buildOmpIndexFromByteOffset(absPath, scope, pass.chunkStartOffset, false);
+    }
+  } catch (error) {
+    recordServerPerf({
+      op: "omp_timeline_index",
+      duration_ms: performance.now() - started,
+      ok: false,
+      error_code: sanitizeErrorCode(error),
+      adapter: "omp",
+      lane: "read",
+      cache_hit: false,
+      byte_count: stat.size,
+    });
+    throw error;
   }
 
   const index: OmpTimelineIndex = {
@@ -1133,9 +1408,32 @@ export function loadOmpTimelineIndex(home: string, scope: string): OmpTimelineIn
     summary: pass.result.summary,
     chunkAuthoritative: true,
     recordsCapped: pass.result.recordsCapped,
-    estimatedBytes: estimateIndexBytes(pass.result.slots, pass.result.summary),
+    indexedBytes: pass.result.indexedBytes,
+    messageCount: pass.result.messageCount,
+    pendingCalls: pass.result.pendingCalls,
+    knownCallIds: pass.result.knownCallIds,
+    duplicateCallIds: pass.result.duplicateCallIds,
+    summaryState: pass.result.summaryState,
+    estimatedBytes: estimateIndexBytes(
+      pass.result.slots,
+      pass.result.summary,
+      pass.result.knownCallIds.length,
+      pass.result.pendingCalls.length,
+    ),
   };
   setOmpIndexCache(cacheKey, index);
+  recordServerPerf({
+    op: "omp_timeline_index",
+    duration_ms: performance.now() - started,
+    ok: true,
+    adapter: "omp",
+    lane: "read",
+    cache_hit: false,
+    index_mode: "full",
+    row_count: index.slots.length,
+    byte_count: index.size,
+    index_bytes: index.estimatedBytes,
+  });
   return index;
 }
 

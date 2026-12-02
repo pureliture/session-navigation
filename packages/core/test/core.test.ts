@@ -125,7 +125,13 @@ test("schema 1 is adopted in place and protocol refusal preserves rows", () =>
     const adopted = new Store(makeDriver(path));
     assert.equal(
       adopted.driver.get("SELECT value FROM meta WHERE key='schema_version'")!.value,
-      "2",
+      "3",
+    );
+    assert.ok(
+      adopted.driver.get(
+        "SELECT name FROM sqlite_master WHERE type='index' AND name=?",
+        ["idx_items_scope_created_item"],
+      ),
     );
     assert.equal(adopted.driver.get("SELECT total_tokens FROM calls")!.total_tokens, 42);
     adopted.close();
@@ -148,6 +154,28 @@ test("schema 1 is adopted in place and protocol refusal preserves rows", () =>
         error instanceof EngineError && error.code === "engine_protocol_incompatible",
     );
   }));
+
+test("schema 2 migration installs the scoped items ordering index", () =>
+  database((store, path) => {
+    store.driver.exec("DROP INDEX IF EXISTS idx_items_scope_created_item");
+    store.driver.run("UPDATE meta SET value='2' WHERE key='schema_version'");
+    const adopted = new Store(makeDriver(path));
+    try {
+      assert.equal(
+        adopted.driver.get("SELECT value FROM meta WHERE key='schema_version'")!.value,
+        "3",
+      );
+      assert.ok(
+        adopted.driver.get(
+          "SELECT name FROM sqlite_master WHERE type='index' AND name=?",
+          ["idx_items_scope_created_item"],
+        ),
+      );
+    } finally {
+      adopted.close();
+    }
+  }));
+
 test("fresh bootstrap is atomic on DDL failure", () => {
   const directory = mkdtempSync(join(tmpdir(), "navigation-schema-"));
   const path = join(directory, "s.db");

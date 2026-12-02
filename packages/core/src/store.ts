@@ -179,7 +179,7 @@ export class Store {
     if (
       (metadata.engine_protocol_version !== undefined &&
         metadata.engine_protocol_version !== String(engineProtocol)) ||
-      (metadata.schema_version !== undefined && !["1", "2"].includes(metadata.schema_version))
+      (metadata.schema_version !== undefined && !["1", "2", "3"].includes(metadata.schema_version))
     ) {
       throw new EngineError("engine_protocol_incompatible");
     }

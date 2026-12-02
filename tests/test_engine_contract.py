@@ -24,17 +24,45 @@ def test_adopts_v1_in_place(tmp_path):
     path = tmp_path / "legacy.db"
     conn = sqlite3.connect(path)
     for sql in db._SCHEMA_SQL.split(";"):
-        if sql.strip() and "adapter_" not in sql:
+        if sql.strip() and "adapter_" not in sql and "idx_items_scope_created_item" not in sql:
             conn.execute(sql)
     conn.execute("INSERT INTO meta VALUES ('schema_version','1')")
     conn.execute("INSERT INTO calls(scope_key,call_key,total_tokens) VALUES ('old','call',42)")
     conn.commit()
     conn.close()
     conn = db.open_db(path)
-    assert dict(conn.execute("SELECT key,value FROM meta")) == {"schema_version": "2", "engine_protocol_version": "1"}
+    assert dict(conn.execute("SELECT key,value FROM meta")) == {"schema_version": "3", "engine_protocol_version": "1"}
+    assert conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+        ("idx_items_scope_created_item",),
+    ).fetchone()
     assert conn.execute("SELECT total_tokens FROM calls").fetchone()[0] == 42
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
     conn.close()
+
+def test_schema_v2_migration_adds_items_order_index_in_place(tmp_path):
+    path = tmp_path / "schema-v2.db"
+    conn = db.open_db(path)
+    conn.execute(
+        "INSERT INTO items(scope_key,item_id,invocation_digest,created_at) VALUES (?,?,?,?)",
+        ("scope", "item", "digest", 10.0),
+    )
+    conn.execute("DROP INDEX IF EXISTS idx_items_scope_created_item")
+    conn.execute("UPDATE meta SET value='2' WHERE key='schema_version'")
+    conn.commit()
+    conn.close()
+
+    conn = db.open_db(path)
+    assert dict(conn.execute("SELECT key,value FROM meta"))["schema_version"] == "3"
+    assert conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+        ("idx_items_scope_created_item",),
+    ).fetchone()
+    assert conn.execute(
+        "SELECT item_id FROM items WHERE scope_key='scope'"
+    ).fetchone()[0] == "item"
+    conn.close()
+
 
 
 def test_migration_rollback_is_atomic(tmp_path, monkeypatch):

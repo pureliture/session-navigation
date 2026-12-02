@@ -14,6 +14,7 @@ import {
 import { cloneTimeline, formatToolSummary, preview, summaryLine, type History, type Message, type Timeline } from "./history.ts";
 import { HistoryTooLargeError, MAX_HISTORY_ROWS } from "./historyLimits.ts";
 import { summaryDedupeKey } from "../shared/summaryDedupe.ts";
+import { recordServerPerf, sanitizeErrorCode } from "./diagnostics.ts";
 
 export type HermesExtendedRecord = RecordInput & { options_omitted?: boolean };
 
@@ -57,6 +58,26 @@ export interface HermesScopeResolution {
   profileMismatch: boolean;
 }
 
+export interface HermesPrefixStats {
+  rows: number;
+  active: number;
+  compacted: number;
+  contentLength: number;
+  apiLength: number;
+  callsLength: number;
+  codexLength: number;
+}
+
+export interface HermesPendingCall {
+  id: string;
+  name: string;
+  rowOrdinal: number;
+  assistantRowId: number;
+  filteredDigest?: string;
+  optionsOmitted?: boolean;
+  manageableCall: boolean;
+}
+
 export interface HermesTimelineIndex {
   requestedScope: string;
   effectiveScope: string;
@@ -64,8 +85,21 @@ export interface HermesTimelineIndex {
   dbProfile: string;
   profileMismatch: boolean;
   snapshot: string;
+  builtAt: number;
   apiMode: string;
   usedTokens?: number;
+  targetSessionId: string;
+  candidatePaths: string[];
+  maxRowId: number;
+  lastSummaryId: number | null;
+  prefixStats: HermesPrefixStats;
+  msgPos: number;
+  rowOrdinal: number;
+  pendingCalls: HermesPendingCall[];
+  knownCallIds: string[];
+  duplicateCallIds: string[];
+  canonicalSummaryKey: string | null;
+  canonicalSummarySlotIdx: number;
   slots: HermesIndexSlot[];
   chunkAuthoritative: boolean;
   recordsCapped: boolean;
@@ -168,6 +202,7 @@ const MAX_HERMES_TIMELINE_CACHE = 8;
 const MAX_HERMES_TIMELINE_CACHE_BYTES = 48 * 1024 * 1024;
 const MAX_HERMES_INDEX_CACHE = 16;
 const MAX_HERMES_INDEX_CACHE_BYTES = 16 * 1024 * 1024;
+const HERMES_INDEX_TTL_MS = 30 * 1000;
 const WAL_HASH_CHUNK_BYTES = 64 * 1024;
 const HERMES_KEYSET_BATCH_SIZE = 256;
 const HERMES_HYDRATE_BATCH_SIZE = 200;
@@ -377,6 +412,69 @@ function candidateDbSnapshotKey(
     )
     .join(",");
   return `${dbPart}##${itemsPart}##${unitsPart}`;
+}
+
+function sameHermesPrefixStats(
+  left: HermesPrefixStats,
+  right: HermesPrefixStats,
+): boolean {
+  return (
+    left.rows === right.rows &&
+    left.active === right.active &&
+    left.compacted === right.compacted &&
+    left.contentLength === right.contentLength &&
+    left.apiLength === right.apiLength &&
+    left.callsLength === right.callsLength &&
+    left.codexLength === right.codexLength
+  );
+}
+
+function readHermesSessionMaxId(db: DatabaseSync, sessionId: string): number {
+  const row = db
+    .prepare("SELECT MAX(id) AS max_id FROM messages WHERE session_id = ?")
+    .get(sessionId) as { max_id?: number | null } | undefined;
+  return typeof row?.max_id === "number" && Number.isFinite(row.max_id)
+    ? Number(row.max_id)
+    : 0;
+}
+
+function readHermesPrefixStats(
+  db: DatabaseSync,
+  sessionId: string,
+  maxRowId: number,
+): HermesPrefixStats {
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS rows,
+              COALESCE(SUM(CASE WHEN COALESCE(active,1) = 1 THEN 1 ELSE 0 END),0) AS active,
+              COALESCE(SUM(CASE WHEN COALESCE(active,1) = 1 AND COALESCE(compacted,0) = 1 THEN 1 ELSE 0 END),0) AS compacted,
+              COALESCE(SUM(LENGTH(content)),0) AS content_length,
+              COALESCE(SUM(LENGTH(api_content)),0) AS api_length,
+              COALESCE(SUM(LENGTH(tool_calls)),0) AS calls_length,
+              COALESCE(SUM(LENGTH(codex_message_items)),0) AS codex_length
+       FROM messages
+       WHERE session_id = ? AND id <= ?`,
+    )
+    .get(sessionId, maxRowId) as
+    | {
+        rows?: number;
+        active?: number;
+        compacted?: number;
+        content_length?: number;
+        api_length?: number;
+        calls_length?: number;
+        codex_length?: number;
+      }
+    | undefined;
+  return {
+    rows: Number(row?.rows ?? 0),
+    active: Number(row?.active ?? 0),
+    compacted: Number(row?.compacted ?? 0),
+    contentLength: Number(row?.content_length ?? 0),
+    apiLength: Number(row?.api_length ?? 0),
+    callsLength: Number(row?.calls_length ?? 0),
+    codexLength: Number(row?.codex_length ?? 0),
+  };
 }
 
 function unicodeCompare(left: string, right: string): number {
@@ -1098,7 +1196,11 @@ function parseCallArguments(rawArgs: unknown): unknown {
 export function loadHermesTimelineIndex(
   home: string,
   scope: string,
+  options?: { forceFull?: boolean },
 ): HermesTimelineIndexResult {
+  const started = performance.now();
+  const forceFullRebuild = (): HermesTimelineIndexResult =>
+    loadHermesTimelineIndex(home, scope, { forceFull: true });
   const parts = scope.split(":");
   if (parts[0] !== "hermes") return { index: null };
   const profile = !parts[1] ? "default" : parts[1];
@@ -1116,6 +1218,16 @@ export function loadHermesTimelineIndex(
   if (cached && cached.snapshot === snapshot) {
     hermesIndexCache.delete(cacheKey);
     hermesIndexCache.set(cacheKey, cached);
+    recordServerPerf({
+      op: "hermes_timeline_index",
+      duration_ms: performance.now() - started,
+      ok: true,
+      adapter: "hermes",
+      lane: "read",
+      cache_hit: true,
+      row_count: cached.slots.length,
+      index_bytes: cached.estimatedBytes,
+    });
     return { index: cached };
   }
 
@@ -1230,11 +1342,78 @@ export function loadHermesTimelineIndex(
         }
       }
 
+      let seed:
+        | {
+            slots: HermesIndexSlot[];
+            pendingCalls: readonly HermesPendingCall[];
+            duplicate: Set<string>;
+            knownCallIds: Set<string>;
+            canonicalSummaryKey: string | null;
+            canonicalSummarySlotIdx: number;
+            msgPos: number;
+            rowOrdinal: number;
+            maxRowId: number;
+            scanEndId: number;
+            prefixStats: HermesPrefixStats;
+            acceptedBytes: number;
+            acceptedCount: number;
+            recordsCapped: boolean;
+            builtAt: number;
+          }
+        | undefined;
+
+      if (
+        !options?.forceFull &&
+        cached &&
+        cached.dbPath === dbPath &&
+        cached.targetSessionId === targetSessionId &&
+        cached.effectiveScope === effectiveScope &&
+        cached.apiMode === apiMode &&
+        cached.usedTokens === usedTokens &&
+        cached.lastSummaryId === lastSummaryId &&
+        cached.profileMismatch === profileMismatch &&
+        Number.isFinite(cached.builtAt) &&
+        Date.now() - cached.builtAt < HERMES_INDEX_TTL_MS &&
+        cached.candidatePaths.length === candidates.length &&
+        cached.candidatePaths.every(
+          (path, index) => resolve(path) === resolve(candidates[index]),
+        )
+      ) {
+        const sessionMaxId = readHermesSessionMaxId(db, targetSessionId);
+        if (sessionMaxId > cached.maxRowId) {
+          const prefixStats = readHermesPrefixStats(db, targetSessionId, cached.maxRowId);
+          if (
+            sessionMaxId > cached.maxRowId &&
+            sameHermesPrefixStats(prefixStats, cached.prefixStats)
+          ) {
+            const accepted = cached.slots.filter((slot) => slot.manageable);
+            seed = {
+              slots: cached.slots,
+              pendingCalls: cached.pendingCalls,
+              duplicate: new Set(cached.duplicateCallIds),
+              knownCallIds: new Set(cached.knownCallIds),
+              canonicalSummaryKey: cached.canonicalSummaryKey,
+              canonicalSummarySlotIdx: cached.canonicalSummarySlotIdx,
+              msgPos: cached.msgPos,
+              rowOrdinal: cached.rowOrdinal,
+              maxRowId: cached.maxRowId,
+              scanEndId: sessionMaxId,
+              prefixStats,
+              acceptedBytes: accepted.reduce((sum, slot) => sum + slot.bytes_size, 0),
+              acceptedCount: accepted.length,
+              recordsCapped: cached.recordsCapped,
+              builtAt: cached.builtAt,
+            };
+          }
+        }
+      }
+
+      const scanEndId = seed?.scanEndId ?? readHermesSessionMaxId(db, targetSessionId);
       const isCodexMode = apiMode === "codex_responses";
-      let msgPos = 0;
+      let msgPos = seed?.msgPos ?? 0;
 
       // Count pre-summary slots without loading content/api_content blobs.
-      if (lastSummaryId !== null) {
+      if (lastSummaryId !== null && !seed) {
         let preFirst = true;
         let preCursorId = 0;
         const preFirstStmt = db.prepare(
@@ -1302,13 +1481,24 @@ export function loadHermesTimelineIndex(
       };
 
       const calls = new Map<string, IndexedCallEntry>();
-      const duplicate = new Set<string>();
+      for (const pending of seed?.pendingCalls ?? []) {
+        calls.set(pending.id, {
+          name: pending.name,
+          rowOrdinal: pending.rowOrdinal,
+          assistantRowId: pending.assistantRowId,
+          filteredDigest: pending.filteredDigest,
+          optionsOmitted: pending.optionsOmitted,
+          manageableCall: pending.manageableCall,
+        });
+      }
+      const duplicate = new Set<string>(seed?.duplicate);
+      const knownCallIds = new Set<string>(seed?.knownCallIds);
       const resultCounts = new Map<string, number>();
-      const slots: HermesIndexSlot[] = [];
+      const slots: HermesIndexSlot[] = seed ? [...seed.slots] : [];
       const toolCandidates: ToolCandidate[] = [];
 
-      let canonicalSummaryKey: string | null = null;
-      let canonicalSummarySlotIdx = -1;
+      let canonicalSummaryKey: string | null = seed?.canonicalSummaryKey ?? null;
+      let canonicalSummarySlotIdx = seed?.canonicalSummarySlotIdx ?? -1;
       const emitMessageSlot = (
         slot: HermesIndexSlot,
         fullText: string,
@@ -1360,31 +1550,38 @@ export function loadHermesTimelineIndex(
         lastSummaryId !== null
           ? db.prepare(
               `SELECT ${colsSql} FROM messages
-               WHERE session_id = ? AND active = 1 AND id >= ?
+               WHERE session_id = ? AND active = 1 AND id >= ? AND id <= ?
                ORDER BY id ASC LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
             )
           : db.prepare(
               `SELECT ${colsSql} FROM messages
-               WHERE session_id = ? AND active = 1
+               WHERE session_id = ? AND active = 1 AND id <= ?
                ORDER BY id ASC LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
             );
       const nextBatchStmt = db.prepare(
         `SELECT ${colsSql} FROM messages
-         WHERE session_id = ? AND active = 1 AND id > ?
+         WHERE session_id = ? AND active = 1 AND id > ? AND id <= ?
+         ORDER BY id ASC LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
+      );
+      const appendBatchStmt = db.prepare(
+        `SELECT ${colsSql} FROM messages
+         WHERE session_id = ? AND active = 1 AND id > ? AND id <= ?
          ORDER BY id ASC LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
       );
 
-      let firstBatch = true;
-      let cursorId = 0;
-      let rowOrdinal = 0;
+      let firstBatch = !seed;
+      let cursorId = seed?.maxRowId ?? 0;
+      let rowOrdinal = seed?.rowOrdinal ?? 0;
 
       while (true) {
         const batch = (
-          firstBatch
-            ? lastSummaryId !== null
-              ? firstBatchStmt.all(targetSessionId, lastSummaryId)
-              : firstBatchStmt.all(targetSessionId)
-            : nextBatchStmt.all(targetSessionId, cursorId)
+          seed
+            ? appendBatchStmt.all(targetSessionId, cursorId, scanEndId)
+            : firstBatch
+              ? lastSummaryId !== null
+                ? firstBatchStmt.all(targetSessionId, lastSummaryId, scanEndId)
+                : firstBatchStmt.all(targetSessionId, scanEndId)
+              : nextBatchStmt.all(targetSessionId, cursorId, scanEndId)
         ) as Array<{
           id: number;
           role: string;
@@ -1458,6 +1655,8 @@ export function loadHermesTimelineIndex(
                     const rawArgs = entry?.function?.arguments ?? {};
                     if (calls.has(cid)) {
                       duplicate.add(cid);
+                    } else if (seed && knownCallIds.has(cid)) {
+                      return forceFullRebuild();
                     } else {
                       const filtered = fnName ? hermesFilterInvocation(fnName, rawArgs) : null;
                       calls.set(cid, {
@@ -1475,6 +1674,7 @@ export function loadHermesTimelineIndex(
                             }
                           : {}),
                       });
+                      knownCallIds.add(cid);
                     }
                   }
                 }
@@ -1626,6 +1826,9 @@ export function loadHermesTimelineIndex(
 
           if (row.role !== "tool") continue;
           const callId = (row.tool_call_id ?? "").trim();
+          if (seed && callId && !calls.has(callId) && knownCallIds.has(callId)) {
+            return forceFullRebuild();
+          }
           const resultPos = callId ? (resultCounts.get(callId) ?? 0) : 0;
           if (callId) {
             resultCounts.set(callId, resultPos + 1);
@@ -1676,9 +1879,12 @@ export function loadHermesTimelineIndex(
       }
 
       // Apply MAX_HERMES_RECORD_BYTES / MAX_HERMES_RECORDS from newest to oldest.
-      let totalRecordBytes = 0;
-      let recordCount = 0;
-      let recordsCapped = false;
+      let totalRecordBytes = seed?.acceptedBytes ?? 0;
+      let recordCount = seed?.acceptedCount ?? 0;
+      let recordsCapped = seed?.recordsCapped ?? false;
+      if (seed && recordsCapped && toolCandidates.length > 0) {
+        return forceFullRebuild();
+      }
       const recordedCallIds = new Set<string>();
       for (let i = profileMismatch ? -1 : toolCandidates.length - 1; i >= 0; i--) {
         const candidate = toolCandidates[i];
@@ -1706,11 +1912,16 @@ export function loadHermesTimelineIndex(
           );
           slot.manageable = true;
           slot.source = "unrecorded";
+        } else if (seed) {
+          return forceFullRebuild();
         } else {
           recordsCapped = true;
         }
       }
 
+      const pendingCalls: HermesPendingCall[] = [...calls.entries()]
+        .filter(([id]) => (resultCounts.get(id) ?? 0) === 0)
+        .map(([id, entry]) => ({ id, ...entry }));
       const built: HermesTimelineIndex = {
         requestedScope: scope,
         effectiveScope,
@@ -1718,17 +1929,55 @@ export function loadHermesTimelineIndex(
         dbProfile,
         profileMismatch,
         snapshot,
+        builtAt: seed?.builtAt ?? Date.now(),
         apiMode,
         usedTokens,
+        targetSessionId,
+        candidatePaths: candidates.map((path) => resolve(path)),
+        maxRowId: scanEndId,
+        lastSummaryId,
+        prefixStats: readHermesPrefixStats(db, targetSessionId, scanEndId),
+        msgPos,
+        rowOrdinal,
+        pendingCalls,
+        knownCallIds: [...knownCallIds],
+        duplicateCallIds: [...duplicate],
+        canonicalSummaryKey,
+        canonicalSummarySlotIdx,
         slots,
         chunkAuthoritative: true,
         recordsCapped,
-        estimatedBytes: estimateHermesIndexBytes(slots),
+        estimatedBytes:
+          estimateHermesIndexBytes(slots) +
+          knownCallIds.size * 48 +
+          pendingCalls.length * 96,
       };
       setHermesIndexCache(cacheKey, built);
+      recordServerPerf({
+        op: "hermes_timeline_index",
+        duration_ms: performance.now() - started,
+        ok: true,
+        adapter: "hermes",
+        lane: "read",
+        cache_hit: false,
+        index_mode: seed ? "append" : "full",
+        row_count: built.slots.length,
+        index_bytes: built.estimatedBytes,
+      });
       return { index: built };
     } catch (err) {
-      if (err instanceof HistoryTooLargeError) throw err;
+      if (err instanceof HistoryTooLargeError) {
+        recordServerPerf({
+          op: "hermes_timeline_index",
+          duration_ms: performance.now() - started,
+          ok: false,
+          error_code: sanitizeErrorCode(err),
+          adapter: "hermes",
+          lane: "read",
+          cache_hit: false,
+        });
+        throw err;
+      }
       if (matchedInThisDb && !matchedReadError) {
         matchedReadError = {
           dbPath,
@@ -1748,6 +1997,15 @@ export function loadHermesTimelineIndex(
   }
 
   if (matchedReadError) {
+    recordServerPerf({
+      op: "hermes_timeline_index",
+      duration_ms: performance.now() - started,
+      ok: false,
+      error_code: "history_read_error",
+      adapter: "hermes",
+      lane: "read",
+      cache_hit: false,
+    });
     return {
       index: null,
       readError: matchedReadError.error,
@@ -2162,6 +2420,7 @@ export function loadHermesTimeline(
   storedItems: readonly Item[] = [],
   storedUnits: readonly StoredUnitRow[] = [],
 ): Timeline | null {
+  const started = performance.now();
   const parts = scope.split(":");
   if (parts[0] !== "hermes") return null;
   const profile = parts[1] ?? "default";
@@ -2177,11 +2436,29 @@ export function loadHermesTimeline(
   if (cached && cached.snapshot === snapshot) {
     hermesTimelineCache.delete(cacheKey);
     hermesTimelineCache.set(cacheKey, cached);
+    recordServerPerf({
+      op: "hermes_timeline_cache",
+      duration_ms: performance.now() - started,
+      ok: true,
+      adapter: "hermes",
+      lane: "read",
+      cache_hit: true,
+      row_count: cached.timeline.rows.length,
+    });
     return cloneTimeline(cached.timeline);
   }
 
   const indexResult = loadHermesTimelineIndex(home, scope);
   if (indexResult.readError) {
+    recordServerPerf({
+      op: "hermes_timeline_cache",
+      duration_ms: performance.now() - started,
+      ok: false,
+      error_code: "history_read_error",
+      adapter: "hermes",
+      lane: "read",
+      cache_hit: false,
+    });
     return {
       rows: [],
       records: new Map(),
@@ -2291,5 +2568,15 @@ export function loadHermesTimeline(
 
   const built: Timeline = { rows, records, history };
   setHermesTimelineCache(cacheKey, snapshot, built);
+  recordServerPerf({
+    op: "hermes_timeline_cache",
+    duration_ms: performance.now() - started,
+    ok: true,
+    adapter: "hermes",
+    lane: "read",
+    cache_hit: false,
+    row_count: built.rows.length,
+    index_bytes: index.estimatedBytes,
+  });
   return cloneTimeline(built);
 }
