@@ -200,8 +200,8 @@ export class PaseoService {
       ...(state === "adapter_not_detected"
         ? {
             hint: scope.startsWith("hermes:")
-              ? "Install and enable the Session Navigation Hermes adapter."
-              : "Install and enable @tkdgur1756/session-navigation-omp in the session host.",
+              ? "Install and enable the Manage Context Hermes adapter."
+              : "Install and enable @pureliture/manage-context-omp in the session host.",
           }
         : state === "adapter_disabled" && scope.startsWith("hermes:")
           ? {
@@ -263,8 +263,8 @@ export class PaseoService {
       ...(state === "adapter_not_detected"
         ? {
             hint: scope.startsWith("hermes:")
-              ? "Install and enable the Session Navigation Hermes adapter."
-              : "Install and enable @tkdgur1756/session-navigation-omp in the session host.",
+              ? "Install and enable the Manage Context Hermes adapter."
+              : "Install and enable @pureliture/manage-context-omp in the session host.",
           }
         : state === "adapter_disabled" && scope.startsWith("hermes:")
           ? {

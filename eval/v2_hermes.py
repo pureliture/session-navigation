@@ -20,7 +20,7 @@ def record(**value):
 
 
 discover_plugins()
-plugins = [item for item in get_plugin_manager().list_plugins() if item["name"] == "session-navigation"]
+plugins = [item for item in get_plugin_manager().list_plugins() if item["name"] == "manage-context"]
 Path(spec["output"], "plugins.json").write_text(json.dumps(plugins, default=str, indent=2))
 expected_middleware = 2 if spec.get("display_arm") == "B-current" else 1
 assert spec["arm"] == "A" or any(p["enabled"] and p["tools"] == 5 and p["middleware"] == expected_middleware for p in plugins)

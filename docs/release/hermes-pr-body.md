@@ -1,4 +1,4 @@
-# Add session-navigation 0.1.0 — catalog PR draft
+# Add manage-context 0.1.0 — catalog PR draft
 
 **Draft only. No catalog PR has been opened.**
 Replace `<FILL_AFTER_MERGE>` with the full reviewed merge SHA in the entry.

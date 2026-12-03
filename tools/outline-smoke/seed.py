@@ -3,7 +3,7 @@
 
 Builds an isolated Paseo home and fake HOME under --root (default: /tmp/paseo-sandbox),
 prunes a read-only snapshot of the target Hermes session, starts `paseo daemon run`
-with web UI and session-navigation plugin enabled, verifies agent listing and
+with web UI and manage-context plugin enabled, verifies agent listing and
 ServiceClient scope/timeline gates, and prints the ready Web UI URL and agent IDs.
 """
 

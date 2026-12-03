@@ -1,4 +1,4 @@
-"""Text fallback slash command for Hermes session-navigation (no TUI host needed)."""
+"""Text fallback slash command for Hermes manage-context (no TUI host needed)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import os
 from typing import Any
 
 COMMAND_NAME = "nav"
-DESCRIPTION = "List session-navigation rows and run hide/unhide/manage fallbacks."
+DESCRIPTION = "List manage-context rows and run hide/unhide/manage fallbacks."
 ARGS_HINT = "hide <id> | unhide <id> | manage"
 
 

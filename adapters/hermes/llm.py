@@ -88,7 +88,7 @@ class CtxLlmSummarizer:
             try:
                 result = llm.complete(
                     messages=list(messages), timeout=self._timeout, max_tokens=self._max_tokens,
-                    purpose="session-navigation-summarize",
+                    purpose="manage-context-summarize",
                 )
             except Exception as exc:
                 reason = getattr(exc, "reason", None) or getattr(exc, "code", None)
@@ -142,7 +142,7 @@ class CtxLlmSummarizer:
                         messages=list(messages),
                         timeout=self._timeout,
                         max_tokens=out_tokens,
-                        purpose="session-navigation-summarize",
+                        purpose="manage-context-summarize",
                     )
                 except Exception as exc:
                     reason = getattr(exc, "reason", None) or getattr(exc, "code", None)

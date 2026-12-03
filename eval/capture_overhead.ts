@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import nav from "../extensions/pi/session-navigation";
+import nav from "../extensions/pi/manage-context";
 import { initializeOmpExtensions } from "./omp_runtime";
 
 const sdk = await import(pathToFileURL(join(process.env.OMP_PACKAGE || "/opt/homebrew/lib/node_modules/@oh-my-pi/pi-coding-agent", "src/index.ts")).href);

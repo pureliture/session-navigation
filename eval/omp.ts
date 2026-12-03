@@ -5,7 +5,7 @@ import { initializeOmpExtensions } from "./omp_runtime";
 
 const spec = JSON.parse(readFileSync(process.argv[2], "utf8"));
 const sdk = await import(pathToFileURL(join(process.env.OMP_PACKAGE!, "src/index.ts")).href);
-const nav = (await import(pathToFileURL(join(spec.repo, "extensions/pi/session-navigation.ts")).href)).default;
+const nav = (await import(pathToFileURL(join(spec.repo, "extensions/pi/manage-context.ts")).href)).default;
 const record = (value: any) => appendFileSync(join(spec.output, "events.jsonl"), JSON.stringify({ time: Date.now() / 1000, turn, ...value }) + "\n");
 let turn = 0;
 const authStorage = await sdk.AuthStorage.create(join(spec.home, "agent.db"));

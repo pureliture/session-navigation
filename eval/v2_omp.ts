@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 const spec = JSON.parse(readFileSync(process.argv[2], "utf8"));
 const sdk = await import(pathToFileURL(join(process.env.OMP_PACKAGE!, "src/index.ts")).href);
-const nav = (await import(pathToFileURL(join(spec.repo, "extensions/pi/session-navigation.ts")).href)).default;
+const nav = (await import(pathToFileURL(join(spec.repo, "extensions/pi/manage-context.ts")).href)).default;
 let turn = 0;
 const record = (value: any) => appendFileSync(join(spec.output, "events.jsonl"), JSON.stringify({ time: Date.now() / 1000, turn, ...value }) + "\n");
 const aiPath = Bun.resolveSync("@oh-my-pi/pi-ai", join(spec.repo, "extensions/pi"));

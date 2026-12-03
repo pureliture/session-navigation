@@ -78,7 +78,7 @@ https://github.com/user-attachments/assets/2150dbbb-d2a3-433e-8b30-c31101646183
 - Hide, Summarize, and Unhide tool results, with state persisted in SQLite.
 - Open **+ → Session navigation** in Paseo Explorer; follow the visible session or pin an agent.
 - Compare original content with its model-facing replacement in a read-only Preview.
-- Use context tools and the `/session-navigation` UI in OMP, or context tools and `/nav` commands in Hermes.
+- Use context tools and the `/manage-context` UI in OMP, or context tools and `/nav` commands in Hermes.
 - Exclude and restore user and assistant messages while preserving the host originals.
 - Let the agent clean up completed units of work through repeated `manage_context` calls; `summarize`/`auto` batches chronological steps with rolling carry-over across 32 KiB chunks and bounded >32 KiB per-step excerpts, storing self-contained 1-line step traces plus a consolidated `[Sequence summary]` on the final step while preserving independent per-item Unhide.
 - Append a bounded full-candidate ID note strictly after non-mutation tool execution once >=32 KiB of newly added eligible output has accumulated (re-arming on cleanup or +100 KiB intra-turn growth, never on user/chat-only requests or context-occupancy %, and suppressing post-Unhide growth). The note is not saved to history; the agent batch-cleans unneeded IDs directly without a preliminary `list_context_items` call.
@@ -132,7 +132,7 @@ Tested with `@oh-my-pi/pi-coding-agent` **18.18.3** and **Bun 1.4.4**.
 Requires Bun **>=1.4.4**, the oldest verified Bun runtime. After npm publication:
 
 ```bash
-omp plugin install @tkdgur1756/session-navigation-omp@0.1.0
+omp plugin install @pureliture/manage-context-omp@0.1.0
 ```
 
 Before publication or for development, build and install the checkout:
@@ -150,7 +150,7 @@ omp --extension "$PWD/packages/omp"
 ```
 
 For a packed local archive, run `bun pm pack` in `packages/omp`, then
-`bun add /absolute/path/to/tkdgur1756-session-navigation-omp-0.1.0.tgz` in `~/.omp/plugins` (create
+`bun add /absolute/path/to/pureliture-manage-context-omp-0.1.0.tgz` in `~/.omp/plugins` (create
 that directory first). Restart OMP and check `omp plugin list`. OMP 18.18.3
 does **not** accept local tarballs via `omp plugin install`. No npm publication
 is claimed by these preparation instructions.
@@ -158,7 +158,7 @@ is claimed by these preparation instructions.
 Before migrating, remove/disable the old manually copied
 `~/.omp/agent/extensions/session-navigation.ts` in every affected profile; an
 old Python-spawning copy cannot participate in the new duplicate-load guard.
-The repository's `extensions/pi/session-navigation.ts` is now a thin development
+The repository's `extensions/pi/manage-context.ts` is now a thin development
 shim, not a standalone file to copy. `SESSION_NAVIGATION_DAEMON` is no longer used.
 
 See [OMP packaging and migration](packages/omp/README.md) for packed-archive installation, preserved `pi:` state import into `omp:` scopes and test commands. The shared core is bundled; no unpublished workspace dependency is needed. Compatibility with upstream **pi** has not been tested.
@@ -169,7 +169,7 @@ Requires **Hermes >=0.20.1** (API-availability floor; live verification used the
 newer source below). After catalog approval:
 
 ```bash
-hermes plugins install session-navigation
+hermes plugins install manage-context
 ```
 
 Until approval, install the public Git repository as below. The catalog and Git
@@ -179,8 +179,8 @@ Live ACP verification used Hermes source commit `cdf7ea4d0893e3cdd4ea9b2c12a554b
 
 ```bash
 hermes plugins install pureliture/session-navigation/hermes-plugin --ref main --no-enable
-hermes plugins enable session-navigation
-hermes config set plugins.entries.session-navigation.settings.enabled true
+hermes plugins enable manage-context
+hermes config set plugins.entries.manage-context.settings.enabled true
 ```
 
 Install and enable it in the intended Hermes profile. For a pinned installation, replace `--ref main` with a reviewed **40-character commit SHA**. Host-level plugin activation and the plugin's `settings.enabled` are separate. The latter defaults to `false`: until enabled, tools return `disabled` and do not record or modify requests. Start a new session after configuration. If a gateway is running, follow the host's restart instructions.
@@ -212,7 +212,7 @@ After updating, restart any running **Hermes gateway completely**, as well as re
 
 ## Usage
 
-In Paseo, use Hide / Summarize / Unhide on rows and inspect originals and replacements in Preview. OMP's `/session-navigation` opens an interactive list. In Hermes, use these commands in the same conversation:
+In Paseo, use Hide / Summarize / Unhide on rows and inspect originals and replacements in Preview. OMP's `/manage-context` opens an interactive list. In Hermes, use these commands in the same conversation:
 
 ```text
 /nav list
@@ -269,7 +269,7 @@ See [backend evidence](docs/subagent-backend-verification.md).
 | `src/session_navigation/` | Python engine and SQLite store used by Hermes |
 | `packages/core/` | Shared TypeScript engine and Node/Bun SQLite drivers |
 | `packages/omp/` | Bundled OMP extension, worker service, tools and UI |
-| `extensions/pi/session-navigation.ts` | Thin legacy development shim |
+| `extensions/pi/manage-context.ts` | Thin legacy development shim |
 | `paseo-plugin/` | Paseo client panel, capability-gated server RPC and embedded Node worker |
 | `adapters/hermes/` | Hermes tools, middleware, `/nav`, and usage footer |
 | `hermes-plugin/` | Hermes-only distribution: manifest, loader, LICENSE and vendored Python packages |
@@ -302,9 +302,9 @@ merged commit. There is no automated GitHub Actions publishing workflow.
 
 | Host | Release channel | Installation after publication/approval |
 | --- | --- | --- |
-| OMP | Public npm `@tkdgur1756/session-navigation-omp@0.1.0` | `omp plugin install @tkdgur1756/session-navigation-omp@0.1.0` |
+| OMP | Public npm `@pureliture/manage-context-omp@0.1.0` | `omp plugin install @pureliture/manage-context-omp@0.1.0` |
 | Paseo | Public npm `@tkdgur1756/session-navigation-paseo@0.1.0`, then reviewed registry slug `pureliture/session-navigation` | `paseo plugin add pureliture/session-navigation` |
-| Hermes | Official plugin catalog, `subdir: hermes-plugin` at a full 40-character SHA | `hermes plugins install session-navigation` |
+| Hermes | Official plugin catalog, `subdir: hermes-plugin` at a full 40-character SHA | `hermes plugins install manage-context` |
 
 Both npm packages bundle their worker/core and include MIT LICENSE. The core
 workspace package stays private. Paseo's runtime plugin ID remains `paseo-plugin`

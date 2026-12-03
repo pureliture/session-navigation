@@ -22,7 +22,7 @@ def main():
         events.flush()
 
     discover_plugins()
-    plugins = [item for item in get_plugin_manager().list_plugins() if item["name"] == "session-navigation"]
+    plugins = [item for item in get_plugin_manager().list_plugins() if item["name"] == "manage-context"]
     (output / "plugins.json").write_text(json.dumps(plugins, default=str, indent=2))
     assert spec["arm"] == "A" or any(p["enabled"] and p["tools"] == 5 and p["middleware"] == 1 for p in plugins)
     agent = AIAgent(model=spec["model"], api_key="local-eval", api_mode="chat_completions",

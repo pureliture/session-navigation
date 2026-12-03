@@ -30,7 +30,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 PLUGIN = REPO / "hermes-plugin"
-PLUGIN_ID = "session-navigation"
+PLUGIN_ID = "manage-context"
 SESSION = "probe-human-supervision"
 
 
@@ -62,9 +62,9 @@ def main() -> int:
     shutil.copytree(PLUGIN / "vendor", plugin_dir / "vendor")
     (home / "config.yaml").write_text(
         "plugins:\n"
-        "  enabled: [session-navigation]\n"
+        "  enabled: [manage-context]\n"
         "  entries:\n"
-        "    session-navigation:\n"
+        "    manage-context:\n"
         "      settings:\n"
         "        enabled: true\n",
         encoding="utf-8",
@@ -92,9 +92,9 @@ def main() -> int:
         and callable(getattr(getattr(entry, 'module', None), 'register', None))
         and set(tools) == {"hide_context", "summarize_context", "list_context_items", "unhide_context", "manage_context"}
         and len(middlewares) == 1
-        and any(s.id == "session-navigation.human-supervision" for s in sections)
+        and any(s.id == "manage-context.human-supervision" for s in sections)
     )
-    section = next((s for s in sections if s.id == "session-navigation.human-supervision"), None)
+    section = next((s for s in sections if s.id == "manage-context.human-supervision"), None)
     if section is not None:
         print(f"section tokens  : {[t for t in ('list_context_items', 'unhide_context') if t in section.content]}")
         ok = ok and len(section.content) <= 1200

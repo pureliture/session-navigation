@@ -8,7 +8,7 @@ packages, opened a release PR, or contacted either registry/catalog.
 
 - [ ] Merge the reviewed release-preparation changes first; use an up-to-date,
   clean checkout of that merged commit, not a disposable task branch.
-- [ ] Confirm npm ownership/authentication for the `@tkdgur1756` scope with
+- [ ] Confirm npm ownership/authentication for the `@pureliture` scope with
   `npm whoami`; do not paste tokens into logs or commit npm credentials.
 - [ ] Requirements: Bun >=1.4.4; Node >=22.13; verified hosts OMP 18.18.3 and
   Paseo 0.15.3; Hermes >=0.20.1 (API floor, not old-version live acceptance).
@@ -26,7 +26,7 @@ RELEASE_SHA="$(git rev-parse origin/main)"
 test "${#RELEASE_SHA}" -eq 40
 git switch --detach "$RELEASE_SHA"
 git status --short
-RELEASE_DIR="$HOME/session-navigation-release-$RELEASE_SHA"
+RELEASE_DIR="/manage-context-release-$RELEASE_SHA"
 mkdir -p "$RELEASE_DIR"
 ```
 
@@ -77,11 +77,11 @@ hermes plugins validate --install-deps "$PWD/hermes-plugin"
 Publish the exact inspected tarballs, not a second uninspected build:
 
 ```sh
-npm publish "$RELEASE_DIR/tkdgur1756-session-navigation-omp-0.1.0.tgz" --access public
+npm publish "$RELEASE_DIR/pureliture-manage-context-omp-0.1.0.tgz" --access public
 npm publish "$RELEASE_DIR/tkdgur1756-session-navigation-paseo-0.1.0.tgz" --access public
-npm view @tkdgur1756/session-navigation-omp@0.1.0 dist.integrity
+npm view @pureliture/manage-context-omp@0.1.0 dist.integrity
 npm view @tkdgur1756/session-navigation-paseo@0.1.0 dist.integrity
-omp plugin install @tkdgur1756/session-navigation-omp@0.1.0
+omp plugin install @pureliture/manage-context-omp@0.1.0
 ```
 
 Restart OMP and confirm `omp plugin list` and the five tools. In the disposable
@@ -127,16 +127,16 @@ release checkout's path exported, prepare only the catalog file:
 SESSION_NAVIGATION_REPO=/absolute/path/to/session-navigation
 RELEASE_SHA="$(git -C "$SESSION_NAVIGATION_REPO" rev-parse HEAD)"
 test "${#RELEASE_SHA}" -eq 40
-git switch -c add-session-navigation-0.1.0
+git switch -c add-manage-context-0.1.0
 sed "s/<FILL_AFTER_MERGE>/$RELEASE_SHA/g" \
   "$SESSION_NAVIGATION_REPO/docs/release/hermes-catalog.yaml" \
-  > plugin-catalog/session-navigation.yaml
+  > plugin-catalog/manage-context.yaml
 hermes plugins validate --install-deps "$SESSION_NAVIGATION_REPO/hermes-plugin"
 git diff --check
-git add plugin-catalog/session-navigation.yaml
-git commit -m "Add session-navigation 0.1.0 to catalog"
-git push -u origin add-session-navigation-0.1.0
-gh pr create --repo NousResearch/hermes-agent --title "Add session-navigation 0.1.0" \
+git add plugin-catalog/manage-context.yaml
+git commit -m "Add manage-context 0.1.0 to catalog"
+git push -u origin add-manage-context-0.1.0
+gh pr create --repo NousResearch/hermes-agent --title "Add manage-context 0.1.0" \
   --body-file "$SESSION_NAVIGATION_REPO/docs/release/hermes-pr-body.md"
 ```
 
@@ -151,13 +151,13 @@ maintainer review; never self-mark the entry verified/official.
 After approval/merge, in the intended profile:
 
 ```sh
-hermes plugins install session-navigation
-hermes plugins enable session-navigation
-hermes config set plugins.entries.session-navigation.settings.enabled true
+hermes plugins install manage-context
+hermes plugins enable manage-context
+hermes config set plugins.entries.manage-context.settings.enabled true
 ```
 
 Fully restart Hermes and its gateway. Future updates need another reviewed
-40-character SHA-bump PR and `hermes plugins update session-navigation`.
+40-character SHA-bump PR and `hermes plugins update manage-context`.
 
 No PyPI publication or separate core publication is required for these channels.
 Keep any API keys, npm credentials and private raw evaluation artifacts out of
