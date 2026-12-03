@@ -12,7 +12,7 @@ executes a tool. Hide is deterministic; Summarize uses the owning session model.
 
 | Key | Value | Meaning |
 | --- | --- | --- |
-| `schema_version` | `2` | Physical additive schema |
+| `schema_version` | `3` | Physical additive schema |
 | `engine_protocol_version` | `1` | Shared identity, mutation and policy contract |
 
 Adapter protocol is independently versioned, currently integer `1`. OMP uses a
@@ -22,7 +22,7 @@ Only engine protocol 1 is compatible. Unknown, malformed or newer protocols and
 unknown schemas fail with `engine_protocol_incompatible` before any DB writes,
 including journal changes. Long-lived engine writers recheck before writing.
 
-An existing schema-1 file without engine metadata is adopted **at the same path**.
+Existing schema-1 and schema-2 files are adopted **at the same path**.
 Migration uses `BEGIN IMMEDIATE`, checks versions again under the lock, creates
 missing tables/indexes, updates both metadata keys and commits once. Every DDL
 statement is executed individually: Python `executescript()` must not commit a
@@ -66,8 +66,8 @@ parentheses. Absent values retain the existing SQL defaults/NULL semantics.
 | `calls (scope_key,call_key)` | `scope_key TEXT`, `call_key TEXT`, `prompt_tokens INTEGER`, `completion_tokens INTEGER`, `total_tokens INTEGER`, `cost_usd REAL`, `recorded_at REAL` |
 
 Items also have a unique full-identity tuple matching the identities key.
-`units(scope_key,message_uid)` is indexed. Runtime-only host handles and expiry
-fields are not durable columns. `excerpt_lines`, invocation snapshots and context
+The listing index is `items(scope_key,created_at,item_id)`; `units(scope_key,message_uid)` is also indexed.
+Runtime-only host handles and expiry fields are not durable columns. `excerpt_lines`, invocation snapshots and context
 hints use JSON; `original` and `compacted` are literal text, not JSON strings.
 
 ## Canonical identities

@@ -1,4 +1,4 @@
-export const schemaVersion: string = "2";
+export const schemaVersion: string = "3";
 export const engineProtocol: number = 1;
 export const adapterProtocol: number = 1;
 export const schema: string[] = [
@@ -25,6 +25,7 @@ export const schema: string[] = [
         PRIMARY KEY (scope_key, item_id),
         UNIQUE (scope_key, tool_call_id, content_sha256, invocation_digest, result_position)
       )`,
+  `CREATE INDEX IF NOT EXISTS idx_items_scope_created_item ON items (scope_key, created_at, item_id)`,
   `CREATE TABLE IF NOT EXISTS identities (
         scope_key TEXT NOT NULL,
         tool_call_id TEXT NOT NULL,

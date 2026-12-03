@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,8 +8,11 @@ import { NodeDriver } from "../../packages/core/src/drivers/node.ts";
 import { PaseoService } from "./service.ts";
 import {
   clearServerPerf,
+  isPerfWindowActive,
+  parsePerfWindowExpiry,
   recentServerPerf,
   recordServerPerf,
+  shouldWritePerfEntry,
 } from "./diagnostics.ts";
 
 function setupFixture(prefix = "paseo-perf-"): {
@@ -117,6 +120,12 @@ test("OMP lazy paged list hydrates only requested slice, preserves group boundar
     const diag = recentServerPerf(10).find((e) => e.op === "list");
     expect(diag?.row_count).toBe(360);
     expect(diag?.hydrated_count).toBe(2);
+    const firstIndexDiag = recentServerPerf(10)
+      .filter((entry) => entry.op === "omp_timeline_index")
+      .slice(-1)[0];
+    expect(firstIndexDiag?.cache_hit).toBe(false);
+    expect(firstIndexDiag?.row_count).toBeGreaterThan(0);
+    expect(firstIndexDiag?.index_bytes).toBeGreaterThan(0);
 
     // Query search must still find arguments (tool_input) across lazy-indexed rows!
     const searched = await fx.service.handle("list", {
@@ -126,6 +135,10 @@ test("OMP lazy paged list hydrates only requested slice, preserves group boundar
     expect(searched.ok).toBe(true);
     expect(searched.items.length).toBe(1);
     expect(searched.items[0].tool_call_id).toBe("call_5_2");
+    const warmIndexDiag = recentServerPerf(10)
+      .filter((entry) => entry.op === "omp_timeline_index")
+      .slice(-1)[0];
+    expect(warmIndexDiag?.cache_hit).toBe(true);
 
     // Hide + unhide single record via lazy lookup
     const targetId = searched.items[0].item_id;
@@ -231,6 +244,7 @@ test("Hermes keyset index survives hide/unhide overlay updates and supports page
         instance_id: "test",
       });
 
+      clearServerPerf();
       const page = await fx.service.handle("list", {
         scope_key: scope,
         limit: 20,
@@ -241,6 +255,11 @@ test("Hermes keyset index survives hide/unhide overlay updates and supports page
       expect(page.items.length).toBe(20);
       expect(page.context?.used_tokens).toBe(1700);
       expect(page.has_older).toBe(true);
+      const firstIndexDiag = recentServerPerf()
+        .filter((entry) => entry.op === "hermes_timeline_index")
+        .slice(-1)[0];
+      expect(firstIndexDiag?.cache_hit).toBe(false);
+      expect(firstIndexDiag?.index_bytes).toBeGreaterThan(0);
 
       // Search matches tool_input from batch without loading full content
       const search = await fx.service.handle("list", {
@@ -250,6 +269,10 @@ test("Hermes keyset index survives hide/unhide overlay updates and supports page
       expect(search.ok).toBe(true);
       expect(search.items.length).toBe(1);
       expect(search.items[0].tool_call_id).toBe("hc_12");
+      const warmIndexDiag = recentServerPerf()
+        .filter((entry) => entry.op === "hermes_timeline_index")
+        .slice(-1)[0];
+      expect(warmIndexDiag?.cache_hit).toBe(true);
 
       // Hide item + hide message and verify totals & overlay survive cache hits
       const hiddenTool = await fx.service.handle("manage", {
@@ -321,6 +344,17 @@ test("scopes computes batch counts cleanly across 100 registered scopes", async 
   }
 });
 
+test("performance windows expire strictly and log only relevant timeline operations", () => {
+  const expiresAt = 1_900_000_000_000;
+  expect(parsePerfWindowExpiry(JSON.stringify({ expiresAt }))).toBe(expiresAt);
+  expect(parsePerfWindowExpiry(JSON.stringify({ expiresAt: "later" }))).toBe(0);
+  expect(isPerfWindowActive(expiresAt - 1, expiresAt)).toBe(true);
+  expect(isPerfWindowActive(expiresAt, expiresAt)).toBe(false);
+  expect(shouldWritePerfEntry("window", "list", false)).toBe(true);
+  expect(shouldWritePerfEntry("window", "omp_timeline_index", false)).toBe(true);
+  expect(shouldWritePerfEntry("window", "hide", false)).toBe(false);
+  expect(shouldWritePerfEntry("slow", "hide", false)).toBe(false);
+});
 test("server diagnostics enforce strict allowlist and never write to stdout", () => {
   clearServerPerf();
   const prevDiag = process.env.SESSION_NAVIGATION_PERF_DIAG;
@@ -370,5 +404,410 @@ test("server diagnostics enforce strict allowlist and never write to stdout", ()
     if (prevDiag === undefined) delete process.env.SESSION_NAVIGATION_PERF_DIAG;
     else process.env.SESSION_NAVIGATION_PERF_DIAG = prevDiag;
     clearServerPerf();
+  }
+});
+
+test("Hermes index appends only new rows and falls back on in-place edits", async () => {
+  const fx = setupFixture("paseo-hermes-append-");
+  const sessionId = "h-append";
+  const scope = `hermes:default:${sessionId}:unknown`;
+  const hermesDir = join(fx.home, ".hermes");
+  mkdirSync(hermesDir, { recursive: true });
+  const dbPath = join(hermesDir, "state.db");
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, started_at INTEGER, model_config TEXT);
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT,
+        tool_call_id TEXT,
+        tool_calls TEXT,
+        tool_name TEXT,
+        codex_message_items TEXT,
+        api_content TEXT,
+        compacted INTEGER DEFAULT 0,
+        _compressed_summary INTEGER DEFAULT 0,
+        active INTEGER DEFAULT 1
+      );
+    `);
+    db.prepare("INSERT INTO sessions (id, started_at, model_config) VALUES (?, ?, ?)").run(
+      sessionId,
+      100,
+      JSON.stringify({ _usage_anchor: { prompt_tokens: 300, completion_tokens: 20 } }),
+    );
+    const insert = db.prepare(
+      `INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, tool_name, active)
+       VALUES (?, ?, ?, ?, ?, ?, 1)`,
+    );
+    insert.run(sessionId, "user", "Hermes append seed", null, null, null);
+    insert.run(
+      sessionId,
+      "assistant",
+      null,
+      null,
+      JSON.stringify([
+        {
+          id: "hermes_call_old",
+          function: { name: "read_file", arguments: JSON.stringify({ path: "/repo/old.py" }) },
+        },
+      ]),
+      null,
+    );
+    insert.run(sessionId, "tool", "old result body", "hermes_call_old", null, "read_file");
+
+    fx.store.register(scope, {
+      adapter_id: "hermes",
+      adapter_protocol: 1,
+      capabilities: { hide: true, summarize: true, unhide: true },
+      enabled: true,
+      instance_id: "test",
+    });
+
+    clearServerPerf();
+    const first = await fx.service.handle("list", { scope_key: scope, limit: 20 });
+    expect(first.ok).toBe(true);
+    expect(first.totals.total_rows).toBe(2);
+    const firstIndex = recentServerPerf()
+      .filter((entry) => entry.op === "hermes_timeline_index")
+      .slice(-1)[0];
+    expect(firstIndex?.index_mode).toBe("full");
+    const seedIds = first.items.map((item) => item.item_id);
+
+    insert.run(sessionId, "user", "Hermes appended prompt", null, null, null);
+    insert.run(
+      sessionId,
+      "assistant",
+      null,
+      null,
+      JSON.stringify([
+        {
+          id: "hermes_call_new",
+          function: { name: "read_file", arguments: JSON.stringify({ path: "/repo/new.py" }) },
+        },
+      ]),
+      null,
+    );
+    insert.run(sessionId, "tool", "appended result body", "hermes_call_new", null, "read_file");
+
+    clearServerPerf();
+    const appended = await fx.service.handle("list", { scope_key: scope, limit: 20 });
+    expect(appended.ok).toBe(true);
+    expect(appended.totals.total_rows).toBe(4);
+    expect(appended.items.some((item) => item.summary_line?.includes("appended result body"))).toBe(
+      true,
+    );
+    const appendIndex = recentServerPerf()
+      .filter((entry) => entry.op === "hermes_timeline_index")
+      .slice(-1)[0];
+    expect(appendIndex?.index_mode).toBe("append");
+    expect(appendIndex?.cache_hit).toBe(false);
+    for (const itemId of seedIds) {
+      expect(appended.items.some((item) => item.item_id === itemId)).toBe(true);
+    }
+
+    db.prepare("UPDATE messages SET content = ? WHERE id = ?").run(
+      "Hermes append seed rewritten longer",
+      1,
+    );
+    clearServerPerf();
+    const edited = await fx.service.handle("list", { scope_key: scope, limit: 20 });
+    expect(edited.ok).toBe(true);
+    expect(
+      edited.items.some((item) => item.summary_line?.includes("rewritten longer")),
+    ).toBe(true);
+    const editedIndex = recentServerPerf()
+      .filter((entry) => entry.op === "hermes_timeline_index")
+      .slice(-1)[0];
+    expect(editedIndex?.index_mode).toBe("full");
+  } finally {
+    db.close();
+    fx.cleanup();
+  }
+});
+
+test("OMP index appends only new bytes and matches a full rebuild", async () => {
+  const fx = setupFixture("paseo-omp-append-");
+  try {
+    const scope = "omp:default:append-session:default";
+    const sessDir = join(fx.home, ".omp", "agent", "sessions", "proj");
+    mkdirSync(sessDir, { recursive: true });
+    const file = join(sessDir, "2026_append-session.jsonl");
+    let ts = 1000;
+    writeFileSync(
+      file,
+      [
+        JSON.stringify({
+          type: "message",
+          id: "u0",
+          message: { role: "user", timestamp: ++ts, content: "append seed prompt" },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "a0",
+          message: {
+            role: "assistant",
+            timestamp: ++ts,
+            provider: "test",
+            model: "test-model",
+            usage: { totalTokens: 200, input: 150, output: 50 },
+            contextSnapshot: { promptTokens: 150, nonMessageTokens: 10 },
+            content: [{ type: "text", text: "append seed answer" }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+    fx.store.register(scope, {
+      adapter_id: "omp",
+      adapter_protocol: 1,
+      capabilities: { hide: true, summarize: true, unhide: true },
+      enabled: true,
+      instance_id: "test",
+    });
+
+    clearServerPerf();
+    const first = await fx.service.handle("list", { scope_key: scope, limit: 50 });
+    expect(first.ok).toBe(true);
+    const firstIndex = recentServerPerf()
+      .filter((entry) => entry.op === "omp_timeline_index")
+      .slice(-1)[0];
+    expect(firstIndex?.index_mode).toBe("full");
+
+    appendFileSync(
+      file,
+      [
+        JSON.stringify({
+          type: "message",
+          id: "u1",
+          message: { role: "user", content: "append tail without timestamp" },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "a1",
+          message: {
+            role: "assistant",
+            timestamp: ++ts,
+            provider: "test",
+            model: "test-model",
+            usage: { totalTokens: 400, input: 300, output: 100 },
+            contextSnapshot: { promptTokens: 300, nonMessageTokens: 10 },
+            content: [
+              {
+                type: "toolCall",
+                id: "call_tail",
+                name: "read",
+                arguments: { path: "/tmp/append-tail" },
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "t1",
+          message: {
+            role: "toolResult",
+            toolCallId: "call_tail",
+            toolName: "read",
+            isError: false,
+            content: [{ type: "text", text: "append tail output" }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const incremental = await fx.service.handle("list", { scope_key: scope, limit: 50 });
+    expect(incremental.ok).toBe(true);
+    expect(
+      incremental.items.some((item) => item.summary_line?.includes("append tail output")),
+    ).toBe(true);
+    expect(incremental.context?.used_tokens).toBe(400);
+    const appendIndex = recentServerPerf()
+      .filter((entry) => entry.op === "omp_timeline_index")
+      .slice(-1)[0];
+    expect(appendIndex?.index_mode).toBe("append");
+    expect(appendIndex?.cache_hit).toBe(false);
+
+    const later = new Date(Date.now() + 5_000);
+    utimesSync(file, later, later);
+    const rebuilt = await fx.service.handle("list", { scope_key: scope, limit: 50 });
+    expect(rebuilt.ok).toBe(true);
+    expect(rebuilt.context?.used_tokens).toBe(400);
+    const fullIndex = recentServerPerf()
+      .filter((entry) => entry.op === "omp_timeline_index")
+      .slice(-1)[0];
+    expect(fullIndex?.index_mode).toBe("full");
+
+    const shape = (reply: typeof incremental) =>
+      reply.items.map((item) => ({
+        item_id: item.item_id,
+        tool_call_id: item.tool_call_id,
+        kind: item.kind,
+        summary_line: item.summary_line,
+        manageable: item.manageable,
+        source: item.source,
+      }));
+    expect(shape(incremental)).toEqual(shape(rebuilt));
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("OMP append index handles an unterminated trailing line exactly once", async () => {
+  const fx = setupFixture("paseo-omp-append-partial-");
+  try {
+    const scope = "omp:default:append-partial:default";
+    const sessDir = join(fx.home, ".omp", "agent", "sessions", "proj");
+    mkdirSync(sessDir, { recursive: true });
+    const file = join(sessDir, "2026_append-partial.jsonl");
+    const userLine = (id: string, ts: number, text: string) =>
+      JSON.stringify({
+        type: "message",
+        id,
+        message: { role: "user", timestamp: ts, content: text },
+      });
+    writeFileSync(file, `${userLine("u0", 1001, "first")}\n${userLine("u1", 1002, "second")}`);
+    fx.store.register(scope, {
+      adapter_id: "omp",
+      adapter_protocol: 1,
+      capabilities: { hide: true, summarize: true, unhide: true },
+      enabled: true,
+      instance_id: "test",
+    });
+
+    const first = await fx.service.handle("list", { scope_key: scope, limit: 50 });
+    expect(first.ok).toBe(true);
+    expect(first.items.filter((item) => item.kind === "user").length).toBe(2);
+
+    appendFileSync(file, `\n${userLine("u2", 1003, "third")}\n`);
+    const second = await fx.service.handle("list", { scope_key: scope, limit: 50 });
+    expect(second.ok).toBe(true);
+    expect(second.items.filter((item) => item.kind === "user").length).toBe(3);
+    const appendedIndex = recentServerPerf()
+      .filter((entry) => entry.op === "omp_timeline_index")
+      .slice(-1)[0];
+    expect(appendedIndex?.index_mode).toBe("append");
+
+    appendFileSync(
+      file,
+      `{"type":"message","id":"u3","message":{"role":"user","content":"partial`,
+    );
+    const partial = await fx.service.handle("list", { scope_key: scope, limit: 50 });
+    expect(partial.ok).toBe(true);
+    expect(partial.items.filter((item) => item.kind === "user").length).toBe(3);
+
+    appendFileSync(file, ` tail"}}\n`);
+    const completed = await fx.service.handle("list", { scope_key: scope, limit: 50 });
+    expect(completed.ok).toBe(true);
+    expect(completed.items.filter((item) => item.kind === "user").length).toBe(4);
+    expect(
+      completed.items.filter((item) => item.summary_line === "partial tail").length,
+    ).toBe(1);
+    const completedIndex = recentServerPerf()
+      .filter((entry) => entry.op === "omp_timeline_index")
+      .slice(-1)[0];
+    expect(completedIndex?.index_mode).toBe("append");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("OMP index falls back to a full rebuild when appended lines invalidate old records", async () => {
+  const fx = setupFixture("paseo-omp-append-fallback-");
+  try {
+    const scope = "omp:default:append-fallback:default";
+    const sessDir = join(fx.home, ".omp", "agent", "sessions", "proj");
+    mkdirSync(sessDir, { recursive: true });
+    const file = join(sessDir, "2026_append-fallback.jsonl");
+    writeFileSync(
+      file,
+      [
+        JSON.stringify({
+          type: "message",
+          id: "u0",
+          message: { role: "user", timestamp: 1001, content: "fallback seed" },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "a0",
+          message: {
+            role: "assistant",
+            timestamp: 1002,
+            content: [
+              {
+                type: "toolCall",
+                id: "call_old",
+                name: "read",
+                arguments: { path: "/tmp/fallback" },
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "t0",
+          message: {
+            role: "toolResult",
+            toolCallId: "call_old",
+            toolName: "read",
+            isError: false,
+            content: [{ type: "text", text: "fallback output" }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+    fx.store.register(scope, {
+      adapter_id: "omp",
+      adapter_protocol: 1,
+      capabilities: { hide: true, summarize: true, unhide: true },
+      enabled: true,
+      instance_id: "test",
+    });
+
+    const first = await fx.service.handle("list", { scope_key: scope, limit: 50 });
+    expect(first.ok).toBe(true);
+    const firstItem = first.items.find((item) => item.tool_call_id === "call_old");
+    expect(firstItem?.manageable).toBe(true);
+
+    appendFileSync(
+      file,
+      JSON.stringify({
+        type: "message",
+        id: "t1",
+        message: {
+          role: "toolResult",
+          toolCallId: "call_old",
+          toolName: "read",
+          isError: false,
+          content: [{ type: "text", text: "duplicate result" }],
+        },
+      }) + "\n",
+    );
+
+    clearServerPerf();
+    const second = await fx.service.handle("list", { scope_key: scope, limit: 50 });
+    expect(second.ok).toBe(true);
+    const fallbackIndex = recentServerPerf()
+      .filter((entry) => entry.op === "omp_timeline_index")
+      .slice(-1)[0];
+    expect(fallbackIndex?.index_mode).toBe("full");
+    const secondItem = second.items.find((item) => item.tool_call_id === "call_old");
+    expect(secondItem?.manageable).toBe(false);
+
+    appendFileSync(
+      file,
+      JSON.stringify({ type: "compaction", firstKeptEntryId: "u0" }) + "\n",
+    );
+    clearServerPerf();
+    const third = await fx.service.handle("list", { scope_key: scope, limit: 50 });
+    expect(third.ok).toBe(true);
+    const compactionIndex = recentServerPerf()
+      .filter((entry) => entry.op === "omp_timeline_index")
+      .slice(-1)[0];
+    expect(compactionIndex?.index_mode).toBe("full");
+  } finally {
+    fx.cleanup();
   }
 });

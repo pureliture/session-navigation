@@ -1,3 +1,7 @@
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
 export type PerfAdapterKind = "omp" | "hermes" | "unknown";
 export type PerfLaneKind = "read" | "write" | "worker" | "direct";
 
@@ -16,8 +20,10 @@ export interface PerfDiagInput {
   candidate_count?: number;
   scope_count?: number;
   byte_count?: number;
+  index_bytes?: number;
   cache_hit?: boolean;
   coalesced?: boolean;
+  index_mode?: "full" | "append";
   chunk_index?: number;
   slow_threshold_ms?: number;
   include_memory?: boolean;
@@ -39,8 +45,10 @@ export interface PerfDiagEntry {
   candidate_count?: number;
   scope_count?: number;
   byte_count?: number;
+  index_bytes?: number;
   cache_hit?: boolean;
   coalesced?: boolean;
+  index_mode?: "full" | "append";
   chunk_index?: number;
   rss_mb?: number;
   heap_used_mb?: number;
@@ -52,17 +60,70 @@ const SAFE_OP_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const SAFE_CODE_RE = /^[A-Za-z0-9_.-]{1,40}$/;
 
 const ring: PerfDiagEntry[] = [];
+const WINDOWED_PERF_OPS: Record<string, true> = {
+  list: true,
+  omp_timeline_index: true,
+  hermes_timeline_index: true,
+  hermes_timeline_cache: true,
+  perf_window_active: true,
+};
+const paseoHome = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
+const perfWindowFile =
+  process.env.SESSION_NAVIGATION_PERF_DIAG_WINDOW_FILE?.trim() ||
+  join(paseoHome, "session-navigation-perf-window.json");
 
-export type PerfDiagMode = "off" | "slow" | "verbose";
-
-export function perfDiagMode(): PerfDiagMode {
-  const raw = process.env.SESSION_NAVIGATION_PERF_DIAG?.trim().toLowerCase();
-  if (!raw || raw === "0" || raw === "false" || raw === "off") return "off";
-  if (raw === "slow") return "slow";
-  if (raw === "1" || raw === "true" || raw === "verbose" || raw === "debug") {
-    return "verbose";
+export function parsePerfWindowExpiry(raw: string): number {
+  try {
+    const value = JSON.parse(raw) as { expiresAt?: unknown } | null;
+    const expiresAt = value && typeof value === "object" ? value.expiresAt : undefined;
+    return typeof expiresAt === "number" && Number.isSafeInteger(expiresAt) && expiresAt > 0
+      ? expiresAt
+      : 0;
+  } catch {
+    return 0;
   }
-  return "off";
+}
+
+function readPerfWindowExpiry(): number {
+  try {
+    return parsePerfWindowExpiry(readFileSync(perfWindowFile, "utf8"));
+  } catch {
+    return 0;
+  }
+}
+
+const PERF_WINDOW_UNTIL = readPerfWindowExpiry();
+
+export type PerfDiagMode = "off" | "slow" | "verbose" | "window";
+
+export function isPerfWindowActive(now: number, expiresAt: number): boolean {
+  return Number.isFinite(now) && Number.isSafeInteger(expiresAt) && expiresAt > now;
+}
+
+export function shouldWritePerfEntry(
+  mode: PerfDiagMode,
+  op: string,
+  isSlow: boolean,
+): boolean {
+  return (
+    mode === "verbose" ||
+    (mode === "slow" && isSlow) ||
+    (mode === "window" && WINDOWED_PERF_OPS[op] === true)
+  );
+}
+
+export function perfDiagMode(now = Date.now()): PerfDiagMode {
+  const configured = process.env.SESSION_NAVIGATION_PERF_DIAG;
+  if (configured !== undefined) {
+    const raw = configured.trim().toLowerCase();
+    if (!raw || raw === "0" || raw === "false" || raw === "off") return "off";
+    if (raw === "slow") return "slow";
+    if (raw === "1" || raw === "true" || raw === "verbose" || raw === "debug") {
+      return "verbose";
+    }
+    return "off";
+  }
+  return isPerfWindowActive(now, PERF_WINDOW_UNTIL) ? "window" : "off";
 }
 
 export function scopeAdapterKind(scope?: unknown): PerfAdapterKind {
@@ -146,9 +207,14 @@ export function recordServerPerf(input: PerfDiagInput): PerfDiagEntry {
   const scopeCount = finiteNonNeg(input.scope_count);
   if (scopeCount !== undefined) entry.scope_count = scopeCount;
   const byteCount = finiteNonNeg(input.byte_count);
+  const indexBytes = finiteNonNeg(input.index_bytes);
+  if (indexBytes !== undefined) entry.index_bytes = indexBytes;
   if (byteCount !== undefined) entry.byte_count = byteCount;
   if (typeof input.cache_hit === "boolean") entry.cache_hit = input.cache_hit;
   if (typeof input.coalesced === "boolean") entry.coalesced = input.coalesced;
+  if (input.index_mode === "full" || input.index_mode === "append") {
+    entry.index_mode = input.index_mode;
+  }
   const chunkIndex = finiteNonNeg(input.chunk_index);
   if (chunkIndex !== undefined) entry.chunk_index = chunkIndex;
 
@@ -158,7 +224,13 @@ export function recordServerPerf(input: PerfDiagInput): PerfDiagEntry {
     durationMs >= slowThreshold ||
     (queueWaitMs !== undefined && queueWaitMs >= slowThreshold);
 
-  if (input.include_memory || mode !== "off") {
+  const windowed = mode === "window" && WINDOWED_PERF_OPS[entry.op] === true;
+  if (
+    input.include_memory ||
+    mode === "slow" ||
+    mode === "verbose" ||
+    windowed
+  ) {
     const mem = process.memoryUsage();
     entry.rss_mb = Math.round((mem.rss / (1024 * 1024)) * 10) / 10;
     entry.heap_used_mb = Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10;
@@ -169,7 +241,7 @@ export function recordServerPerf(input: PerfDiagInput): PerfDiagEntry {
     ring.splice(0, ring.length - MAX_PERF_DIAG_ENTRIES);
   }
 
-  if (mode === "verbose" || (mode === "slow" && isSlow)) {
+  if (shouldWritePerfEntry(mode, entry.op, isSlow)) {
     try {
       process.stderr.write(`[session-nav:perf] ${JSON.stringify(entry)}\n`);
     } catch {
@@ -178,6 +250,14 @@ export function recordServerPerf(input: PerfDiagInput): PerfDiagEntry {
   }
 
   return entry;
+}
+if (perfDiagMode() === "window") {
+  recordServerPerf({
+    op: "perf_window_active",
+    duration_ms: 0,
+    ok: true,
+    lane: "direct",
+  });
 }
 
 export function recentServerPerf(limit = MAX_PERF_DIAG_ENTRIES): PerfDiagEntry[] {

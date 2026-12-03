@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 ENGINE_PROTOCOL_VERSION = 1
 ADAPTER_PROTOCOL_VERSION = 1
 
@@ -50,7 +50,7 @@ def check_protocol(conn: sqlite3.Connection) -> None:
         schema = int(meta.get("schema_version", "1"))
     except (ValueError, TypeError) as exc:
         raise EngineProtocolError("Invalid engine protocol/schema version") from exc
-    if protocol != ENGINE_PROTOCOL_VERSION or schema not in (1, 2):
+    if protocol != ENGINE_PROTOCOL_VERSION or schema not in (1, 2, 3):
         raise EngineProtocolError(f"Unsupported engine protocol={protocol}, schema={schema}")
 
 
@@ -165,6 +165,8 @@ _SCHEMA_SQL = """
             PRIMARY KEY(scope_key, item_id),
             UNIQUE(scope_key, tool_call_id, content_sha256, invocation_digest, result_position)
         );
+        CREATE INDEX IF NOT EXISTS idx_items_scope_created_item
+            ON items(scope_key, created_at, item_id);
 
         CREATE TABLE IF NOT EXISTS identities (
             scope_key TEXT NOT NULL,
