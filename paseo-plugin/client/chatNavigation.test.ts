@@ -1451,3 +1451,371 @@ test("seek keeps sweeping up right after older pagination despite spurious fresh
   // Must keep paging upward, never jump back down past the start.
   expect(Math.max(...seenTops)).toBeLessThanOrEqual(65 + 709 * 2);
 });
+
+test("UUID-prefixed user prompt ignores better-paseo tool/thought rows that embed UUID or full prompt", async () => {
+  const promptText = "1d347bc9-0164-4593-93a4-4dbf3119a9ae 세션에서 세션압축이안되네 왜이러는거지?";
+  const userRow: Row = {
+    ...row("msg:user:1796133698033:aaa111", "user"),
+    timeline_index: 0,
+    summary_line: promptText,
+    message_text: promptText,
+  };
+  const evalTool: Row = {
+    ...row("display_1", "tool"),
+    tool_call_id: "call_eval_1|fc_1",
+    tool_name: "eval",
+    timeline_index: 1,
+    summary_line: "sessions 100",
+  };
+  const bashTool: Row = {
+    ...row("display_2", "tool"),
+    tool_call_id: "call_bash_2|fc_2",
+    tool_name: "bash",
+    timeline_index: 2,
+    summary_line: "daemon logs",
+  };
+  const assistantRow: Row = {
+    ...row("msg:assistant:1796134000000:bbb222", "assistant"),
+    timeline_index: 3,
+    summary_line: "확인했습니다",
+    message_text: "확인했습니다",
+  };
+  const rows = [userRow, evalTool, bashTool, assistantRow];
+
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 10000;
+  root.clientHeight = 700;
+  root.scrollTop = 7000;
+  const doc = new Element().add(root);
+
+  const userNode = new Element(
+    {
+      "data-index": "0",
+      "data-history-row-id": "better-paseo/draft_msg_1796133697854:initial-message/0",
+      "data-message-id": "draft_msg_1796133697854:initial-message",
+      "data-plugin-row": "true",
+    },
+    promptText,
+  );
+  const thoughtNode = new Element(
+    {
+      "data-index": "1",
+      "data-history-row-id": "better-paseo/thought_1/0",
+      "data-message-id": "thought_1",
+    },
+    `Checking ${promptText}`,
+  );
+  const evalNode = new Element(
+    {
+      "data-index": "2",
+      "data-history-row-id": "better-paseo/agent_tool_call_eval_1|fc_1/0",
+      "data-message-id": "agent_tool_call_eval_1|fc_1",
+    },
+    `eval\nsessions 100\n01a231e9 ${promptText}`,
+  );
+  const bashNode = new Element(
+    {
+      "data-index": "3",
+      "data-history-row-id": "better-paseo/agent_tool_call_bash_2|fc_2/0",
+      "data-message-id": "agent_tool_call_bash_2|fc_2",
+    },
+    `bash\nrg 1d347bc9-0164-4593-93a4-4dbf3119a9ae daemon.log\nws_slow_request`,
+  );
+  const astNode = new Element(
+    {
+      "data-index": "4",
+      "data-history-row-id": "better-paseo/ast-msg-1/0",
+      "data-message-id": "ast-msg-1",
+    },
+    "확인했습니다",
+  );
+  root.add(userNode, thoughtNode, evalNode, bashNode, astNode);
+
+  const found = await scrollToMessageInChat(userRow, rows, { document: doc });
+  expect(found).toBe(true);
+  expect(userNode.scrolled).toBe(true);
+  expect(thoughtNode.scrolled).toBe(false);
+  expect(evalNode.scrolled).toBe(false);
+  expect(bashNode.scrolled).toBe(false);
+});
+
+test("unmounted UUID-prefixed prompt never false-matches mounted tool logs and paginates older to load target", async () => {
+  const promptText = "1d347bc9-0164-4593-93a4-4dbf3119a9ae 세션에서 세션압축이안되네 왜이러는거지?";
+  const userRow: Row = {
+    ...row("msg:user:1796133698033:aaa111", "user"),
+    timeline_index: 0,
+    summary_line: promptText,
+    message_text: promptText,
+  };
+  const bashTool: Row = {
+    ...row("display_1", "tool"),
+    tool_call_id: "call_bash_log|fc_1",
+    tool_name: "bash",
+    timeline_index: 1,
+    summary_line: "rg daemon logs",
+  };
+  const sendTool: Row = {
+    ...row("display_2", "tool"),
+    tool_call_id: "call_send_prompt|fc_2",
+    tool_name: "send_agent_prompt",
+    timeline_index: 2,
+    summary_line: "send_agent_prompt",
+  };
+  const rows = [userRow, bashTool, sendTool];
+
+  const makeTailRoot = () => {
+    const root = new Element({ "data-testid": "agent-chat-scroll" });
+    root.scrollHeight = 8000;
+    root.clientHeight = 700;
+    root.scrollTop = 7300;
+    const bashNode = new Element(
+      {
+        "data-index": "0",
+        "data-history-row-id": "better-paseo/agent_tool_call_bash_log|fc_1/0",
+        "data-message-id": "agent_tool_call_bash_log|fc_1",
+      },
+      `bash\nrg 1d347bc9-0164-4593-93a4-4dbf3119a9ae\n${promptText}`,
+    );
+    const sendNode = new Element(
+      {
+        "data-index": "1",
+        "data-history-row-id": "better-paseo/agent_tool_call_send_prompt|fc_2/0",
+        "data-message-id": "agent_tool_call_send_prompt|fc_2",
+      },
+      "send_agent_prompt queued",
+    );
+    root.add(bashNode, sendNode);
+    return { root, bashNode, sendNode, doc: new Element().add(root) };
+  };
+
+  // Case 1: older history loads after seeking up to top edge -> scrolls to real user message.
+  const f1 = makeTailRoot();
+  const userNode = new Element(
+    {
+      "data-index": "0",
+      "data-history-row-id": "better-paseo/draft_msg_1796133697854:initial-message/0",
+      "data-message-id": "draft_msg_1796133697854:initial-message",
+    },
+    promptText,
+  );
+  let loaded = false;
+  let clock1 = 0;
+  const found1 = await scrollToMessageInChat(userRow, rows, {
+    document: f1.doc,
+    now: () => clock1,
+    afterLoad: async () => {
+      clock1 += 120;
+      if (f1.root.scrollTop <= 2 && !loaded) {
+        loaded = true;
+        f1.root.children = [userNode, f1.bashNode, f1.sendNode];
+        userNode.parent = f1.root;
+      }
+    },
+  });
+  expect(found1).toBe(true);
+  expect(loaded).toBe(true);
+  expect(userNode.scrolled).toBe(true);
+  expect(f1.bashNode.scrolled).toBe(false);
+
+  // Case 2: target never loads -> must return false and fire onNotFound instead of jumping to bashNode.
+  const f2 = makeTailRoot();
+  let notFound = false;
+  let clock2 = 0;
+  const found2 = await scrollToMessageInChat(userRow, rows, {
+    document: f2.doc,
+    now: () => clock2,
+    noProgressTimeoutMs: 600,
+    afterLoad: async () => { clock2 += 200; },
+    onNotFound: () => { notFound = true; },
+  });
+  expect(found2).toBe(false);
+  expect(notFound).toBe(true);
+  expect(f2.bashNode.scrolled).toBe(false);
+  expect(f2.root.scrollTop).toBe(7300);
+});
+
+test("exact-ID neighbor boundary blocks false quote match even at scrollTop=0, and virtual/spinner edges guard atOlderEdge", async () => {
+  const userRow: Row = {
+    ...row("msg:user:100:first", "user"),
+    timeline_index: 0,
+    summary_line: "Check daemon logs for compaction error in session",
+    message_text: "Check daemon logs for compaction error in session",
+  };
+  const midTool: Row = {
+    ...row("display_1", "tool"),
+    tool_call_id: "call_mid_1",
+    tool_name: "read",
+    timeline_index: 1,
+    summary_line: "read",
+  };
+  const laterAst: Row = {
+    ...row("msg:assistant:200:later", "assistant"),
+    timeline_index: 2,
+    summary_line: "Quoted summary",
+    message_text: "Quoted: Check daemon logs for compaction error in session",
+  };
+  const rows = [userRow, midTool, laterAst];
+
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 5000;
+  root.clientHeight = 700;
+  root.scrollTop = 0;
+  const spinner = new Element({ "data-testid": "load-older-history-spinner" });
+  const midNode = new Element({ "data-index": "5", "data-message-id": "agent_tool_call_mid_1" }, "read output");
+  const laterAstNode = new Element(
+    { "data-index": "6", "data-message-id": "later-ast-id" },
+    "Quoted: Check daemon logs for compaction error in session",
+  );
+  root.add(spinner, midNode, laterAstNode);
+  const doc = new Element().add(root);
+
+  const realUserNode = new Element({ "data-index": "0", "data-message-id": "real-user-id" }, userRow.message_text!);
+  let clock = 0;
+  let polls = 0;
+  const found = await scrollToMessageInChat(userRow, rows, {
+    document: doc,
+    now: () => (clock += 150),
+    afterLoad: async () => {
+      polls++;
+      if (polls === 3) {
+        root.children = [realUserNode, midNode, laterAstNode];
+        realUserNode.parent = root;
+      }
+    },
+  });
+  expect(found).toBe(true);
+  expect(polls).toBeGreaterThanOrEqual(3);
+  expect(realUserNode.scrolled).toBe(true);
+  expect(laterAstNode.scrolled).toBe(false);
+});
+
+test("identityMatches handles plugin-projected tool/colon IDs and scrolls tool & collapsed group rows", async () => {
+  expect(identityMatches("better-paseo/agent_tool_call_abc|fc_def/0", "call_abc|fc_def")).toBe(true);
+  expect(identityMatches("beautiful-chat/agent_tool_call_abc/0", "call_abc")).toBe(true);
+  expect(identityMatches("better-paseo/draft_msg_1796:initial-message/0", "draft_msg_1796:initial-message")).toBe(true);
+
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 4000;
+  root.clientHeight = 700;
+  const doc = new Element().add(root);
+
+  const toolRow: Row = {
+    ...row("display_1", "tool"),
+    tool_call_id: "call_abc|fc_def",
+    tool_name: "bash",
+    timeline_index: 0,
+    summary_line: "echo ok",
+  };
+  const toolNode = new Element(
+    { "data-index": "0", "data-history-row-id": "better-paseo/agent_tool_call_abc|fc_def/0" },
+    "bash\necho ok",
+  );
+  root.add(toolNode);
+  expect(await scrollToMessageInChat(toolRow, [toolRow], { document: doc })).toBe(true);
+  expect(toolNode.scrolled).toBe(true);
+
+  // Collapsed native group row (Outline group click passes group.children[0])
+  const g1: Row = { ...row("display_g1", "tool"), tool_call_id: "call_g1", tool_name: "read", timeline_index: 0, summary_line: "read a.ts" };
+  const g2: Row = { ...row("display_g2", "tool"), tool_call_id: "call_g2", tool_name: "read", timeline_index: 1, summary_line: "read b.ts" };
+  const gRoot = new Element({ "data-testid": "agent-chat-scroll" });
+  const host = new Element({ "data-history-row-id": "agent_tool_call_g1" });
+  const group = new Element({ "data-testid": "tool-call-group" }, "2 tool calls");
+  const toggle = new Element({ role: "button", "aria-expanded": "false" });
+  const b1 = new Element({ "data-testid": "tool-call-badge" }, "read a.ts");
+  const b2 = new Element({ "data-testid": "tool-call-badge" }, "read b.ts");
+  toggle.onClick = () => {
+    toggle.attrs["aria-expanded"] = "true";
+    group.add(b1, b2);
+  };
+  group.add(toggle);
+  host.add(group);
+  gRoot.add(host);
+  expect(await scrollToMessageInChat(g1, [g1, g2], {
+    document: new Element().add(gRoot),
+    afterExpand: async () => {},
+  })).toBe(true);
+  expect(b1.scrolled).toBe(true);
+});
+
+test("agent-notification user row without <paseo-system> tag matches paseo-agent-message node and ignores normal tools", async () => {
+  const notifText =
+    "Agent 1d347bc9-0164-4593-93a4-4dbf3119a9ae (opencode 현재 무료모델만쓰는걸로아는데) errored.\n\nServer: srv_1\n\n<agent-response>\nGateway disconnected";
+  const notifRow: Row = {
+    ...row("msg:user:300:notif", "user"),
+    timeline_index: 1,
+    summary_line: notifText.slice(0, 120),
+    message_text: notifText,
+  };
+  const listTool: Row = {
+    ...row("display_0", "tool"),
+    tool_call_id: "call_list_agents",
+    tool_name: "list_agents",
+    timeline_index: 0,
+    summary_line: "agents_count=21",
+  };
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  const listNode = new Element(
+    {
+      "data-index": "0",
+      "data-history-row-id": "better-paseo/agent_tool_call_list_agents/0",
+      "data-message-id": "agent_tool_call_list_agents",
+    },
+    `list_agents\nAgent 1d347bc9-0164-4593-93a4-4dbf3119a9ae (opencode 현재 무료모델만쓰는걸로아는데)`,
+  );
+  const notifNode = new Element(
+    {
+      "data-index": "1",
+      "data-history-row-id": "better-paseo/agent_tool_paseo-agent-message:3a18d6ea-f0a0-43c5-9721-64862b2dc5eb/0",
+      "data-message-id": "agent_tool_paseo-agent-message:3a18d6ea-f0a0-43c5-9721-64862b2dc5eb",
+    },
+    `agent_errored\n${notifText}`,
+  );
+  root.add(listNode, notifNode);
+  const doc = new Element().add(root);
+
+  expect(await scrollToMessageInChat(notifRow, [listTool, notifRow], { document: doc })).toBe(true);
+  expect(notifNode.scrolled).toBe(true);
+  expect(listNode.scrolled).toBe(false);
+});
+
+test("native role guard prevents user rows from matching assistant-message nodes and vice versa", async () => {
+  const userRow: Row = {
+    ...row("msg:user:10:u1", "user"),
+    timeline_index: 0,
+    summary_line: "Please inspect the failing compaction state",
+    message_text: "Please inspect the failing compaction state",
+  };
+  const astRow: Row = {
+    ...row("msg:assistant:20:a1", "assistant"),
+    timeline_index: 1,
+    summary_line: "Compaction failed with code -32603",
+    message_text: "Compaction failed with code -32603",
+  };
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  const userDom = new Element({ "data-history-row-id": "native-u1" }).add(
+    new Element({ "data-testid": "user-message" }, "Compaction failed with code -32603"),
+  );
+  userDom.textContent = "Compaction failed with code -32603";
+  const astDom = new Element({ "data-history-row-id": "native-a1" }).add(
+    new Element({ "data-testid": "assistant-message" }, "Please inspect the failing compaction state"),
+  );
+  astDom.textContent = "Please inspect the failing compaction state";
+  root.add(
+    new Element({ "data-testid": "older-history-slot" }),
+    userDom,
+    astDom,
+  );
+  const doc = new Element().add(root);
+
+  expect(await scrollToMessageInChat(userRow, [userRow, astRow], {
+    document: doc,
+    noProgressTimeoutMs: 250,
+  })).toBe(false);
+  expect(astDom.scrolled).toBe(false);
+
+  expect(await scrollToMessageInChat(astRow, [userRow, astRow], {
+    document: doc,
+    noProgressTimeoutMs: 250,
+  })).toBe(false);
+  expect(userDom.scrolled).toBe(false);
+});
