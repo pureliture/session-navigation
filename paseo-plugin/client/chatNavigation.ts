@@ -96,13 +96,39 @@ function rowIdentityIds(row: Row): string[] {
   ].filter((v): v is string => Boolean(v));
 }
 
+const MESSAGE_TEXT_NEEDLE_MAX_LEN = 96;
+const IDENTITY_SEGMENT_PREFIXES = ["agent_tool_", "tool_call_", "message-", "call-", "turn-", "tool-"];
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function decodedSlashParts(value: string): string[] {
+  const decoded = safeDecodeURIComponent(value);
+  return [...new Set([...value.split("/").map(safeDecodeURIComponent), ...decoded.split("/")])].filter(Boolean);
+}
+
 export function identityMatches(value: string, id: string): boolean {
   if (!value || !id) return false;
-  const decoded = (() => { try { return decodeURIComponent(value); } catch { return value; } })();
+  const decoded = safeDecodeURIComponent(value);
+  const slashParts = decodedSlashParts(value);
   // Rendered chats nest the raw id: `agent_tool_turn:<turn>/<callId>`,
-  // `beautiful-chat/<mid>/<seq>`, `paseo-agent-message:<uuid>`.
-  const segments = decoded.split("/").flatMap((part) => part.split(":"));
-  if (segments.includes(id)) return true;
+  // `beautiful-chat/<mid>/<seq>`, `better-paseo/agent_tool_<callId>/0`, `paseo-agent-message:<uuid>`.
+  const segments = slashParts.flatMap((part) => [part, ...part.split(":")]);
+  if (
+    segments.some(
+      (seg) =>
+        seg === id ||
+        seg === `paseo-agent-message:${id}` ||
+        IDENTITY_SEGMENT_PREFIXES.some((prefix) => seg === `${prefix}${id}`),
+    )
+  ) {
+    return true;
+  }
   if (value === id || value === `agent_tool_${id}` || value === `paseo-agent-message:${id}` ||
     value.endsWith(`/${encodeURIComponent(id)}`) ||
     value === `message-${id}` || value === `call-${id}` || value === `turn-${id}` ||
@@ -110,9 +136,15 @@ export function identityMatches(value: string, id: string): boolean {
   return id.length >= 6 && (value.endsWith(`_${id}`) || value.endsWith(`:${id}`) || decoded.endsWith(`:${id}`) || decoded.endsWith(`/${id}`));
 }
 
-function textNeedles(hints: (string | undefined)[]): string[] {
+function textNeedles(hints: (string | undefined)[], maxLen = 36): string[] {
   const all = hints
-    .map((hint) => normalizedClean(hint ?? "").slice(0, 36))
+    .map((hint) =>
+      normalizedClean(hint ?? "")
+        .replace(/(?:…|\.{3})\s*$/u, "")
+        .trim()
+        .slice(0, maxLen)
+        .trim(),
+    )
     .filter((needle) => needle.length > 0);
   const long = all.filter((needle) => needle.length >= 4);
   if (long.length > 0) return [...new Set(long)];
@@ -175,6 +207,93 @@ export function visibleChatValues(doc: any): string[] | null {
     IDENTITY_ATTRIBUTES.map((attr) => node.getAttribute(attr)).filter((v): v is string => !!v)));
 }
 
+function nodeRowIdSegments(node: any): string[] {
+  const attrs = ["data-message-id", "data-history-row-id", "data-call-id", "data-tool-call-id"];
+  const out: string[] = [];
+  for (const attr of attrs) {
+    const val = node?.getAttribute?.(attr);
+    if (!val) continue;
+    for (const part of decodedSlashParts(val)) {
+      out.push(part, ...part.split(":"));
+    }
+  }
+  return out;
+}
+
+function domNodeHasPaseoAgentMessageId(node: any): boolean {
+  return IDENTITY_ATTRIBUTES.some((attr) => {
+    const val = node?.getAttribute?.(attr);
+    return typeof val === "string" && safeDecodeURIComponent(val).includes("paseo-agent-message:");
+  });
+}
+
+function domNodeIsToolCall(node: any): boolean {
+  if (!node) return false;
+  if (
+    node.matches?.(`${BADGE}, ${GROUP}, [data-tool-call-id], [data-call-id]`) ||
+    Boolean(node.querySelector?.(`${BADGE}, ${GROUP}, [data-tool-call-id], [data-call-id]`))
+  ) {
+    return true;
+  }
+  return nodeRowIdSegments(node).some(
+    (seg) => seg.startsWith("agent_tool_") || seg.startsWith("tool_call_"),
+  );
+}
+
+function domNodeIsThought(node: any): boolean {
+  if (!node) return false;
+  return nodeRowIdSegments(node).some((seg) => /^thought(?:[:_-]|$)/u.test(seg));
+}
+
+function isAgentNotificationRow(row: Row): boolean {
+  if (isPaseoSystemRow(row)) return true;
+  if (!row.message_text) return false;
+  const decoded = decodeXmlEntities(stripSystemBlocks(row.message_text)).trim();
+  return decoded.includes("<agent-response>") || /^Agent\s+[0-9a-f-]{8,}\b/u.test(decoded);
+}
+
+function domNodeOwnedByOtherRow(node: any, row: Row, rows: Row[], targetIdx: number): boolean {
+  const values = IDENTITY_ATTRIBUTES.map((attr) => node?.getAttribute?.(attr)).filter(Boolean) as string[];
+  if (values.length === 0) return false;
+  const targetIds = rowIdentityIds(row);
+  if (values.some((value) => targetIds.some((id) => identityMatches(value, id)))) return false;
+  return rows.some(
+    (candidate, idx) =>
+      idx !== targetIdx &&
+      values.some((value) => rowIdentityIds(candidate).some((id) => identityMatches(value, id))),
+  );
+}
+
+function hasRoleMarker(node: any, testId: string): boolean {
+  const sel = `[data-testid="${testId}"]`;
+  return Boolean(node?.matches?.(sel) || node?.querySelector?.(sel));
+}
+
+function isEligibleMessageDomNodeWithoutOwner(node: any, row: Row): boolean {
+  if (domNodeIsThought(node)) return false;
+  if (domNodeIsToolCall(node)) {
+    return domNodeHasPaseoAgentMessageId(node) && isAgentNotificationRow(row);
+  }
+  if (row.kind === "user" && hasRoleMarker(node, "assistant-message") && !hasRoleMarker(node, "user-message")) {
+    return false;
+  }
+  if (
+    (row.kind === "assistant" || row.kind === "agent") &&
+    hasRoleMarker(node, "user-message") &&
+    !hasRoleMarker(node, "assistant-message")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isEligibleMessageDomNode(node: any, row: Row, rows: Row[], targetIdx: number): boolean {
+  return (
+    isEligibleMessageDomNodeWithoutOwner(node, row) &&
+    !domNodeOwnedByOtherRow(node, row, rows, targetIdx)
+  );
+}
+
 function findIdentity(root: any, row: Row): any {
   const ids = rowIdentityIds(row);
   if (ids.length === 0) return null;
@@ -187,17 +306,30 @@ function findIdentity(root: any, row: Row): any {
   return null;
 }
 
-function findTextMatches(root: any, snippet?: string | string[], selector = ROW): any[] {
-  const needles = textNeedles(Array.isArray(snippet) ? snippet : [snippet]);
+function findTextMatches(
+  root: any,
+  snippet?: string | string[],
+  selector = ROW,
+  maxLen = 36,
+  nodeFilter?: (node: any) => boolean,
+): any[] {
+  const needles = textNeedles(Array.isArray(snippet) ? snippet : [snippet], maxLen);
   if (needles.length === 0) return [];
   return (Array.from(root.querySelectorAll(selector)) as any[]).filter((node) => {
     const raw = node.textContent ?? "";
-    return needles.some((needle) => matchesNeedle(raw, needle));
+    return needles.some((needle) => matchesNeedle(raw, needle)) && (!nodeFilter || nodeFilter(node));
   });
 }
 
-function findText(root: any, snippet?: string | string[], selector = ROW, preferLast = false): any {
-  const matches = findTextMatches(root, snippet, selector);
+function findText(
+  root: any,
+  snippet?: string | string[],
+  selector = ROW,
+  preferLast = false,
+  maxLen = 36,
+  nodeFilter?: (node: any) => boolean,
+): any {
+  const matches = findTextMatches(root, snippet, selector, maxLen, nodeFilter);
   if (matches.length === 0) return null;
   return preferLast ? matches[matches.length - 1] : matches[0];
 }
@@ -259,7 +391,8 @@ export function historyContainsRow(history: TimelineHistory, row: Row): boolean 
       ? [preview.tool_input, toolHint(preview), preview.tool_output, detail.text, detail.label, todoText]
       : [item.text, item.message, pluginText, todoText];
     const hints = kind === "tool" ? [row.summary_line, row.tool_output, toolHint(row)] : messageHints(row);
-    return textNeedles(hints).some((needle) =>
+    const needleLimit = kind === "tool" ? 36 : MESSAGE_TEXT_NEEDLE_MAX_LEN;
+    return textNeedles(hints, needleLimit).some((needle) =>
       texts.some((text) => typeof text === "string" && matchesNeedle(text, needle)),
     );
   });
@@ -462,14 +595,18 @@ type Turn = { summary: any; boundary: any };
 const before = (node: any, other: any) => !other || (node.compareDocumentPosition(other) & FOLLOWING) !== 0;
 const after = (node: any, other: any) => (other.compareDocumentPosition(node) & FOLLOWING) !== 0;
 
-function anchorOf(root: any, row: Row, from?: any): any {
+function anchorOf(root: any, row: Row, from?: any, rows?: Row[], rowIdx?: number): any {
   const direct = findIdentity(root, row);
   if (direct && (!from || after(direct, from))) return direct;
-  const needles = textNeedles(messageHints(row));
+  const needles = textNeedles(messageHints(row), MESSAGE_TEXT_NEEDLE_MAX_LEN);
   if (needles.length === 0) return null;
   return (Array.from(root.querySelectorAll(ROW)) as any[]).find((node) => {
     const raw = node.textContent ?? "";
-    return (!from || after(node, from)) && needles.some((needle) => matchesNeedle(raw, needle));
+    return (
+      (!from || after(node, from)) &&
+      needles.some((needle) => matchesNeedle(raw, needle)) &&
+      isEligibleMessageDomNode(node, row, rows ?? [], rowIdx ?? -1)
+    );
   }) ?? null;
 }
 
@@ -483,16 +620,22 @@ function rowComparisonOrder(nodes: any[], node: any, anchor: any, direction: "af
 }
 
 function rowNeedles(candidate: Row): string[] {
-  return textNeedles(
-    candidate.kind === "tool" ? [toolHint(candidate), candidate.summary_line] : messageHints(candidate),
-  );
+  return candidate.kind === "tool"
+    ? textNeedles([toolHint(candidate), candidate.summary_line], 36)
+    : textNeedles(messageHints(candidate), MESSAGE_TEXT_NEEDLE_MAX_LEN);
 }
 
-function findUniqueRowAnchor(root: any, candidate: Row): any {
+function findUniqueRowAnchor(root: any, candidate: Row, rows?: Row[], candidateIdx?: number): any {
   const direct = findIdentity(root, candidate);
   if (direct) return direct;
   if (paseoSystemMessageId(candidate)) return null;
-  const matches = findTextMatches(root, messageHints(candidate), ROW);
+  const matches = findTextMatches(
+    root,
+    messageHints(candidate),
+    ROW,
+    MESSAGE_TEXT_NEEDLE_MAX_LEN,
+    (node) => isEligibleMessageDomNode(node, candidate, rows ?? [], candidateIdx ?? -1),
+  );
   return matches.length === 1 ? matches[0] : null;
 }
 
@@ -506,10 +649,14 @@ function findRowMessageNode(
 ): any {
   const needles = rowNeedles(row);
   if (needles.length === 0) return null;
+  const targetIsToolLike = isToolLikeRow(row);
   const domRows = Array.from(root.querySelectorAll(ROW)) as any[];
   const allMatches = domRows.filter((node) => {
+    if (domNodeIsThought(node)) return false;
+    if (!targetIsToolLike && !isEligibleMessageDomNodeWithoutOwner(node, row)) return false;
     const raw = node.textContent ?? "";
-    return needles.some((needle) => matchesNeedle(raw, needle));
+    if (!needles.some((needle) => matchesNeedle(raw, needle))) return false;
+    return !domNodeOwnedByOtherRow(node, row, rows, targetIdx);
   });
   if (allMatches.length === 0) return null;
   if (mountedIndices && mountedIndices.length > 0 && targetIdx >= 0) {
@@ -530,10 +677,13 @@ function findRowMessageNode(
 
   let lowerIdx = -1;
   let lowerNode: any = null;
+  let lowerIsDirect = false;
   for (let i = targetIdx - 1; i >= 0; i--) {
-    if (isToolLikeRow(rows[i])) continue;
+    const candidateIsToolLike = isToolLikeRow(rows[i]);
+    if (candidateIsToolLike && targetIsToolLike) continue;
     const directAnchor = findIdentity(root, rows[i]);
-    const rawAnchor = directAnchor ?? findUniqueRowAnchor(root, rows[i]);
+    if (candidateIsToolLike && !directAnchor) continue;
+    const rawAnchor = directAnchor ?? findUniqueRowAnchor(root, rows[i], rows, i);
     const anchor = rawAnchor && !domRows.includes(rawAnchor) ? (rawAnchor.closest?.(ROW) ?? rawAnchor) : rawAnchor;
     if (
       anchor &&
@@ -541,16 +691,20 @@ function findRowMessageNode(
     ) {
       lowerIdx = i;
       lowerNode = anchor;
+      lowerIsDirect = Boolean(directAnchor);
       break;
     }
   }
 
   let upperIdx = rows.length;
   let upperNode: any = null;
+  let upperIsDirect = false;
   for (let j = targetIdx + 1; j < rows.length; j++) {
-    if (isToolLikeRow(rows[j])) continue;
+    const candidateIsToolLike = isToolLikeRow(rows[j]);
+    if (candidateIsToolLike && targetIsToolLike) continue;
     const directAnchor = findIdentity(root, rows[j]);
-    const rawAnchor = directAnchor ?? findUniqueRowAnchor(root, rows[j]);
+    if (candidateIsToolLike && !directAnchor) continue;
+    const rawAnchor = directAnchor ?? findUniqueRowAnchor(root, rows[j], rows, j);
     const anchor = rawAnchor && !domRows.includes(rawAnchor) ? (rawAnchor.closest?.(ROW) ?? rawAnchor) : rawAnchor;
     if (
       anchor &&
@@ -559,6 +713,7 @@ function findRowMessageNode(
     ) {
       upperIdx = j;
       upperNode = anchor;
+      upperIsDirect = Boolean(directAnchor);
       break;
     }
   }
@@ -573,9 +728,9 @@ function findRowMessageNode(
       (!lowerNode || rowComparisonOrder(domRows, node, lowerNode, "after")) &&
       (!upperNode || rowComparisonOrder(domRows, node, upperNode, "before")),
   );
-  // Anchors are heuristic (text-boundary guesses). A unique text match is stronger
-  // evidence than possibly-misplaced anchors: never discard the only candidate.
-  if (deduped.length === 1) return deduped[0];
+  // Heuristic text anchors can be misplaced; allow a unique text match to survive
+  // unless an exact-ID neighbor anchor strictly excludes it.
+  if (deduped.length === 1 && !lowerIsDirect && !upperIsDirect) return deduped[0];
   if (boundedMatches.length === 0) return null;
   if (boundedMatches.length === 1) return boundedMatches[0];
 
@@ -637,7 +792,7 @@ function findTurn(root: any, rows: Row[], start: number, end: number): Turn | nu
       }
       continue;
     }
-    anchor = anchorOf(root, rows[i]);
+    anchor = anchorOf(root, rows[i], undefined, rows, i);
     if (!anchor) return null;
   }
   if (!anchor) return null;
@@ -652,7 +807,7 @@ function findTurn(root: any, rows: Row[], start: number, end: number): Turn | nu
       }
       continue;
     }
-    userBoundary = anchorOf(root, rows[j], anchor);
+    userBoundary = anchorOf(root, rows[j], anchor, rows, j);
     break;
   }
   const summary = summaries.find((candidate) => after(candidate, anchor));
@@ -693,13 +848,24 @@ function pickChatRoot(doc: any, rows: Row[], target: Row, visibleOnly = false): 
   const roots = (Array.from(doc?.querySelectorAll?.('[data-testid="agent-chat-scroll"]') ?? []) as any[]).filter((root) => !visibleOnly || visible(root));
   if (visibleOnly && roots.length !== 1) return null;
   if (roots.length <= 1) return roots[0] ?? null;
-  const messages = rows.filter((candidate) => candidate.kind !== "tool");
+  const messageEntries = rows
+    .map((candidate, index) => ({ candidate, index }))
+    .filter(({ candidate }) => candidate.kind !== "tool");
   const ranked = roots.map((root) => [
     root,
     findIdentity(root, target) ? 1 : 0,
-    messages.filter((candidate) => findIdentity(root, candidate)).length,
+    messageEntries.filter(({ candidate }) => findIdentity(root, candidate)).length,
     visible(root) ? 1 : 0,
-    messages.filter((candidate) => findText(root, messageHints(candidate))).length,
+    messageEntries.filter(({ candidate, index }) =>
+      findText(
+        root,
+        messageHints(candidate),
+        ROW,
+        false,
+        MESSAGE_TEXT_NEEDLE_MAX_LEN,
+        (node) => isEligibleMessageDomNode(node, candidate, rows, index),
+      ),
+    ).length,
   ] as const).sort((x, y) => (y[1] - x[1]) || (y[2] - x[2]) || (y[3] - x[3]) || (y[4] - x[4]));
   return ranked[0][0];
 }
@@ -790,14 +956,14 @@ function mountedRowIndices(root: any, rows: Row[]): { indices: number[]; virtual
       }
     }
     if (matchedById) continue;
-    if (node.matches?.(`${BADGE}, ${GROUP}`) || node.querySelector?.(GROUP)) continue;
+    if (domNodeIsToolCall(node) || domNodeIsThought(node)) continue;
     // Never treat Paseo's 40-item virtualizer `data-index` as an index into Outline `rows`.
     const raw = node.textContent ?? "";
     let longest = 0;
     let matched: number[] = [];
     rows.forEach((candidate, candidateIndex) => {
       if (candidate.kind === "tool" || paseoSystemMessageId(candidate)) return;
-      const needles = textNeedles(messageHints(candidate));
+      const needles = textNeedles(messageHints(candidate), MESSAGE_TEXT_NEEDLE_MAX_LEN);
       const needle = needles.filter((value) => matchesNeedle(raw, value)).sort((x, y) => y.length - x.length)[0];
       // Short (<=8 char) needles like "수정 결과" false-match unrelated chats and
       // poison seek direction (older target misread as newer). Only long needles
@@ -826,6 +992,40 @@ function mountedRowIndices(root: any, rows: Row[]): { indices: number[]; virtual
   return { indices: [...collected], virtual };
 }
 
+function scrollPositionMetrics(scrollable: any, doc: any): {
+  extent: number;
+  position: number;
+  negative: boolean;
+  inverted: boolean;
+} {
+  const extent = Math.max(0, (scrollable?.scrollHeight ?? 0) - (scrollable?.clientHeight ?? 0));
+  const scrollTop = typeof scrollable?.scrollTop === "number" ? scrollable.scrollTop : 0;
+  const style = doc?.defaultView?.getComputedStyle?.(scrollable);
+  const negative = style?.flexDirection === "column-reverse" || scrollTop < 0;
+  const inverted =
+    !negative &&
+    (style?.transform === "scaleY(-1)" ||
+      /^matrix\([^,]+,[^,]+,[^,]+,\s*-1,/.test(style?.transform ?? ""));
+  const position = negative ? scrollTop + extent : inverted ? extent - scrollTop : scrollTop;
+  return { extent, position, negative, inverted };
+}
+
+function computeScrollEdges(
+  root: any,
+  scrollable: any,
+  doc: any,
+  virtual: any[],
+): { atOlderEdge: boolean; atNewerEdge: boolean } {
+  const { extent, position } = scrollPositionMetrics(scrollable, doc);
+  const virtualAtTop =
+    virtual.length === 0 || virtual.some((node) => node.getAttribute?.("data-index") === "0");
+  const spinnerActive = Boolean(root?.querySelector?.('[data-testid="load-older-history-spinner"]'));
+  return {
+    atOlderEdge: !spinnerActive && virtualAtTop && position <= 2,
+    atNewerEdge: extent <= 0 || position >= extent - 2,
+  };
+}
+
 function seekMountedWindow(
   root: any,
   doc: any,
@@ -838,19 +1038,8 @@ function seekMountedWindow(
   const targetOrder = rowOrder(rows, targetIndex);
   const { indices: mounted, virtual } = mountedRowIndices(root, rows);
   const scrollable = chatScroller(root);
-  const extent = Math.max(0, (scrollable.scrollHeight ?? 0) - (scrollable.clientHeight ?? 0));
+  const { extent, position, negative, inverted } = scrollPositionMetrics(scrollable, doc);
   if (!(extent > 0)) return targetIndex < rows.length / 2 ? "needOlder" : "unknown";
-  const style = doc?.defaultView?.getComputedStyle?.(scrollable);
-  const negative = style?.flexDirection === "column-reverse" || scrollable.scrollTop < 0;
-  const inverted =
-    !negative &&
-    (style?.transform === "scaleY(-1)" ||
-      /^matrix\([^,]+,[^,]+,[^,]+,\s*-1,/.test(style?.transform ?? ""));
-  const position = negative
-    ? scrollable.scrollTop + extent
-    : inverted
-      ? extent - scrollable.scrollTop
-      : scrollable.scrollTop;
   if (bounds.extent !== extent) {
     bounds.low = undefined;
     bounds.high = undefined;
@@ -1078,12 +1267,8 @@ async function navigate(
   } else if (paseoSystemMessageId(row)) {
     if (await navigateLoaded(row, rows, root, version, options)) return true;
   } else {
-    const { indices: mounted } = mountedRowIndices(root, rows);
-    const extent = Math.max(0, (initialScroller?.scrollHeight ?? 0) - (initialScroller?.clientHeight ?? 0));
-    const edges = {
-      atOlderEdge: (initialScroller?.scrollTop ?? 0) <= 2,
-      atNewerEdge: extent <= 0 || (initialScroller?.scrollTop ?? 0) >= extent - 2,
-    };
+    const { indices: mounted, virtual } = mountedRowIndices(root, rows);
+    const edges = computeScrollEdges(root, initialScroller, doc, virtual);
     if (findRowMessageNode(root, rows, targetIdx, row, mounted, edges)) {
       const mountedOrders = mounted.map((idx) => rowOrder(rows, idx));
       const windowCoversTarget =
@@ -1215,13 +1400,9 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
   const isToolTarget = row.kind === "tool" || Boolean(sysMsgId);
   if (!isToolTarget) {
     if (direct) return highlightAndScroll(direct, hlOpts);
-    const { indices: mounted } = mountedRowIndices(root, rows);
+    const { indices: mounted, virtual } = mountedRowIndices(root, rows);
     const scrollable = chatScroller(root);
-    const extent = Math.max(0, (scrollable.scrollHeight ?? 0) - (scrollable.clientHeight ?? 0));
-    const edges = {
-      atOlderEdge: (scrollable.scrollTop ?? 0) <= 2,
-      atNewerEdge: extent <= 0 || (scrollable.scrollTop ?? 0) >= extent - 2,
-    };
+    const edges = computeScrollEdges(root, scrollable, doc, virtual);
     const targetOrder = targetIdx >= 0 ? rowOrder(rows, targetIdx) : -1;
     const mountedOrders = mounted.map((idx) => rowOrder(rows, idx));
     if (
@@ -1296,7 +1477,7 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
     if (anchor) {
       for (let j = end; j < rows.length; j++) {
         if (isToolLikeRow(rows[j])) continue;
-        const candidateAnchor = anchorOf(root, rows[j], anchor);
+        const candidateAnchor = anchorOf(root, rows[j], anchor, rows, j);
         if (candidateAnchor) {
           nextAnchor = candidateAnchor;
           break;
@@ -1370,13 +1551,9 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
   }
   if (!group) {
     if (sysMsgId) return highlightAndScroll(direct, groupHlOpts);
-    const { indices: mounted } = mountedRowIndices(root, rows);
+    const { indices: mounted, virtual } = mountedRowIndices(root, rows);
     const scrollable = chatScroller(root);
-    const extent = Math.max(0, (scrollable.scrollHeight ?? 0) - (scrollable.clientHeight ?? 0));
-    const edges = {
-      atOlderEdge: (scrollable.scrollTop ?? 0) <= 2,
-      atNewerEdge: extent <= 0 || (scrollable.scrollTop ?? 0) >= extent - 2,
-    };
+    const edges = computeScrollEdges(root, scrollable, doc, virtual);
     return highlightAndScroll(
       direct ?? findRowMessageNode(root, rows, targetIdx, row, mounted, edges),
       groupHlOpts,
