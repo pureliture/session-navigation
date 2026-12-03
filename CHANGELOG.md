@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased — manage-context rename (OMP/Hermes)
+
+- OMP npm package renamed `@tkdgur1756/session-navigation-omp` →
+  `@pureliture/manage-context-omp`; OMP overlay command renamed
+  `/session-navigation` → `/manage-context`.
+- Hermes plugin renamed `session-navigation` → `manage-context`
+  (`plugin.yaml`, catalog draft, install commands). Paseo keeps managing
+  both the new `manage-context` and legacy `session-navigation` Hermes
+  config entries and install paths during migration.
+- Unchanged for compatibility: SQLite state path
+  (`~/.local/share/session-navigation/state.sqlite3`), Hermes
+  `session_navigation` toolset key, toggle lock/journal filenames, Python
+  import packages, and the Paseo `Session navigation` name/scope.
+- Migration: uninstall/remove the old OMP extension and Hermes plugin dir,
+  install the new packages, and restart the hosts.
+
 ## 0.1.0 — release preparation
 
 Publication and registry/catalog approval are separate steps; see

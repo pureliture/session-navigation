@@ -9,7 +9,7 @@ from hermes_cli.plugins import discover_plugins, get_plugin_manager
 from run_agent import AIAgent
 
 discover_plugins()
-plugins = [item for item in get_plugin_manager().list_plugins() if item["name"] == "session-navigation"]
+plugins = [item for item in get_plugin_manager().list_plugins() if item["name"] == "manage-context"]
 Path(spec["output"], "plugins.json").write_text(json.dumps(plugins, default=str, indent=2))
 assert spec["arm"] != "B" or any(item["enabled"] and item["tools"] == 5 and item["middleware"] == 1 for item in plugins), "B plugin must be loaded with all tools and middleware"
 agent = AIAgent(model="z-ai/glm-5.3-flash", provider="custom", api_mode="chat_completions",

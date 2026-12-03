@@ -1,4 +1,4 @@
-"""Reference Hermes plugin wiring for session-navigation (S4, M2-3).
+"""Reference Hermes plugin wiring for manage-context (S4, M2-3).
 
 This is the host-process shim between Hermes and the pure helpers
 (`payload`, `session`, `handlers`). It owns everything host-specific:
@@ -66,7 +66,7 @@ from session_navigation.transport import Summarizer, SummarizerError
 
 logger = logging.getLogger(__name__)
 
-SOURCE = "session-navigation-hermes"
+SOURCE = "manage-context-hermes"
 ADAPTER_ID = "hermes"
 TOOLSET = "session_navigation"
 
@@ -91,7 +91,7 @@ MANAGE_TOOL = "manage_context"
 #: fixed text (never per-session state) rendered once per new session; when
 #: the host lacks the section API or the plugin loads disabled, only the
 #: tool descriptions carry the protocol.
-SUPERVISION_SECTION_ID = "session-navigation.human-supervision"
+SUPERVISION_SECTION_ID = "manage-context.human-supervision"
 SUPERVISION_SECTION_MAX_CHARS = 1200
 SUPERVISION_SECTION_TEXT = (
     "When [context-navigation] lists unneeded completed tool outputs (or after a large tool batch), before sending "

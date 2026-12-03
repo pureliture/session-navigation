@@ -34,8 +34,8 @@ function makePi() {
 
 test("registers /session-navigation command", () => {
   const { commands } = makePi();
-  expect(commands["session-navigation"]).toBeDefined();
-  expect(typeof commands["session-navigation"].handler).toBe("function");
+  expect(commands["manage-context"]).toBeDefined();
+  expect(typeof commands["manage-context"].handler).toBe("function");
 });
 
 test("headless mode aborts without custom UI", async () => {
@@ -55,7 +55,7 @@ test("headless mode aborts without custom UI", async () => {
     },
     sessionManager: { getSessionId: () => "s" },
   };
-  await commands["session-navigation"].handler("", ctx);
+  await commands["manage-context"].handler("", ctx);
   expect(customCalled).toBe(false);
   expect(ctx._aborted).toBe(true);
 });
@@ -76,6 +76,6 @@ test("tui mode opens custom overlay", async () => {
     abort: () => {},
     sessionManager: { getSessionId: () => "s" },
   };
-  await commands["session-navigation"].handler("", ctx);
+  await commands["manage-context"].handler("", ctx);
   expect(overlay).toBe(true);
 });

@@ -1,4 +1,4 @@
-"""Reference Hermes plugin wiring for session-navigation (S4, M2-3).
+"""Reference Hermes plugin wiring for manage-context (S4, M2-3).
 
 This is the host-process shim between Hermes and the pure helpers
 (`payload`, `session`, `handlers`). It owns everything host-specific:
@@ -189,12 +189,12 @@ def register(ctx: Any) -> PluginState:
                 max_chars=SUPERVISION_SECTION_MAX_CHARS,
             )
         except Exception:
-            logger.debug("session-navigation: system prompt section unavailable")
+            logger.debug("manage-context: system prompt section unavailable")
     try:
         from . import command as _nav_command
 
         _nav_command.register(ctx, state)
     except Exception:
-        logger.debug("session-navigation: /nav command registration unavailable")
-    logger.debug("session-navigation plugin registered (profile=%s)", profile)
+        logger.debug("manage-context: /nav command registration unavailable")
+    logger.debug("manage-context plugin registered (profile=%s)", profile)
     return state

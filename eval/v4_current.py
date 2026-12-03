@@ -70,12 +70,12 @@ def run_one(base, server, host, case, rep, attempt, args):
     env["PYTHONPATH"] = os.pathsep.join([str(ROOT / "src"), *args.python_paths])
     if host == "hermes":
         env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
-        plugin = home / "plugins/session-navigation"
+        plugin = home / "plugins/manage-context"
         plugin.mkdir(parents=True)
         for name in ("__init__.py", "plugin.yaml"):
             shutil.copyfile(ROOT / "hermes-plugin" / name, plugin / name)
         shutil.copytree(ROOT / "hermes-plugin/vendor", plugin / "vendor", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        (home / "config.yaml").write_text("plugins:\n  enabled: [session-navigation]\n  entries:\n    session-navigation:\n      settings:\n        enabled: true\n")
+        (home / "config.yaml").write_text("plugins:\n  enabled: [manage-context]\n  entries:\n    manage-context:\n      settings:\n        enabled: true\n")
     command = (["bun", str(ROOT / "eval/v2_omp.ts")] if host == "omp" else
                [str(args.hermes_python), str(ROOT / "eval/v2_hermes.py")]) + [str(output / "spec.json")]
     print("START", identity, flush=True)

@@ -1,4 +1,4 @@
-# Session Navigation for OMP
+# Manage Context for OMP
 
 An npm-style extension for `@oh-my-pi/pi-coding-agent` (tested with 18.18.3).
 Hide is deterministic, Summarize uses the session model, and Unhide restores
@@ -10,16 +10,16 @@ Requires **Bun >=1.4.4** (1.4.4 is tested; older Bun releases are unverified).
 OMP가 실제로 로드한 SQLite **3.51.3 이상**이 필요합니다. 상태 DB가 DELETE
 모드여도 같은 기준을 적용합니다. WAL 수정이 백포트된 SQLite 3.44.6과 3.50.7도
 이 최소 버전 정책에서는 허용하지 않습니다. 버전을 확인할 수 없거나 지원하지
-않으면 session-navigation은 활성화되지 않으며 모델 요청을 차단합니다. 이전에
+않으면 manage-context는 활성화되지 않으며 모델 요청을 차단합니다. 이전에
 숨긴 컨텍스트를 동의 없이 원문으로 전송하지 않기 위한 동작입니다.
 macOS에서 Bun은 기본적으로 시스템 SQLite를 사용합니다. 새 SQLite를 설치하는
 것만으로는 선택되지 않으며, OMP가 첫 SQLite DB를 열기 전에 지정해야 합니다.
-session-navigation Worker에서는 나중에 바꿀 수 없습니다. 플랫폼별 동작은
+manage-context Worker에서는 나중에 바꿀 수 없습니다. 플랫폼별 동작은
 https://bun.sh/docs/runtime/sqlite 를 참조하세요.
 After npm publication:
 
 ```sh
-omp plugin install @tkdgur1756/session-navigation-omp@0.1.1
+omp plugin install @pureliture/manage-context-omp@0.1.1
 ```
 
 This release preparation does not claim npm publication has occurred.
@@ -46,7 +46,7 @@ into OMP's plugin dependency directory, then restart OMP:
 ```sh
 mkdir -p "$HOME/.omp/plugins"
 cd "$HOME/.omp/plugins"
-bun add /absolute/path/to/tkdgur1756-session-navigation-omp-0.1.1.tgz
+bun add /absolute/path/to/pureliture-manage-context-omp-0.1.1.tgz
 omp plugin list
 ```
 
@@ -67,7 +67,7 @@ directories, not local tarball specifications directly.
    This removes both the old CLI and `session-navigation-daemon` executable
    from that uv tool installation; it does not uninstall the Hermes plugin.
 
-The repository path `extensions/pi/session-navigation.ts` remains a thin
+The repository path `extensions/pi/manage-context.ts` remains a thin
 development shim. Build the package first; do not copy that relative-import
 shim into an autoload directory. The updated shim and packed extension share
 a process-global registration guard: the first loaded instance owns tools and
@@ -105,7 +105,7 @@ require an explicit abort/originals choice. Heartbeats are published only after
 valid session processing; freshness is informational. DELETE remains the default
 journal mode under the shared contract.
 
-Five tools, optional boundary reminders and the `/session-navigation` overlay
+Five tools, optional boundary reminders and the `/manage-context` overlay
 are retained. No automatic target selection or forced cleanup is introduced.
 
 Subagents are intentionally unsupported. At `session_start`, one centralized

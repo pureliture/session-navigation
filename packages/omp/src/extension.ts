@@ -60,7 +60,7 @@ export default function sessionNavigationExtension(
       version = "unknown";
     }
     if (!supportedSqliteVersion(version)) {
-      const message = `session-navigation: SQLite ${version}은 지원되지 않습니다. SQLite ${MINIMUM_SQLITE_VERSION} 이상이 필요합니다. 숨긴 컨텍스트를 보호할 수 없어 요청을 중단합니다.`;
+      const message = `manage-context: SQLite ${version}은 지원되지 않습니다. SQLite ${MINIMUM_SQLITE_VERSION} 이상이 필요합니다. 숨긴 컨텍스트를 보호할 수 없어 요청을 중단합니다.`;
       try { ctx.ui?.notify?.(message, "error"); } catch { /* report through the hook too */ }
       console.error(message);
       // A prior session may contain hidden context. Never send originals silently.
@@ -290,7 +290,7 @@ async function activateExtension(pi: ExtensionAPI, options: ExtensionOptions, st
         } catch {
           /* ignore */
         }
-        throw new Error(`session-navigation: ${response.error} (aborted)`);
+        throw new Error(`manage-context: ${response.error} (aborted)`);
       }
       try {
         const choices = Array.isArray(response.choices)
@@ -306,20 +306,20 @@ async function activateExtension(pi: ExtensionAPI, options: ExtensionOptions, st
           } catch {
             /* ignore */
           }
-          throw new Error("session-navigation: db_error (aborted by user choice)");
+          throw new Error("manage-context: db_error (aborted by user choice)");
         }
         ctx.ui.notify?.(
-          "session-navigation: proceeding with originals (explicit choice)",
+          "manage-context: proceeding with originals (explicit choice)",
           "warning",
         );
       } catch (err) {
-        if (err instanceof Error && err.message.includes("session-navigation: db_error")) throw err;
+        if (err instanceof Error && err.message.includes("manage-context: db_error")) throw err;
         try {
           ctx.abort?.();
         } catch {
           /* ignore */
         }
-        throw new Error("session-navigation: db_error (aborted)");
+        throw new Error("manage-context: db_error (aborted)");
       }
       return;
     }
@@ -734,9 +734,9 @@ async function activateExtension(pi: ExtensionAPI, options: ExtensionOptions, st
   }
   async function withTimeout<T>(ms: number, promise: Promise<T>, signal: AbortSignal): Promise<T> {
     const deadline = Promise.withResolvers<never>();
-    const abort = (): void => deadline.reject(new Error("session-navigation: summarize cancelled"));
+    const abort = (): void => deadline.reject(new Error("manage-context: summarize cancelled"));
     const timer = setTimeout(
-      () => deadline.reject(new Error("session-navigation: summarize timeout")),
+      () => deadline.reject(new Error("manage-context: summarize timeout")),
       ms,
     );
     signal.addEventListener("abort", abort, { once: true });

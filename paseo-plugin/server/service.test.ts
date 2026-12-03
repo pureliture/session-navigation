@@ -2625,7 +2625,7 @@ test("Hermes YAML patching uses Document AST to preserve flow strings, block sca
     model: "gpt-5",
     plugins: {
       entries: {
-        "session-navigation": {
+        "manage-context": {
           settings: {
             enabled: true,
           },
@@ -2654,7 +2654,7 @@ test("Hermes YAML patching uses Document AST to preserve flow strings, block sca
     model: "gpt-5",
     plugins: {
       entries: {
-        "session-navigation": {
+        "manage-context": {
           settings: {
             enabled: true,
           },
@@ -3241,7 +3241,7 @@ test("dangling toggle symlinks are rejected and non-string YAML keys outside the
   const yaml = "ports:\n  8080: http\n";
   expect(readHermesPluginEnabled(yaml)).toBe(false);
   const patched = patchHermesConfigYaml(yaml, true);
-  expect(patched).toContain("session-navigation");
+  expect(patched).toContain("manage-context");
   expect(patched).toContain("8080");
 });
 
@@ -3387,4 +3387,57 @@ test("Hermes profile mismatch refuses mutations fail-closed while preserving mat
   expect(manageOk.ok).toBe(true);
   expect(store.items(otherChildScope)).toHaveLength(1);
   expect(store.items("hermes:work:rot-child:unknown")).toHaveLength(0);
+});
+
+test("Hermes manage-context entry key and install dir are preferred with legacy fallback", () => {
+  const renamed = [
+    "model: gpt-5",
+    "plugins:",
+    "  entries:",
+    "    manage-context:",
+    "      settings:",
+    "        enabled: false",
+    "",
+  ].join("\n");
+  expect(readHermesPluginEnabled(renamed)).toBe(false);
+  const patched = patchHermesConfigYaml(renamed, true);
+  expect(readHermesPluginEnabled(patched)).toBe(true);
+  expect(patched).toContain("manage-context:");
+
+  const created = patchHermesConfigYaml("model: gpt-5\n", true);
+  expect(created).toContain("manage-context:");
+  expect(readHermesPluginEnabled(created)).toBe(true);
+
+  const legacy = [
+    "model: gpt-5",
+    "plugins:",
+    "  entries:",
+    "    session-navigation:",
+    "      settings:",
+    "        enabled: false",
+    "",
+  ].join("\n");
+  const legacyPatched = patchHermesConfigYaml(legacy, true);
+  expect(readHermesPluginEnabled(legacyPatched)).toBe(true);
+  expect(legacyPatched).toContain("session-navigation:");
+
+  const home = mkdtempSync(join(tmpdir(), "session-nav-manage-context-"));
+  try {
+    const pluginDir = join(home, ".hermes/plugins/manage-context/vendor");
+    mkdirSync(join(home, ".hermes/plugins/manage-context"), { recursive: true });
+    cpSync(resolve(import.meta.dir, "../../hermes-plugin/vendor"), pluginDir, { recursive: true });
+    const check = inspectHermesPluginInstall(home);
+    expect(check.pluginInstalled).toBe(true);
+    expect(check.protectionSupportedOnDisk).toBe(true);
+    expect(check.pluginDirs[0]).toContain("manage-context");
+
+    const legacyDir = join(home, ".hermes/plugins/session-navigation/vendor");
+    mkdirSync(join(home, ".hermes/plugins/session-navigation"), { recursive: true });
+    cpSync(resolve(import.meta.dir, "../../hermes-plugin/vendor"), legacyDir, { recursive: true });
+    const checkBoth = inspectHermesPluginInstall(home);
+    expect(checkBoth.pluginDirs).toHaveLength(1);
+    expect(checkBoth.pluginDirs[0]).toContain("manage-context");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

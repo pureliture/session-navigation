@@ -25,12 +25,12 @@ export function registerOverlay(
   { sessionId, getCandidate, rpc, manageChosen }: OverlayActions,
 ): void {
   if (typeof pi.registerCommand === "function") {
-    pi.registerCommand("session-navigation", {
+    pi.registerCommand("manage-context", {
       description: "Open the session navigation panel",
       handler: async (_args: string, ctx: any) => {
         if (ctx?.mode !== "tui") {
           try {
-            ctx?.ui?.notify?.("session-navigation requires an interactive TUI", "warning");
+            ctx?.ui?.notify?.("manage-context requires an interactive TUI", "warning");
           } catch {
             /* ignore */
           }

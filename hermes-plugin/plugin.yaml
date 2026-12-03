@@ -1,4 +1,4 @@
-name: session-navigation
+name: manage-context
 version: 0.1.0
 manifest_version: 1
 requires_hermes: ">=0.20.1"

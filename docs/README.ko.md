@@ -87,7 +87,7 @@ https://github.com/user-attachments/assets/2150dbbb-d2a3-433e-8b30-c31101646183
 - 도구 결과의 Hide / Summarize / Unhide와 SQLite 영속화.
 - Paseo Explorer의 **+ → Session navigation**, 보이는 세션 자동 추적과 선택적 고정.
 - 원본과 모델에 전달되는 대체문을 나란히 보는 읽기 전용 Preview.
-- OMP의 컨텍스트 도구와 `/session-navigation` UI, Hermes의 컨텍스트 도구와 `/nav` 명령.
+- OMP의 컨텍스트 도구와 `/manage-context` UI, Hermes의 컨텍스트 도구와 `/nav` 명령.
 - 사용자·assistant 메시지의 컨텍스트 제외와 복원. 호스트 원본은 유지합니다.
 - `manage_context`를 작업 단위마다 반복 호출하는 에이전트 주도 정리. `summarize`/`auto`는 실행 시간순 시퀀스를 32 KiB 청크와 롤링 컨텍스트 전달(단일 >32 KiB 출력은 핵심 발췌)로 묶어 각 슬롯의 자립형 1줄 스텝 흔적과 마지막 슬롯의 `[Sequence summary]` 통합 서사로 저장하며 개별 Unhide 호환을 유지합니다.
 - 컨텍스트 점유율(%)이나 사용자 대화 요청과 무관하게, 비변이 도구 실행 직후 신규 누적 미정리 후보가 `>=32 KiB` 이상일 때(정리 시 또는 단일 턴 `+100 KiB` 추가 누적 시 재무장, 소형 호출 및 `unhide` 직후 증가분 억제) 전체 후보 ID 행을 요청 사본 끝에 직접 안내.
@@ -143,18 +143,18 @@ Explorer의 **+ → Session navigation**을 선택하면 데스크톱, 모바일
 Bun 최소 요구 버전은 검증된 최저 버전인 **1.4.4**입니다. npm 게시 후:
 
 ```bash
-omp plugin install @tkdgur1756/session-navigation-omp@0.1.0
+omp plugin install @pureliture/manage-context-omp@0.1.0
 ```
 
 게시 전 개발 설치는 `bun run packages/omp/build.ts` 후
 `omp plugin install "$PWD/packages/omp"`로 합니다. OMP 18.18.3은 로컬 tarball을
-직접 받지 않습니다. 패킹한 `tkdgur1756-session-navigation-omp-0.1.0.tgz`는
-해당 프로필의 `~/.omp/plugins`에서 `bun add /absolute/path/to/tkdgur1756-session-navigation-omp-0.1.0.tgz`로
+직접 받지 않습니다. 패킹한 `pureliture-manage-context-omp-0.1.0.tgz`는
+해당 프로필의 `~/.omp/plugins`에서 `bun add /absolute/path/to/pureliture-manage-context-omp-0.1.0.tgz`로
 설치하고 OMP를 재시작하세요. Python과 별도 core 게시물은 필요하지 않습니다.
 
 이전 Python-spawning 사본인 **`~/.omp/agent/extensions/session-navigation.ts`를 모든 해당
 프로필에서 제거하거나 비활성화**하세요. 예전 사본은 새 중복 로딩 guard에 참여할 수 없습니다.
-저장소의 `extensions/pi/session-navigation.ts`는 개발용 상대 경로 shim이므로 autoload
+저장소의 `extensions/pi/manage-context.ts`는 개발용 상대 경로 shim이므로 autoload
 디렉터리에 복사하지 마세요. `SESSION_NAVIGATION_DAEMON` 환경변수는 더 이상 사용하지 않습니다.
 [OMP 패키지 안내](../packages/omp/README.md)에서 설치·상태 이관·검사를 확인하세요.
 upstream **pi**와의 호환성은 검증하지 않았습니다.
@@ -162,7 +162,7 @@ upstream **pi**와의 호환성은 검증하지 않았습니다.
 ### Hermes Python 플러그인
 
 최소 요구 버전은 **Hermes >=0.20.1**입니다(API 제공 시점 기준이며 해당 구버전의 live acceptance는 별도 검증하지 않았습니다).
-카탈로그 승인 후에는 `hermes plugins install session-navigation`으로 설치합니다.
+카탈로그 승인 후에는 `hermes plugins install manage-context`으로 설치합니다.
 승인 전에는 아래 Git 설치를 사용하세요. wheel 설치만으로 호스트에 등록되지는 않습니다.
 
 실제 ACP 검증에는 Hermes 소스 `cdf7ea4d0893e3cdd4ea9b2c12a554bda1164dd8`을,
@@ -172,8 +172,8 @@ Python은 Hermes 자체 관리 런타임으로 제공하며 공통 CLI 설치는
 
 ```bash
 hermes plugins install pureliture/session-navigation/hermes-plugin --ref main --no-enable
-hermes plugins enable session-navigation
-hermes config set plugins.entries.session-navigation.settings.enabled true
+hermes plugins enable manage-context
+hermes config set plugins.entries.manage-context.settings.enabled true
 ```
 
 원하는 Hermes 프로필에서 설치·활성화하세요. 고정 설치에는 `--ref main` 대신 검토한
@@ -211,7 +211,7 @@ Python 모듈 캐시를 비우지 않습니다. 로드된 소스와 vendor의 fi
 ## 사용법
 
 Paseo에서는 행의 Hide / Summarize / Unhide를 사용하고 Preview에서 원본과 대체문을 확인합니다.
-OMP의 `/session-navigation`는 대화형 목록을 엽니다. Hermes에서는 다음 명령을 같은 대화에서 사용합니다.
+OMP의 `/manage-context`는 대화형 목록을 엽니다. Hermes에서는 다음 명령을 같은 대화에서 사용합니다.
 
 ```text
 /nav list
@@ -276,7 +276,7 @@ Hide/Unhide/Summarize 조작을 그대로 사용하는 일반 도구 행으로 �
 | `src/session_navigation/` | Hermes용 Python 엔진과 SQLite 저장소 |
 | `packages/core/` | 공통 TS 엔진과 Node/Bun SQLite 드라이버 |
 | `packages/omp/` | 번들 OMP 확장·Worker·도구·UI |
-| `extensions/pi/session-navigation.ts` | 개발용 legacy shim |
+| `extensions/pi/manage-context.ts` | 개발용 legacy shim |
 | `paseo-plugin/` | Paseo 패널·capability-gated RPC·내장 Node Worker |
 | `adapters/hermes/` | Hermes 도구, 미들웨어, `/nav`, 사용량 footer |
 | `hermes-plugin/` | Hermes 전용 manifest·loader·LICENSE·vendor Python 배포 단위 |
@@ -308,7 +308,7 @@ Python 패키지는 wheel/sdist가 빌드되지만 PyPI 게시 자동화는 아�
 
 세 호스트의 준비 버전은 **0.1.0**입니다. 아래 경로는 게시·승인 완료를 주장하지 않습니다.
 
-- **OMP:** npm `@tkdgur1756/session-navigation-omp@0.1.0`.
+- **OMP:** npm `@pureliture/manage-context-omp@0.1.0`.
 - **Paseo:** npm `@tkdgur1756/session-navigation-paseo@0.1.0` 게시 후 검토 레지스트리
   `pureliture/session-navigation`으로 제출합니다. MIT LICENSE와 내장 Worker가 tarball에 포함됩니다.
 - **Hermes:** 공식 카탈로그에서 `subdir: hermes-plugin`과 **40자리 SHA**를 고정합니다.

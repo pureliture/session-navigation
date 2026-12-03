@@ -230,7 +230,7 @@ def test_enabled_plugin_registers_static_supervision_section():
     plugin.register(ctx)
     assert len(ctx.sections) == 1
     section = ctx.sections[0]
-    assert section["id"] == "session-navigation.human-supervision"
+    assert section["id"] == "manage-context.human-supervision"
     assert section["position"] == "after_memory"
     assert section["max_chars"] == 1200
     text = section["content"]
@@ -415,7 +415,7 @@ def test_cleanup_intent_defer_or_restore_suppresses_reminder_and_force(mode, rep
     assert "[context-navigation]" not in json.dumps(non_system, ensure_ascii=False)
     assert "[context-navigation] eligible=" not in json.dumps(outgoing, ensure_ascii=False)
     assert "tool_choice" not in outgoing
-    assert llm.kwargs["purpose"] == "session-navigation-cleanup-intent"
+    assert llm.kwargs["purpose"] == "manage-context-cleanup-intent"
     assert instruction in llm.kwargs["messages"][1]["content"]
 
 
@@ -449,7 +449,7 @@ def test_cleanup_intent_unclear_or_error_keeps_advisory_only(reply, error, with_
     assert "Deferred bridge active" not in reminder
     assert "tool_choice" not in outgoing
     if llm is not None:
-        assert llm.kwargs["purpose"] == "session-navigation-cleanup-intent"
+        assert llm.kwargs["purpose"] == "manage-context-cleanup-intent"
         assert instruction in llm.kwargs["messages"][1]["content"]
 
 

@@ -154,7 +154,7 @@ def test_summarize_tracks_replacement_and_auxiliary_cannot_clear_it(setup, monke
     state.summarizer = object()
 
     def summarize(engine, store, scope, call_id, summarizer):
-        observe(ctx, aux_task="session-navigation-summarize")
+        observe(ctx, aux_task="manage-context-summarize")
         return adapter.handlers.compact(engine, store, scope, call_id)
 
     monkeypatch.setattr(adapter.factories, "_engine_summarize", summarize)

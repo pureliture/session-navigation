@@ -98,8 +98,8 @@ def test_host_manifest_parser_accepts_this_repository(host_modules) -> None:
         root / "plugin.yaml", root, "user", ""
     )
     assert manifest is not None, "the installed Hermes parser rejected plugin.yaml"
-    assert manifest.key == "session-navigation"
-    assert manifest.name == "session-navigation"
+    assert manifest.key == "manage-context"
+    assert manifest.name == "manage-context"
     assert manifest.kind == "standalone"
     assert set(manifest.provides_tools or []) == {
         "hide_context", "summarize_context", "list_context_items", "unhide_context", "manage_context",

@@ -1,4 +1,4 @@
-"""Reference Hermes plugin wiring for session-navigation (S4, M2-3).
+"""Reference Hermes plugin wiring for manage-context (S4, M2-3).
 
 This is the host-process shim between Hermes and the pure helpers
 (`payload`, `session`, `handlers`). It owns everything host-specific:
@@ -1127,7 +1127,7 @@ def _classify_cleanup_intent(state: PluginState, user_text: Any, turn_key: str) 
     try:
         result = llm.complete(
             messages=messages, timeout=12.0, max_tokens=256, temperature=0,
-            purpose="session-navigation-cleanup-intent",
+            purpose="manage-context-cleanup-intent",
         )
         raw = getattr(result, "text", None)
         if not isinstance(raw, str):
@@ -1139,7 +1139,7 @@ def _classify_cleanup_intent(state: PluginState, user_text: Any, turn_key: str) 
         if intent not in ("cleanup_allowed", "defer", "restore", "unclear"):
             raise ValueError("invalid_intent")
     except Exception as exc:
-        logger.debug("session-navigation cleanup intent classification failed (%s); advisory only", type(exc).__name__)
+        logger.debug("manage-context cleanup intent classification failed (%s); advisory only", type(exc).__name__)
         intent = "error"
     if isinstance(cache, dict):
         if len(cache) >= 64:
@@ -1317,7 +1317,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                     # Reads failed: protection cannot see what is hidden, so
                     # fail loudly (pending flag + raise) instead of blind.
                     logger.error(
-                        "session-navigation middleware cannot load hidden state: %s",
+                        "manage-context middleware cannot load hidden state: %s",
                         type(exc).__name__,
                     )
                     state.db_error_pending = True
@@ -1343,7 +1343,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                         )
                     except Exception as exc:
                         logger.error(
-                            "session-navigation middleware protection rewrite failed: %s",
+                            "manage-context middleware protection rewrite failed: %s",
                             type(exc).__name__,
                         )
                         state.db_error_pending = True
@@ -1406,7 +1406,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                 # middleware raises, so fall back to a protection-only rewrite
                 # from reads (which still work on read-only databases) instead.
                 logger.error(
-                    "session-navigation middleware step failed (%s); using protection-only fallback",
+                    "manage-context middleware step failed (%s); using protection-only fallback",
                     type(exc).__name__,
                 )
                 state.db_error_pending = True
@@ -1424,7 +1424,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                 # error log + pending flag surfaced in list output + trace reason.
                 # Model-request fail-open (original preserved) is separate from
                 # persistence-failure reporting per spec D9.
-                logger.error("session-navigation DB error during middleware: persistence failed, request proceeds with originals")
+                logger.error("manage-context DB error during middleware: persistence failed, request proceeds with originals")
                 state.db_error_pending = True
                 return {
                     "request": copy.deepcopy(request),
@@ -1436,7 +1436,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                 reason = f"applied {len(applied)}, skipped {len(skipped)}"
             other_middlewares_label = "unknown" if other_middlewares is None else str(other_middlewares)
             logger.debug(
-                "session-navigation middleware: %s (found %s, other_middlewares=%s)",
+                "manage-context middleware: %s (found %s, other_middlewares=%s)",
                 reason, step["trace"].get("found", 0), other_middlewares_label)
             request_out = step["request"]
             if isinstance(request_out, dict):
@@ -1449,7 +1449,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                 except Exception as exc:
                     # Message-unit bookkeeping must not lose the rewrite above.
                     logger.warning(
-                        "session-navigation message-unit write failed (%s); continuing with rewritten request",
+                        "manage-context message-unit write failed (%s); continuing with rewritten request",
                         type(exc).__name__,
                     )
                     state.db_error_pending = True
@@ -1469,7 +1469,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                         entries = state.store.entries(scope.scope_key())
                     except Exception as exc:
                         logger.warning(
-                            "session-navigation transcript read failed (%s); skipping reminder note",
+                            "manage-context transcript read failed (%s); skipping reminder note",
                             type(exc).__name__,
                         )
                         state.db_error_pending = True
@@ -1534,7 +1534,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                         candidates, after_tool=after_tool, step_key=seq_len)
                     if note is None:
                         logger.debug(
-                            "session-navigation cleanup reminder suppressed: reason=%s eligible=%d bytes=%d",
+                            "manage-context cleanup reminder suppressed: reason=%s eligible=%d bytes=%d",
                             reminder_reason, reminder_total, reminder_bytes,
                         )
                     if note:
@@ -1546,7 +1546,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                         )
                         if intent in ("defer", "restore"):
                             logger.debug(
-                                "session-navigation cleanup reminder suppressed: reason=intent_%s eligible=%d bytes=%d",
+                                "manage-context cleanup reminder suppressed: reason=intent_%s eligible=%d bytes=%d",
                                 intent, reminder_total, reminder_bytes,
                             )
                         else:
@@ -1574,7 +1574,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                 "reason": reason,
             }
         except Exception as exc:
-            logger.error("session-navigation middleware DB error: %s", type(exc).__name__)
+            logger.error("manage-context middleware DB error: %s", type(exc).__name__)
             try:
                 state.db_error_pending = True
             except Exception:
@@ -1616,7 +1616,7 @@ def _guarded_register(state: PluginState, scope: Scope, projecting: bool) -> boo
         _register_adapter(state, scope, projecting)
     except Exception as exc:
         logger.warning(
-            "session-navigation registration write failed (%s); protection continues",
+            "manage-context registration write failed (%s); protection continues",
             type(exc).__name__,
         )
         try:
