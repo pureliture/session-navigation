@@ -5,7 +5,7 @@ This file is the HERMES PLUGIN ROOT — the Hermes plugin manager loads it as
 
 Installed layout (a self-contained directory plugin)::
 
-    <hermes_home>/plugins/session-navigation/
+    <hermes_home>/plugins/manage-context/
         __init__.py                     <- this file (register entry point)
         plugin.yaml                     <- Hermes plugin manifest
         vendor/session_navigation/            <- the pure engine (pinned copy)
@@ -60,7 +60,7 @@ def _check_bundle(package, directory: Path) -> None:
     )
     if getattr(package, "__bundle_fingerprint__", None) != hashlib.sha256(source).hexdigest():
         raise ImportError(
-            f"session-navigation: cached {package.__name__} does not match bundled sources. "
+            f"manage-context: cached {package.__name__} does not match bundled sources. "
             "Fully restart Hermes, including its gateway, after updating the plugin; "
             "a plugin reload cannot replace cached core or adapter modules."
         )
@@ -93,6 +93,6 @@ __all__ = ["SessionNavigationEngine", "engine", "register"]
 def __getattr__(name: str):
     if name == "register" and register is None:  # pragma: no cover
         raise ImportError(
-            f"session-navigation plugin is incomplete: {_ADAPTER_IMPORT_ERROR}"
+            f"manage-context plugin is incomplete: {_ADAPTER_IMPORT_ERROR}"
         )
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -156,13 +156,13 @@ def main():
                         hermes_source=os.environ.get("HERMES_SOURCE", HERMES))
             (output / "spec.json").write_text(json.dumps(spec, indent=2))
             if arm != "A":
-                plugin = home / "plugins/session-navigation"
+                plugin = home / "plugins/manage-context"
                 plugin.mkdir(parents=True)
                 for name in ("__init__.py", "plugin.yaml"):
                     shutil.copyfile(source / name, plugin / name)
                 shutil.copytree(source / "vendor", plugin / "vendor", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            (home / "config.yaml").write_text("plugins:\n  enabled: " + ("[]" if arm == "A" else "[session-navigation]") +
-                "\n  entries:\n    session-navigation:\n      settings:\n        enabled: true\n")
+            (home / "config.yaml").write_text("plugins:\n  enabled: " + ("[]" if arm == "A" else "[manage-context]") +
+                "\n  entries:\n    manage-context:\n      settings:\n        enabled: true\n")
             env = child_environment(home, source, work, workspace)
             assert "OPENROUTER_API_KEY" not in env
             command = [os.environ.get("HERMES_PYTHON", str(Path(spec["hermes_source"]).parent / "venv/bin/python")),

@@ -114,7 +114,13 @@ export interface HermesSetToggleResult {
   };
 }
 
-const ENTRY_KEY_NAMES = new Set(["session-navigation", "session_navigation"]);
+type HermesNavEntryKey = "manage-context" | "session-navigation" | "session_navigation";
+
+const ENTRY_KEY_NAMES = new Set<HermesNavEntryKey>([
+  "manage-context",
+  "session-navigation",
+  "session_navigation",
+]);
 const TOGGLE_LOCK_NAME = ".session-navigation-toggle.lock";
 const TOGGLE_JOURNAL_NAME = ".session-navigation-toggle.journal.json";
 
@@ -151,19 +157,22 @@ function parseBoolScalarNode(node: unknown): boolean {
   return node.value;
 }
 
-function resolveNavEntryKey(entriesMap: YAMLMap): "session-navigation" | "session_navigation" {
+function resolveNavEntryKey(entriesMap: YAMLMap): HermesNavEntryKey {
+  if (getMapPair(entriesMap, "manage-context") !== undefined) return "manage-context";
   const hyphenPair = getMapPair(entriesMap, "session-navigation");
   const underscorePair = getMapPair(entriesMap, "session_navigation");
   if (hyphenPair !== undefined && underscorePair !== undefined) {
     throw new Error("hermes_invalid_config_yaml");
   }
-  return underscorePair !== undefined ? "session_navigation" : "session-navigation";
+  if (underscorePair !== undefined) return "session_navigation";
+  if (hyphenPair !== undefined) return "session-navigation";
+  return "manage-context";
 }
 
 function parseValidatedHermesDocument(yamlText: string): {
   doc: Document<Node, boolean>;
   eol: "\r\n" | "\n";
-  navKey: "session-navigation" | "session_navigation";
+  navKey: HermesNavEntryKey;
 } {
   const eol: "\r\n" | "\n" = yamlText.includes("\r\n") ? "\r\n" : "\n";
   const normalized = eol === "\r\n" ? yamlText.replace(/\r\n/g, "\n") : yamlText;
@@ -205,7 +214,7 @@ function parseValidatedHermesDocument(yamlText: string): {
     throw new Error("hermes_invalid_config_yaml");
   }
 
-  // B4: key validation is scoped to the session-navigation target path
+  // B4: key validation is scoped to the manage-context target path
   // (root/plugins/entries/<navKey>/settings). Unrelated sections may
   // legitimately use non-string YAML keys (e.g. `ports: {8080: http}`) and
   // must not be rejected as hermes_invalid_config_yaml; the blanket
@@ -213,7 +222,7 @@ function parseValidatedHermesDocument(yamlText: string): {
   const targetMaps: YAMLMap[] = [];
   if (doc.contents && isMap(doc.contents)) targetMaps.push(doc.contents);
 
-  let navKey: "session-navigation" | "session_navigation" = "session-navigation";
+  let navKey: HermesNavEntryKey = "manage-context";
   if (doc.contents && isMap(doc.contents)) {
     const pluginsPair = getMapPair(doc.contents, "plugins");
     if (pluginsPair !== undefined) {
@@ -522,10 +531,13 @@ export function inspectHermesPluginInstall(home: string): HermesPluginInstallChe
     const pluginsParent = join(baseDir, "plugins");
     if (!existsSync(pluginsParent)) return;
     assertSafeDirWithinRoot(pluginsParent, realRoot, "unsafe_hermes_plugin_path");
-    const candidate = join(pluginsParent, "session-navigation");
-    if (!existsSync(candidate)) return;
-    assertSafeDirWithinRoot(candidate, realRoot, "unsafe_hermes_plugin_path");
-    pluginDirs.push(candidate);
+    for (const dirName of ["manage-context", "session-navigation"]) {
+      const candidate = join(pluginsParent, dirName);
+      if (!existsSync(candidate)) continue;
+      assertSafeDirWithinRoot(candidate, realRoot, "unsafe_hermes_plugin_path");
+      pluginDirs.push(candidate);
+      break;
+    }
   };
 
   try {

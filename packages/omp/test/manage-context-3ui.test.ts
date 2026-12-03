@@ -74,7 +74,7 @@ test("OMP overlay factory renders rows and unhides via worker", async () => {
     abort: () => {},
     sessionManager: { getSessionId: () => "s3" },
   };
-  await commands["session-navigation"].handler("", ctx);
+  await commands["manage-context"].handler("", ctx);
   expect(factory).not.toBeNull();
   const tui = { requestRender: () => {} };
   const component = await factory(tui, {}, {}, () => {
@@ -176,7 +176,7 @@ test("OMP overlay handles legacy and kitty raw navigation keys", async () => {
     sessionManager: { getSessionId: () => "s3" },
   };
   // Test harness mock boundary: makePi exposes loosely typed command handlers.
-  const command = commands["session-navigation"] as unknown as {
+  const command = commands["manage-context"] as unknown as {
     handler(args: string, context: typeof ctx): Promise<void>;
   };
   await command.handler("", ctx);

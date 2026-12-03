@@ -6,7 +6,7 @@ CLI/daemon entry points are removed. OMP neither spawns them nor reads
 `SESSION_NAVIGATION_DAEMON`.
 
 Build with `bun run packages/omp/build.ts`, then install `packages/omp` through
-OMP's plugin installer. This directory's `session-navigation.ts` remains a thin
+OMP's plugin installer. This directory's `manage-context.ts` remains a thin
 relative-import development shim; **do not copy it** into an autoload directory.
 
 Remove any previously copied Python-spawning extension before installing the

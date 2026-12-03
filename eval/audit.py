@@ -27,7 +27,7 @@ def audit(directory):
         if path.is_relative_to(root / "eval") and re.search(rb"sk-(?:or-v1-)?[A-Za-z0-9_-]{24,}", raw):
             patterns.append(str(path))
     sources = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in [root / "extensions/pi/session-navigation.ts", root / "docs/evaluation/design.md", root / "eval/fixtures/cases.json", root / "eval/run.py", root / "eval/proxy.py"]}
+        for p in [root / "extensions/pi/manage-context.ts", root / "docs/evaluation/design.md", root / "eval/fixtures/cases.json", root / "eval/run.py", root / "eval/proxy.py"]}
     result = {"files_checked": checked, "actual_key_matches": leaks, "secret_pattern_matches": patterns,
         "source_sha256": sources, "model": "z-ai/glm-5.3-flash"}
     (directory / "final-audit.json").write_text(json.dumps(result, indent=2))

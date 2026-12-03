@@ -19,7 +19,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 PLUGIN = REPO / "hermes-plugin"
 PLUGIN_FILES = ("__init__.py", "plugin.yaml")
-PLUGIN_ID = "session-navigation"
+PLUGIN_ID = "manage-context"
 
 
 def main() -> int:
@@ -45,9 +45,9 @@ def main() -> int:
     shutil.copytree(vendor, plugin_dir / "vendor")
     (home / "config.yaml").write_text(
         "plugins:\n"
-        "  enabled: [session-navigation]\n"
+        "  enabled: [manage-context]\n"
         "  entries:\n"
-        "    session-navigation:\n"
+        "    manage-context:\n"
         "      settings:\n"
         "        enabled: true\n",
         encoding="utf-8",
@@ -65,7 +65,7 @@ def main() -> int:
     module = getattr(entry, "module", None) if entry else None
 
     print(f"hermes_home     : {home}")
-    print(f"loaded          : {'session-navigation' in loaded}")
+    print(f"loaded          : {'manage-context' in loaded}")
     print(f"enabled         : {getattr(entry, 'enabled', None)}")
     print(f"deferred        : {getattr(entry, 'deferred', None)}")
     print(f"module          : {module}")

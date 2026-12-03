@@ -431,7 +431,7 @@ def middleware_step(
     stored, skipped, record_error = store.record_request(
         scope.scope_key(), api_mode, payload)
     trace: dict[str, Any] = {
-        "source": "session-navigation-hermes",
+        "source": "manage-context-hermes",
         "api_mode": api_mode,
         "found": len(stored),
         "skipped": len(skipped),

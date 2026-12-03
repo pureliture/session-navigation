@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import packageExtension from "../index.ts";
-import legacyExtension from "../../../extensions/pi/session-navigation.ts";
+import legacyExtension from "../../../extensions/pi/manage-context.ts";
 import { releaseExtension } from "../src/registration.ts";
 
 afterEach(() => releaseExtension());

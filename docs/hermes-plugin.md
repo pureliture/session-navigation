@@ -10,17 +10,17 @@ release. Recorded live checks used Hermes source
 After official catalog approval:
 
 ```sh
-hermes plugins install session-navigation
-hermes plugins enable session-navigation
-hermes config set plugins.entries.session-navigation.settings.enabled true
+hermes plugins install manage-context
+hermes plugins enable manage-context
+hermes config set plugins.entries.manage-context.settings.enabled true
 ```
 
 Until catalog approval, install the public repository at a reviewed commit:
 
 ```sh
 hermes plugins install pureliture/session-navigation/hermes-plugin --ref <REVIEWED_40_CHAR_SHA> --no-enable
-hermes plugins enable session-navigation
-hermes config set plugins.entries.session-navigation.settings.enabled true
+hermes plugins enable manage-context
+hermes config set plugins.entries.manage-context.settings.enabled true
 ```
 
 Do this in the intended Hermes profile. Host activation and the plugin's

@@ -181,7 +181,7 @@ def test_middleware_result_shape_and_trace():
     mw = ctx.middlewares["llm_request"][0]
     out = mw(**_mw_kwargs(_codex_request(_long_body()), "sess-shape", "codex_responses"))
     assert set(out) == {"request", "source", "reason"}
-    assert out["source"] == "session-navigation-hermes"
+    assert out["source"] == "manage-context-hermes"
     assert isinstance(out["reason"], str) and out["reason"]
 
 

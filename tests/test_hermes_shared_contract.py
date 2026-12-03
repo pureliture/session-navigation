@@ -114,7 +114,7 @@ def test_pending_uses_host_ctx_llm(tmp_path):
     item = pending(state, scope)
     middleware(**kwargs)
     assert state.engine.store.get(scope, item.item_id).compaction_source == "llm_summary"
-    assert len(calls) == 1 and calls[0]["purpose"] == "session-navigation-summarize"
+    assert len(calls) == 1 and calls[0]["purpose"] == "manage-context-summarize"
     state.engine.store.close()
 
 

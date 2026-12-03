@@ -1,4 +1,4 @@
-"""Safe bounded performance diagnostics for Hermes session-navigation integration."""
+"""Safe bounded performance diagnostics for Hermes manage-context integration."""
 
 from __future__ import annotations
 
