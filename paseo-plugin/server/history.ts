@@ -538,14 +538,6 @@ export function findSession(home: string, session: string): string | undefined {
   return found;
 }
 
-export function readHistory(home: string, scope: string): History {
-  const [adapter, , session] = scope.split(":");
-  if (!["omp", "pi"].includes(adapter)) return { messages: [], boundaries: [], injected: [], chunkStart: 0 };
-  const filename = findSession(home, session);
-  if (!filename) return { messages: [], boundaries: [], injected: [], chunkStart: 0 };
-  return parseHistoryFile(filename);
-}
-
 export function messageText(message: Message): string {
   return typeof message.content === "string"
     ? message.content
