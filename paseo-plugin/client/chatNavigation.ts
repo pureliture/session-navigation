@@ -870,6 +870,9 @@ function pickChatRoot(doc: any, rows: Row[], target: Row, visibleOnly = false): 
   return ranked[0][0];
 }
 
+const CHAT_NAVIGATION_TIMEOUT_MS = 30000;
+const CHAT_NAVIGATION_CANCEL_KEYS = new Set(["PageUp", "PageDown", "ArrowUp", "ArrowDown", "Home", "End", " "]);
+
 let navigationVersion = 0;
 
 export function cancelChatNavigation(): void {
@@ -1191,7 +1194,7 @@ export async function scrollToMessageInChat(
   const restoreRef: { fn?: () => void } = {};
   try {
     options.onStart?.();
-    found = await withTimeout(navigate(row, rows, version, options, restoreRef), options.timeoutMs ?? 60000);
+    found = await withTimeout(navigate(row, rows, version, options, restoreRef), options.timeoutMs ?? CHAT_NAVIGATION_TIMEOUT_MS);
     return found;
   } catch {
     return false;
@@ -1236,150 +1239,207 @@ async function navigate(
   }
   const root = pickChatRoot(doc, rows.length > 0 ? rows : [row], row, options.visibleOnly);
   if (!root) return false;
-  const initialScroller = chatScroller(root);
-  const initialScrollTop =
-    typeof initialScroller?.scrollTop === "number" ? initialScroller.scrollTop : undefined;
-  const restoreInitialScroll = () => {
-    if (
-      version === navigationVersion &&
-      initialScrollTop !== undefined &&
-      (rows.length > 0 || initialScrollTop >= 0)
-    ) {
-      const currentScroller = chatScroller(root);
-      if (
-        typeof currentScroller?.scrollTop === "number" &&
-        currentScroller.scrollTop !== initialScrollTop
-      ) {
-        if (typeof currentScroller.scrollTo === "function") {
-          currentScroller.scrollTo({ top: initialScrollTop, behavior: "instant" });
-        } else {
-          currentScroller.scrollTop = initialScrollTop;
-        }
-      }
-    }
+  const cancelForUserIntent = (event: any): void => {
+    if (event?.isTrusted === true && version === navigationVersion) cancelChatNavigation();
   };
-  if (restoreRef) restoreRef.fn = restoreInitialScroll;
-
-  const targetIdx = rowPositionIndex(rows, row);
-  const targetOrder = targetIdx >= 0 ? rowOrder(rows, targetIdx) : -1;
-  if (findIdentity(root, row)) {
-    if (await navigateLoaded(row, rows, root, version, options)) return true;
-  } else if (paseoSystemMessageId(row)) {
-    if (await navigateLoaded(row, rows, root, version, options)) return true;
-  } else {
-    const { indices: mounted, virtual } = mountedRowIndices(root, rows);
-    const edges = computeScrollEdges(root, initialScroller, doc, virtual);
-    if (findRowMessageNode(root, rows, targetIdx, row, mounted, edges)) {
-      const mountedOrders = mounted.map((idx) => rowOrder(rows, idx));
-      const windowCoversTarget =
-        mountedOrders.length === 0 ||
-        targetIdx < 0 ||
-        (targetOrder >= Math.min(...mountedOrders) - 3 &&
-          targetOrder <= Math.max(...mountedOrders) + 3) ||
-        (edges.atOlderEdge && targetOrder < Math.min(...mountedOrders)) ||
-        (edges.atNewerEdge && targetOrder > Math.max(...mountedOrders));
-      if (windowCoversTarget && (await navigateLoaded(row, rows, root, version, options))) return true;
-    }
-  }
-  const history = options.getHistory
-    ? await withTimeout(options.getHistory(), options.historyTimeoutMs ?? 3000) : undefined;
-  if (version !== navigationVersion) return false;
-  if (history?.complete && !historyContainsRow(history, row)) return false;
-  const now = options.now ?? Date.now;
-  const deadline = now() + 60000;
-  const wait = options.afterLoad ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
-  let lastAttempt = -Infinity;
-  const bounds: SearchBounds = {};
-  const signature = () => JSON.stringify((Array.from(root.querySelectorAll(ROW)) as any[]).map((node) =>
-    [node.getAttribute("data-history-row-id"), node.getAttribute("data-message-id"), node.getAttribute("data-index")]));
-  let previousSignature = signature(), lastProgress = now();
-  let lastRowCount = Array.from(root.querySelectorAll(ROW)).length;
-  let lastScrollHeight = 0;
-  try {
-    lastScrollHeight = chatScroller(root)?.scrollHeight ?? 0;
-  } catch {
-    lastScrollHeight = 0;
-  }
-  const noProgressCutoff = history?.complete
-    ? 4000
-    : (options.getHistory === undefined && targetIdx >= 0) || options.noProgressTimeoutMs !== undefined
-      ? (options.noProgressTimeoutMs ?? 2500)
-      : null;
-  // Older-history pagination is slow (relay + virtualizer settle take seconds per
-  // page). Only extend the cutoff while pagination is visibly in flight: spinner
-  // mounted, row count growing, or scroll extent growing. A bare repeated
-  // "needOlder" with a frozen DOM is a stall, not progress.
-  const paginationCutoff = noProgressCutoff === null ? null : Math.max(noProgressCutoff, 15000);
-  let lastOutcome: SeekOutcome | null = null;
-  let pagingInFlight = false;
-  let lastMovedTop: number | null = null;
-  let movedStreakDir = 0;
-  let movedStreakCount = 0;
-  while (version === navigationVersion) {
-    if (await navigateLoaded(row, rows, root, version, options)) return true;
-    if (version !== navigationVersion) return false;
-    if (now() >= deadline) break;
-    const currentSignature = signature();
-    if (currentSignature !== previousSignature) { previousSignature = currentSignature; lastProgress = now(); }
-    const rowCount = Array.from(root.querySelectorAll(ROW)).length;
-    if (rowCount !== lastRowCount) { lastRowCount = rowCount; lastProgress = now(); pagingInFlight = true; }
-    let scrollHeight = lastScrollHeight;
-    try {
-      scrollHeight = chatScroller(root)?.scrollHeight ?? lastScrollHeight;
-    } catch {
-      scrollHeight = lastScrollHeight;
-    }
-    if (scrollHeight !== lastScrollHeight) { lastScrollHeight = scrollHeight; lastProgress = now(); pagingInFlight = true; }
-    if (lastOutcome === "moved") {
-      // Virtualized chats reuse row nodes: signature/row count can stay frozen
-      // while seek visibly advances. Steady movement in one direction refreshes
-      // the short no-progress clock a few times; beyond that a frozen signature
-      // means the seek is lost. Never escalate to the 15s pagination cutoff.
-      let top: number | null = null;
-      try {
-        const t = chatScroller(root)?.scrollTop;
-        top = typeof t === "number" ? t : null;
-      } catch {
-        top = null;
-      }
-      if (top === null) {
-        lastProgress = now();
-      } else if (lastMovedTop === null || Math.abs(top - lastMovedTop) >= 2) {
-        const dir = lastMovedTop === null ? 0 : Math.sign(top - lastMovedTop);
-        if (dir !== 0 && dir !== movedStreakDir) {
-          movedStreakDir = dir;
-          movedStreakCount = 0;
-        }
-        if (movedStreakCount < 3) {
-          movedStreakCount++;
-          lastProgress = now();
-        }
-        lastMovedTop = top;
-      }
-    }
-    if (root.querySelector('[data-testid="load-older-history-spinner"]')) pagingInFlight = true;
-    else if (lastOutcome !== "needOlder" && lastOutcome !== "moved") pagingInFlight = false;
-    const cutoff = pagingInFlight ? paginationCutoff : noProgressCutoff;
+  const cancelForKeyIntent = (event: any): void => {
+    if (!CHAT_NAVIGATION_CANCEL_KEYS.has(event?.key)) return;
+    const target = event?.target;
+    const tagName = typeof target?.tagName === "string" ? target.tagName.toUpperCase() : "";
     if (
-      cutoff !== null &&
-      now() - lastProgress >= cutoff &&
-      !root.querySelector('[data-testid="load-older-history-spinner"]')
-    ) break;
-    lastOutcome = null;
-    if (!root.querySelector('[data-testid="load-older-history-spinner"]') && now() - lastAttempt >= 100) {
-      const outcome = seekMountedWindow(root, doc, rows, row, bounds);
-      lastOutcome = outcome;
-      if (outcome === "moved" || outcome === "atNewerEdge") {
-        lastAttempt = now();
-      } else if (outcome === "needOlder" && now() - lastAttempt >= 250) {
-        loadOlder(root, doc);
-        lastAttempt = now();
+      target?.isContentEditable === true ||
+      tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT" ||
+      (typeof target?.closest === "function" && target.closest("input, textarea, select, [contenteditable]"))
+    ) return;
+    cancelForUserIntent(event);
+  };
+  const removals: Array<() => void> = [];
+  if (typeof root.addEventListener === "function") {
+    for (const type of ["wheel", "touchstart", "pointerdown"]) {
+      root.addEventListener(type, cancelForUserIntent, { passive: true });
+      removals.push(() => root.removeEventListener(type, cancelForUserIntent));
+    }
+  }
+  if (typeof doc.addEventListener === "function") {
+    doc.addEventListener("keydown", cancelForKeyIntent);
+    removals.push(() => doc.removeEventListener("keydown", cancelForKeyIntent));
+  }
+  try {
+    const initialScroller = chatScroller(root);
+    const initialScrollTop =
+      typeof initialScroller?.scrollTop === "number" ? initialScroller.scrollTop : undefined;
+    const restoreInitialScroll = () => {
+      if (
+        version === navigationVersion &&
+        initialScrollTop !== undefined &&
+        (rows.length > 0 || initialScrollTop >= 0)
+      ) {
+        const currentScroller = chatScroller(root);
+        if (
+          typeof currentScroller?.scrollTop === "number" &&
+          currentScroller.scrollTop !== initialScrollTop
+        ) {
+          if (typeof currentScroller.scrollTo === "function") {
+            currentScroller.scrollTo({ top: initialScrollTop, behavior: "instant" });
+          } else {
+            currentScroller.scrollTop = initialScrollTop;
+          }
+        }
+      }
+    };
+    if (restoreRef) restoreRef.fn = restoreInitialScroll;
+
+    const targetIdx = rowPositionIndex(rows, row);
+    const targetOrder = targetIdx >= 0 ? rowOrder(rows, targetIdx) : -1;
+    if (findIdentity(root, row)) {
+      if (await navigateLoaded(row, rows, root, version, options)) return true;
+    } else if (paseoSystemMessageId(row)) {
+      if (await navigateLoaded(row, rows, root, version, options)) return true;
+    } else {
+      const { indices: mounted, virtual } = mountedRowIndices(root, rows);
+      const edges = computeScrollEdges(root, initialScroller, doc, virtual);
+      if (findRowMessageNode(root, rows, targetIdx, row, mounted, edges)) {
+        const mountedOrders = mounted.map((idx) => rowOrder(rows, idx));
+        const windowCoversTarget =
+          mountedOrders.length === 0 ||
+          targetIdx < 0 ||
+          (targetOrder >= Math.min(...mountedOrders) - 3 &&
+            targetOrder <= Math.max(...mountedOrders) + 3) ||
+          (edges.atOlderEdge && targetOrder < Math.min(...mountedOrders)) ||
+          (edges.atNewerEdge && targetOrder > Math.max(...mountedOrders));
+        if (windowCoversTarget && (await navigateLoaded(row, rows, root, version, options))) return true;
       }
     }
-    await wait();
+    const history = options.getHistory
+      ? await withTimeout(options.getHistory(), options.historyTimeoutMs ?? 3000) : undefined;
+    if (version !== navigationVersion) return false;
+    if (history?.complete && !historyContainsRow(history, row)) return false;
+    const now = options.now ?? Date.now;
+    const deadline = now() + CHAT_NAVIGATION_TIMEOUT_MS;
+    const wait = options.afterLoad ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
+    let lastAttempt = -Infinity;
+    const bounds: SearchBounds = {};
+    const signature = () => JSON.stringify((Array.from(root.querySelectorAll(ROW)) as any[]).map((node) =>
+      [node.getAttribute("data-history-row-id"), node.getAttribute("data-message-id"), node.getAttribute("data-index")]));
+    let previousSignature = signature(), lastProgress = now();
+    let lastRowCount = Array.from(root.querySelectorAll(ROW)).length;
+    let lastScrollHeight = 0;
+    try {
+      lastScrollHeight = chatScroller(root)?.scrollHeight ?? 0;
+    } catch {
+      lastScrollHeight = 0;
+    }
+    const noProgressCutoff = history?.complete
+      ? 4000
+      : (options.getHistory === undefined && targetIdx >= 0) || options.noProgressTimeoutMs !== undefined
+        ? (options.noProgressTimeoutMs ?? 2500)
+        : null;
+    // Older-history pagination is slow (relay + virtualizer settle take seconds per
+    // page). With a known mounted order, only a decreasing target gap refreshes
+    // progress; streaming-tail DOM churn does not. A mounted spinner still marks
+    // pagination in flight. Unknown-order windows retain the legacy signature,
+    // row-count, scroll-extent, and movement signals below.
+    const paginationCutoff = noProgressCutoff === null ? null : Math.max(noProgressCutoff, 15000);
+    let lastOutcome: SeekOutcome | null = null;
+    let pagingInFlight = false;
+    let paginationObserved = false;
+    let bestGap = Infinity;
+    let lastMovedTop: number | null = null;
+    let movedStreakDir = 0;
+    let movedStreakCount = 0;
+    while (version === navigationVersion) {
+      if (await navigateLoaded(row, rows, root, version, options)) return true;
+      if (version !== navigationVersion) return false;
+      if (now() >= deadline) break;
+      const mountedNow = mountedRowIndices(root, rows).indices;
+      const mountedNowOrders = mountedNow.map((idx) => rowOrder(rows, idx));
+      const knownOrderWindow = targetOrder >= 0 && mountedNowOrders.length > 0;
+      let gapImproved = false;
+      if (knownOrderWindow) {
+        const minMounted = Math.min(...mountedNowOrders);
+        const maxMounted = Math.max(...mountedNowOrders);
+        const gap = targetOrder < minMounted ? minMounted - targetOrder : targetOrder > maxMounted ? targetOrder - maxMounted : 0;
+        if (gap < bestGap) {
+          bestGap = gap;
+          lastProgress = now();
+          pagingInFlight = true;
+          gapImproved = true;
+        }
+      } else {
+        const currentSignature = signature();
+        if (currentSignature !== previousSignature) { previousSignature = currentSignature; lastProgress = now(); }
+        const rowCount = Array.from(root.querySelectorAll(ROW)).length;
+        if (rowCount !== lastRowCount) { lastRowCount = rowCount; lastProgress = now(); pagingInFlight = true; }
+        let scrollHeight = lastScrollHeight;
+        try {
+          scrollHeight = chatScroller(root)?.scrollHeight ?? lastScrollHeight;
+        } catch {
+          scrollHeight = lastScrollHeight;
+        }
+        if (scrollHeight !== lastScrollHeight) { lastScrollHeight = scrollHeight; lastProgress = now(); pagingInFlight = true; }
+        if (lastOutcome === "moved") {
+          // Virtualized chats reuse row nodes: signature/row count can stay frozen
+          // while seek visibly advances. Steady movement in one direction refreshes
+          // the short no-progress clock a few times; beyond that a frozen signature
+          // means the seek is lost. Never escalate to the 15s pagination cutoff.
+          let top: number | null = null;
+          try {
+            const t = chatScroller(root)?.scrollTop;
+            top = typeof t === "number" ? t : null;
+          } catch {
+            top = null;
+          }
+          if (top === null) {
+            lastProgress = now();
+          } else if (lastMovedTop === null || Math.abs(top - lastMovedTop) >= 2) {
+            const dir = lastMovedTop === null ? 0 : Math.sign(top - lastMovedTop);
+            if (dir !== 0 && dir !== movedStreakDir) {
+              movedStreakDir = dir;
+              movedStreakCount = 0;
+            }
+            if (movedStreakCount < 3) {
+              movedStreakCount++;
+              lastProgress = now();
+            }
+            lastMovedTop = top;
+          }
+        }
+      }
+      if (root.querySelector('[data-testid="load-older-history-spinner"]')) {
+        pagingInFlight = true;
+        paginationObserved = true;
+      } else if (knownOrderWindow) {
+        if (
+          !gapImproved &&
+          (!paginationObserved || (lastOutcome !== "needOlder" && lastOutcome !== "moved"))
+        ) pagingInFlight = false;
+      } else if (lastOutcome !== "needOlder" && lastOutcome !== "moved") pagingInFlight = false;
+      const cutoff = pagingInFlight ? paginationCutoff : noProgressCutoff;
+      if (
+        cutoff !== null &&
+        now() - lastProgress >= cutoff &&
+        !root.querySelector('[data-testid="load-older-history-spinner"]')
+      ) break;
+      if (!root.querySelector('[data-testid="load-older-history-spinner"]') && now() - lastAttempt >= 100) {
+        lastOutcome = null;
+        const outcome = seekMountedWindow(root, doc, rows, row, bounds);
+        lastOutcome = outcome;
+        if (outcome === "moved" || outcome === "atNewerEdge") {
+          lastAttempt = now();
+        } else if (outcome === "needOlder" && now() - lastAttempt >= 250) {
+          loadOlder(root, doc);
+          lastAttempt = now();
+        }
+      } else if (!knownOrderWindow) {
+        lastOutcome = null;
+      }
+      await wait();
+    }
+    restoreInitialScroll();
+    return false;
+  } finally {
+    for (const remove of removals.splice(0)) remove();
   }
-  restoreInitialScroll();
-  return false;
 }
 
 async function navigateLoaded(row: Row, rows: Row[], root: any, version: number, options: NavigationOptions): Promise<boolean> {

@@ -2,6 +2,12 @@
 
 ## Unreleased — manage-context rename (OMP/Hermes)
 
+- Paseo Outline의 오래된 row로 jump하는 동안 streaming tail의 DOM 변화를 진행으로
+  오인하지 않도록 `scrollToMessageInChat`을 수정했다. target order를 아는 경우
+  진행은 target까지의 order gap 감소와 관찰된 older-history pagination으로만
+  판단하고 hard timeout을 30초로 낮췄으며, trusted user
+  wheel/touch/pointer/key scrolling은 즉시 탐색을 취소하고 plugin의 untrusted
+  synthetic scroll event는 무시한다.
 - OMP npm package renamed `@tkdgur1756/session-navigation-omp` →
   `@pureliture/manage-context-omp`; OMP overlay command renamed
   `/session-navigation` → `/manage-context`.

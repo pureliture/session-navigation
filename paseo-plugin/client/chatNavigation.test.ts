@@ -43,8 +43,33 @@ class Element {
     const nodes = [root, ...root.querySelectorAll("[data-history-row-id], [data-testid]")];
     return nodes.indexOf(other) > nodes.indexOf(this) ? 4 : 2;
   }
+  listenerAdds = 0;
+  listenerRemovals = 0;
+  listeners = new Map<string, Set<(event: any) => void>>();
+  addEventListener(type: string, listener: (event: any) => void, _options?: unknown) {
+    let listeners = this.listeners.get(type);
+    if (!listeners) {
+      listeners = new Set();
+      this.listeners.set(type, listeners);
+    }
+    if (!listeners.has(listener)) {
+      listeners.add(listener);
+      this.listenerAdds++;
+    }
+  }
+  removeEventListener(type: string, listener: (event: any) => void) {
+    if (this.listeners.get(type)?.delete(listener)) this.listenerRemovals++;
+  }
+  listenerCount(type?: string): number {
+    if (type !== undefined) return this.listeners.get(type)?.size ?? 0;
+    return [...this.listeners.values()].reduce((count, listeners) => count + listeners.size, 0);
+  }
   click() { this.onClick?.(); }
-  dispatchEvent(event: { type: string; deltaY?: number }) { this.onEvent?.(event); return true; }
+  dispatchEvent(event: { type: string; deltaY?: number; isTrusted?: boolean; key?: string; target?: any }) {
+    this.onEvent?.(event);
+    for (const listener of [...(this.listeners.get(event.type) ?? [])]) listener(event);
+    return true;
+  }
   scrollTo({ top }: { top: number }) { this.scrollTop = top; }
   scrollIntoView() { this.scrolled = true; }
 }
@@ -426,7 +451,7 @@ test("no history progress waits for the generous timeout, not an idle two-second
     afterLoad: async () => { waits++; },
     onNotFound: () => { notice = "Not loaded in chat"; },
   })).toBe(false);
-  expect(waits).toBe(240);
+  expect(waits).toBe(120);
   expect(notice).toBe("Not loaded in chat");
 });
 
@@ -1278,6 +1303,128 @@ test("Scenario 3 (A-3 & A-4): duplicate tools (75x get_agent_activity/wait) and 
   expect(targetNode.scrolled).toBe(true);
   // Must have scrolled DOWNWARD (> 40_000), never upward!
   expect(observedScrollTops.every((top) => top > 40_000)).toBe(true);
+});
+
+test("streaming tail DOM churn does not keep an older unmounted seek alive", async () => {
+  const rows: Row[] = Array.from({ length: 30 }, (_, idx) => ({
+    ...row(idx === 5 ? "stream-target" : `stream-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Stream row ${idx} unique long text`,
+    message_text: `Stream row ${idx} unique long text`,
+  }));
+  const target = rows[5];
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 5000;
+  root.clientHeight = 500;
+  root.scrollTop = 4500;
+  root.add(
+    new Element({ "data-history-row-id": "stream-row-25" }, "Stream row 25 unique long text"),
+    new Element({ "data-history-row-id": "stream-row-26" }, "Stream row 26 unique long text"),
+  );
+  const doc = new Element().add(root);
+  let clock = 0;
+  let appended = 0;
+  let notices = 0;
+  const found = await scrollToMessageInChat(target, rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => {
+      clock += 100;
+      appended++;
+      root.add(new Element(
+        { "data-history-row-id": `live-tail-${appended}` },
+        `Live streaming tail ${appended} with unique long text`,
+      ));
+      root.scrollHeight += 120;
+      root.scrollTop = root.scrollHeight - root.clientHeight;
+    },
+    onNotFound: () => { notices++; },
+  });
+  expect(found).toBe(false);
+  expect(notices).toBe(1);
+  expect(clock).toBeLessThanOrEqual(5000);
+  expect(root.scrollTop).toBe(4500);
+});
+
+test("trusted user wheel cancels an unmounted seek while untrusted synthetic wheel does not", async () => {
+  const rows: Row[] = Array.from({ length: 30 }, (_, idx) => ({
+    ...row(idx === 5 ? "cancel-target" : `cancel-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Cancel row ${idx} unique long text`,
+    message_text: `Cancel row ${idx} unique long text`,
+  }));
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 5000;
+  root.clientHeight = 500;
+  root.scrollTop = 4500;
+  root.add(
+    new Element({ "data-history-row-id": "cancel-row-25" }, "Cancel row 25 unique long text"),
+    new Element({ "data-history-row-id": "cancel-row-26" }, "Cancel row 26 unique long text"),
+  );
+  const doc = new Element().add(root);
+  let clock = 0;
+  let iterations = 0;
+  let untrustedAt = 0;
+  let trustedAt = 0;
+  let notices = 0;
+  const pending = scrollToMessageInChat(rows[5], rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => {
+      iterations++;
+      clock += 100;
+      if (iterations === 2) {
+        untrustedAt = iterations;
+        root.dispatchEvent({ type: "wheel", isTrusted: false });
+      }
+      if (iterations === 5) {
+        trustedAt = iterations;
+        root.scrollTop = 1234;
+        root.dispatchEvent({ type: "wheel", isTrusted: true });
+      }
+    },
+    onNotFound: () => { notices++; },
+  });
+  expect(await pending).toBe(false);
+  expect(untrustedAt).toBe(2);
+  expect(trustedAt).toBe(5);
+  expect(iterations).toBeLessThanOrEqual(6);
+  expect(notices).toBe(0);
+  expect(root.scrollTop).toBe(1234);
+});
+
+test("user-intent listeners are cleaned up after found and not-found navigation", async () => {
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  const doc = new Element().add(root);
+  const target = row("listener-target", "user");
+  target.summary_line = "Listener target unique long text";
+  target.message_text = "Listener target unique long text";
+  root.add(new Element({ "data-history-row-id": "listener-target" }, "Listener target unique long text"));
+  expect(await scrollToMessageInChat(target, [target], { document: doc })).toBe(true);
+  expect(root.listenerCount()).toBe(0);
+  expect(doc.listenerCount()).toBe(0);
+  expect(root.listenerAdds).toBeGreaterThan(0);
+  expect(doc.listenerAdds).toBeGreaterThan(0);
+  expect(root.listenerRemovals).toBe(root.listenerAdds);
+  expect(doc.listenerRemovals).toBe(doc.listenerAdds);
+
+  const missing = row("listener-missing", "user");
+  let notices = 0;
+  let listenersSeenDuringNavigation = false;
+  expect(await scrollToMessageInChat(missing, [missing, target], {
+    document: doc,
+    getHistory: async () => {
+      listenersSeenDuringNavigation = root.listenerCount() > 0 && doc.listenerCount() > 0;
+      return { entries: [], complete: true };
+    },
+    onNotFound: () => { notices++; },
+  })).toBe(false);
+  expect(notices).toBe(1);
+  expect(listenersSeenDuringNavigation).toBe(true);
+  expect(root.listenerCount()).toBe(0);
+  expect(doc.listenerCount()).toBe(0);
+  expect(root.listenerRemovals).toBe(root.listenerAdds);
+  expect(doc.listenerRemovals).toBe(doc.listenerAdds);
 });
 
 test("long pre-compression seek survives slow older-history pagination (rendered chat, unmounted target)", async () => {
