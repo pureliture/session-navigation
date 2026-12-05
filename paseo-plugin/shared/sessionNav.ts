@@ -322,31 +322,6 @@ export const setAdapterToggleRpc = defineRpc({
 
 export type AdapterTogglesResult = z.infer<typeof AdapterTogglesResultSchema>;
 
-export interface ScopeContext {
-  adapterId?: string;
-  hostProfile?: string;
-  sessionId: string;
-  branchScope?: string;
-}
-
-export function deriveScopeKey(ctx: ScopeContext): string {
-  const adapterId = ctx.adapterId ?? "paseo";
-  const hostProfile = ctx.hostProfile ?? "default";
-  const branchScope = ctx.branchScope ?? "default";
-  return `${adapterId}:${hostProfile}:${ctx.sessionId}:${branchScope}`;
-}
-
-export function scopeKeyFromWorkspace(
-  workspaceId: string,
-  agentId?: string | null,
-): string {
-  return deriveScopeKey({
-    adapterId: "paseo",
-    hostProfile: "default",
-    sessionId: agentId ?? workspaceId,
-    branchScope: "default",
-  });
-}
 // Cross-source compaction-summary identity (P1-3 contract, dependency-free
 // implementation so the worker bundle stays lean).
 export { summaryDedupeKey } from "./summaryDedupe";
