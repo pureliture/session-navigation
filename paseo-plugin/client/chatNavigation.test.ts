@@ -1654,6 +1654,51 @@ test("pagination pending without a spinner survives a slow first older page", as
   expect(targetNode.scrolled).toBe(true);
 });
 
+test("deep jump time limit stops older-history pagination with a distinct cutoff", async () => {
+  const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+    ...row(`capped-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Capped row ${idx} unique long text`,
+    message_text: `Capped row ${idx} unique long text`,
+  }));
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 10000;
+  root.clientHeight = 500;
+  root.scrollTop = 0;
+  root.add(new Element({ "data-testid": "older-history-slot" }));
+  for (let i = 80; i <= 89; i++) {
+    root.add(new Element(
+      { "data-history-row-id": `capped-row-${i}` },
+      `Capped row ${i} unique long text`,
+    ));
+  }
+  const doc = new Element().add(root);
+  let clock = 0;
+  let deepStarts = 0;
+  let failure: any = null;
+  let reported: any = null;
+  const found = await scrollToMessageInChat(rows[0], rows, {
+    document: doc,
+    now: () => clock,
+    deepJumpTimeLimitMs: 1000,
+    afterLoad: async () => { clock += 100; },
+    onDeepSeekStart: () => { deepStarts++; },
+    onNotFound: (entry) => { failure = entry; },
+    reportSeekDiagnostic: (entry) => { reported = entry; },
+  });
+  expect(found).toBe(false);
+  expect(clock).toBe(1000);
+  expect(deepStarts).toBe(1);
+  expect(failure).toMatchObject({
+    kind: "cutoff",
+    cutoff: "deep_jump_time_limit",
+    deepSeek: true,
+  });
+  expect(reported?.error_code).toBe("deep_jump_time_limit");
+  expect(reported?.seek?.cutoff).toBe("deep_jump_time_limit");
+  expect(reported?.seek?.older_requests).toBeGreaterThan(0);
+});
+
 test("stalled pending older pagination without a spinner fails at the pagination cutoff", async () => {
   const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
     ...row(`stalled-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
@@ -1675,17 +1720,24 @@ test("stalled pending older pagination without a spinner fails at the pagination
   const doc = new Element().add(root);
   let clock = 0;
   let notices = 0;
+  let failure: any = null;
   let reported: any = null;
   const found = await scrollToMessageInChat(rows[0], rows, {
     document: doc,
     now: () => clock,
     afterLoad: async () => { clock += 100; },
-    onNotFound: () => { notices++; },
+    onNotFound: (entry) => { notices++; failure = entry; },
     reportSeekDiagnostic: (entry) => { reported = entry; },
   });
   expect(found).toBe(false);
   expect(notices).toBe(1);
   expect(clock).toBe(15000);
+  expect(failure).toMatchObject({
+    kind: "cutoff",
+    cutoff: "pagination_stall",
+    deepSeek: true,
+    paginationObserved: false,
+  });
   expect(reported?.seek?.cutoff).toBe("pagination_stall");
   expect(reported?.seek?.pagination_pending).toBe(true);
   expect(reported?.seek?.spinner_mounted).toBe(false);

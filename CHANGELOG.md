@@ -2,6 +2,16 @@
 
 ## Unreleased — manage-context rename (OMP/Hermes)
 
+- Paseo Outline jump의 약속 범위를 실제 동작에 맞게 축소했다. 근처/로드된 범위
+  jump와 Preview는 유지하지만, older-history pagination이 필요한 deep jump는
+  **Deep jump time limit** 설정(5/10/20/30초, 기본 10초)에 도달하면
+  `deep_jump_time_limit`으로 중단한다. 진행 중에는 깊은 항목이 수십 초 걸릴
+  수 있음을 한국어 보조 안내로 표시하고, 실패 시 pagination 정지/시간 제한과
+  로드된 범위 미검출을 구분해 안내한다.
+- README와 Paseo OVERVIEW에 jump 계약을 명시했다. collapsed host turn-summary
+  안에 숨은 row는 도달할 수 없고, 긴 세션의 deep jump는 구조적으로 느리며,
+  jump는 undocumented host internals에 의존해 Paseo 업데이트로 깨질 수 있다.
+  장기 수정 방향은 `docs/proposals/paseo-chat-navigation-api.md` 초안에 있다.
 - Paseo Outline의 chat jump 매칭을 위치 기반 삼각측량으로 재설계했다. 가상화된
   창 안에서 identity/강한 text로 식별된 anchor row들의 DOM 순서를 세어 target
   row의 예상 위치를 계산하며, 모호성을 배제하는 보수적 수용 규칙(bracketed run의

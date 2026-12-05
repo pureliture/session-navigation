@@ -22,6 +22,12 @@ import {
   type Row,
 } from "../shared/sessionNav";
 import { cancelChatNavigation, parseRgb, scrollToMessageInChat, visibleChatValues } from "./chatNavigation";
+import {
+  DEEP_JUMP_NOTICE_DETAIL,
+  JUMPING_NOTICE,
+  isJumpFailureNotice,
+  jumpFailureNotice,
+} from "./jumpNotices";
 import { PreviewDrawer } from "./PreviewDrawer";
 import { actionAllowed, capabilityNotice, selectPausedNotice, type Capabilities } from "./capabilities";
 import { focusedSessionTab, readHostFocus, readWebWorkspaceFocusedTab, subscribeHostFocus, type SessionTab } from "./hostCompat";
@@ -74,6 +80,11 @@ type PanelTabState = z.infer<typeof panelTabStateSchema>;
 
 const DEFAULT_TAB_STATE: PanelTabState = {
   query: "",
+};
+
+type PanelNotice = {
+  message: string;
+  detail: string | null;
 };
 
 const SUMMARY_QUEUED_NOTICE = "Summary queued — runs on next prompt";
@@ -179,7 +190,12 @@ export function SessionNavPanel({
   const [previewOpen, setPreviewOpen] = useState(false);
   const [dbErrorOpen, setDbErrorOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [noticeState, setNoticeState] = useState<PanelNotice | null>(null);
+  const notice = noticeState?.message ?? null;
+  const noticeDetail = noticeState?.detail ?? null;
+  const setNotice = (message: string | null, detail: string | null = null) => {
+    setNoticeState(message === null ? null : { message, detail });
+  };
   const jumpSeqRef = useRef(0);
   const prevFollowInitKeyRef = useRef(`${params.agentId}\0${effectiveFollowVisible}\0${canFollowLive}`);
   useEffect(() => {
@@ -196,9 +212,10 @@ export function SessionNavPanel({
     lastMainAgent.current = params.agentId || null;
   }, [params.agentId, effectiveFollowVisible, canFollowLive, startPendingFollow]);
   useEffect(() => {
-    if (notice !== "Not loaded in chat" && notice !== SUMMARY_QUEUED_NOTICE) return;
-    const timer = setTimeout(() => setNotice((current) => current === notice ? null : current),
-      notice === SUMMARY_QUEUED_NOTICE ? 6000 : 4000);
+    if (!isJumpFailureNotice(notice) && notice !== SUMMARY_QUEUED_NOTICE) return;
+    const timer = setTimeout(() => {
+      setNoticeState((current) => current?.message === notice ? null : current);
+    }, notice === SUMMARY_QUEUED_NOTICE ? 6000 : 5000);
     return () => clearTimeout(timer);
   }, [notice]);
   useEffect(() => {
@@ -1415,6 +1432,11 @@ export function SessionNavPanel({
         color: theme.colors.foregroundMuted,
         fontSize: 11,
       },
+      noticeDetailText: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 10,
+        marginTop: 1,
+      },
       errorText: {
         color: theme.colors.statusDanger,
         fontSize: 11,
@@ -1717,15 +1739,27 @@ export function SessionNavPanel({
     void scrollToMessageInChat(row, rawRows, {
       accentColor: theme.colors.accent,
       isDark,
-      onStart: () => setNotice("Jumping…"),
-      onNotFound: () => setNotice("Not loaded in chat"),
+      deepJumpTimeLimitMs: outlineValues.deepJumpTimeLimitSeconds * 1000,
+      onStart: () => setNotice(JUMPING_NOTICE),
+      onDeepSeekStart: () => {
+        if (jumpSeq !== jumpSeqRef.current) return;
+        setNoticeState((current) =>
+          current?.message === JUMPING_NOTICE
+            ? { ...current, detail: DEEP_JUMP_NOTICE_DETAIL }
+            : current
+        );
+      },
+      onNotFound: (failure) => {
+        const copy = jumpFailureNotice(failure);
+        setNotice(copy.message, copy.detail);
+      },
       reportSeekDiagnostic,
     }).finally(() => {
       // Completion (found, failed, or cancelled) ends the progress indication;
-      // a failure replaces it with "Not loaded in chat" via onNotFound first.
-      // A superseded jump must not clear the newer jump's progress notice.
+      // a failure replaces it via onNotFound first. A superseded jump must not
+      // clear the newer jump's progress notice.
       if (jumpSeq !== jumpSeqRef.current) return;
-      setNotice((current) => current === "Jumping…" ? null : current);
+      setNoticeState((current) => current?.message === JUMPING_NOTICE ? null : current);
     });
   };
 
@@ -1795,6 +1829,7 @@ export function SessionNavPanel({
       {pausedNotice ? <Text style={styles.noticeText}>{pausedNotice}</Text> : null}
       {notice || capabilityMessage || capNotice ?
         <Text style={styles.noticeText}>{notice ?? capabilityMessage ?? capNotice}</Text> : null}
+      {notice && noticeDetail ? <Text style={styles.noticeDetailText}>{noticeDetail}</Text> : null}
     </View>
   ) : null;
 

@@ -42,13 +42,35 @@ replacement beside the originals, including pending-summary state; hidden messag
 show **Removed from context**. Text previews are bounded to 8 KiB per payload with a
 truncation marker. IDs and metadata remain selectable.
 
+## Jump-to-chat contract
+
+Jump-to-chat is best-effort. Paseo 0.15.3 has no public plugin API for revealing a
+timeline item, so the plugin uses undocumented renderer internals: virtualized DOM
+scanning plus synthetic scroll and wheel events. Any Paseo update can break that path.
+
+- Outline browsing, read-only Preview, and jumps to rows already mounted or reachable
+  in the currently loaded/scrollable chat range are the supported surface. Near jumps
+  are normally fast, though still host-dependent.
+- Jumps needing older-history pagination are structurally slow in long sessions: pages
+  arrive one relay at a time and deep targets can take tens of seconds or never arrive.
+  The **Deep jump time limit** setting offers 5, 10, 20, or 30 seconds
+  (default: 10 seconds).
+- Rows hidden inside Paseo collapsed turn-summaries are unreachable when the host does
+  not expose a separate row identity or position anchor for them.
+- Failure notices distinguish a stopped older-history load or deep-jump time limit
+  from a target not found in the loaded range. Preview is the dependable fallback.
+
+The long-term fix requires host support; see the draft upstream API proposal at
+`docs/proposals/paseo-chat-navigation-api.md`.
+
 ## Jump 실패 진단 읽기
 
 Outline row jump이 실패하면 플러그인은 perf-diag 모드와 무관하게 구조적 진단 한
 건을 서버에 보고한다. 여기에는 target kind/order, mounted order 범위, row/role
 marker 수, best gap, older-history 요청 수, pagination/spinner 상태, cutoff 사유
-같은 count·position·boolean만 포함된다. message
-text, needle, row id, scope key는 스키마상 아예 실을 수 없다.
+같은 count·position·boolean만 포함된다. cutoff는 `pagination_stall`,
+`deep_jump_time_limit`, `no_progress`, `deadline`처럼 실제 중단 사유를 가리킨다.
+message text, needle, row id, scope key는 스키마상 아예 실을 수 없다.
 
 실패 후 확인 방법:
 
@@ -107,4 +129,7 @@ summarization may send the selected original tool output to the model provider
 configured in the host. Local state storage does not mean all content stays local.
 Measured tokens are shown only when available; missing measurements show a dash.
 Destructive commands are excluded from automatic cleanup. Display-only rows remain
-read-only, and unavailable chat history may prevent jumping to an outline item.
+read-only. Chat jump remains best-effort for the reasons in the contract above:
+deep older-history targets can be slow or time out, rows hidden inside collapsed
+host turn-summaries can be unreachable, and the reverse-engineered host path can
+break when Paseo changes.

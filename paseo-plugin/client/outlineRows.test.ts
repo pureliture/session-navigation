@@ -24,6 +24,7 @@ mock.module("@getpaseo/plugin/client/ui", () => ({
   SettingsAction: undefined,
   SettingsCard: undefined,
   SettingsSection: undefined,
+  SettingsSelect: undefined,
   SettingsSwitch: undefined,
   TextInput: undefined,
 }));

@@ -6,9 +6,11 @@ import {
   SettingsAction as UiSettingsAction,
   SettingsCard as UiSettingsCard,
   SettingsSection as UiSettingsSection,
+  SettingsSelect as UiSettingsSelect,
   SettingsSwitch as UiSettingsSwitch,
   type SettingsActionProps,
   type SettingsSectionProps,
+  type SettingsSelectProps,
   type SettingsSwitchProps,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -51,6 +53,39 @@ function FallbackSwitch({ label, hint, error, value, onValueChange, disabled }: 
   );
 }
 
+function FallbackSelect<Value extends string>({
+  label,
+  hint,
+  error,
+  value,
+  options,
+  onValueChange,
+  disabled,
+}: SettingsSelectProps<Value>) {
+  return (
+    <View style={{ gap: 6 }}>
+      <View>
+        <Text>{label}</Text>
+        {hint ? <Text>{hint}</Text> : null}
+        {error ? <Text>{error}</Text> : null}
+      </View>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        {options.map((option) => (
+          <Pressable
+            key={option.value}
+            accessibilityRole="button"
+            accessibilityLabel={`${label}: ${option.label}`}
+            disabled={disabled}
+            onPress={() => onValueChange(option.value)}
+          >
+            <Text style={{ fontWeight: option.value === value ? "700" : "400" }}>{option.label}</Text>
+          </Pressable>
+        ))}
+      </View>
+    </View>
+  );
+}
+
 function FallbackAction({ label, hint, error, actionLabel, onPress, disabled }: SettingsActionProps) {
   return (
     <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
@@ -73,8 +108,16 @@ function FallbackLoading() {
 const SettingsSection = UiSettingsSection ?? FallbackSection;
 const SettingsCard = UiSettingsCard ?? FallbackCard;
 const SettingsSwitch = UiSettingsSwitch ?? FallbackSwitch;
+const SettingsSelect = UiSettingsSelect ?? FallbackSelect;
 const SettingsAction = UiSettingsAction ?? FallbackAction;
 const Loading = UiLoading ?? FallbackLoading;
+
+const DEEP_JUMP_TIME_LIMIT_OPTIONS = [
+  { label: "5 seconds", value: "5" },
+  { label: "10 seconds", value: "10" },
+  { label: "20 seconds", value: "20" },
+  { label: "30 seconds", value: "30" },
+] as const;
 
 const OMP_HINT =
   "Manage tool results and cleanup hints in OMP sessions. Turning off stops new compaction while keeping existing hidden items protected.";
@@ -208,7 +251,8 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
 
   const isModified =
     values.followVisibleSession !== DEFAULT_OUTLINE_SETTINGS.followVisibleSession ||
-    values.openPreviewOnRowClick !== DEFAULT_OUTLINE_SETTINGS.openPreviewOnRowClick;
+    values.openPreviewOnRowClick !== DEFAULT_OUTLINE_SETTINGS.openPreviewOnRowClick ||
+    values.deepJumpTimeLimitSeconds !== DEFAULT_OUTLINE_SETTINGS.deepJumpTimeLimitSeconds;
 
   const outlineError =
     settings.status === "error" || settings.status === "invalid"
@@ -291,6 +335,22 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
             onValueChange={(openPreviewOnRowClick) => {
               if (settings.status === "ready") {
                 void settings.save({ ...values, openPreviewOnRowClick }, settings.revision);
+              }
+            }}
+          />
+          <SettingsSelect
+            label="Deep jump time limit"
+            hint="Stop loading older history after this long during a row jump. Larger values wait longer but cannot reach rows hidden inside collapsed host summaries."
+            value={String(values.deepJumpTimeLimitSeconds)}
+            options={DEEP_JUMP_TIME_LIMIT_OPTIONS}
+            disabled={settings.status !== "ready" || settings.saving}
+            error={outlineError}
+            onValueChange={(value) => {
+              if (settings.status === "ready") {
+                void settings.save(
+                  { ...values, deepJumpTimeLimitSeconds: Number(value) },
+                  settings.revision,
+                );
               }
             }}
           />

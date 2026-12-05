@@ -881,6 +881,13 @@ export function cancelChatNavigation(): void {
   clearChatHighlight();
 }
 
+export type ChatNavigationFailure = {
+  kind: "unknown" | "unavailable" | "not_in_history" | "cutoff" | "timeout";
+  cutoff?: string;
+  deepSeek: boolean;
+  paginationObserved: boolean;
+};
+
 type NavigationOptions = {
   visibleOnly?: boolean;
   openAgent?: { agentId: string; open: () => void };
@@ -889,11 +896,13 @@ type NavigationOptions = {
   afterLoad?: () => Promise<void>;
   now?: () => number;
   onStart?: () => void;
-  onNotFound?: () => void;
+  onDeepSeekStart?: () => void;
+  onNotFound?: (failure: ChatNavigationFailure) => void;
   reportSeekDiagnostic?: (entry: ClientSeekDiagnostic) => void | Promise<unknown>;
   getHistory?: () => Promise<TimelineHistory>;
   historyTimeoutMs?: number;
   noProgressTimeoutMs?: number;
+  deepJumpTimeLimitMs?: number;
   timeoutMs?: number;
   turnExpanded?: boolean;
   accentColor?: string;
@@ -1405,26 +1414,39 @@ export async function scrollToMessageInChat(
   const version = ++navigationVersion;
   let found = false;
   const restoreRef: { fn?: () => void } = {};
+  const failure: ChatNavigationFailure = {
+    kind: "unknown",
+    deepSeek: false,
+    paginationObserved: false,
+  };
   try {
     options.onStart?.();
-    found = await withTimeout(navigate(row, rows, version, options, restoreRef), options.timeoutMs ?? CHAT_NAVIGATION_TIMEOUT_MS);
+    found = await withTimeout(
+      navigate(row, rows, version, options, restoreRef, failure),
+      options.timeoutMs ?? CHAT_NAVIGATION_TIMEOUT_MS,
+    );
     return found;
-  } catch {
+  } catch (error) {
+    if (error instanceof ChatNavigationTimeoutError && failure.kind === "unknown") {
+      failure.kind = "timeout";
+    }
     return false;
   } finally {
     if (!found && version === navigationVersion) {
       restoreRef.fn?.();
       navigationVersion++;
-      options.onNotFound?.();
+      options.onNotFound?.({ ...failure });
     }
   }
 }
+
+class ChatNavigationTimeoutError extends Error {}
 
 async function withTimeout<T>(promise: Promise<T>, milliseconds: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([promise, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("Chat navigation timed out")), milliseconds);
+      timer = setTimeout(() => reject(new ChatNavigationTimeoutError("Chat navigation timed out")), milliseconds);
     })]);
   } finally {
     clearTimeout(timer);
@@ -1437,9 +1459,13 @@ async function navigate(
   version: number,
   options: NavigationOptions,
   restoreRef?: { fn?: () => void },
+  failure?: ChatNavigationFailure,
 ): Promise<boolean> {
   const doc = options.document ?? (globalThis as unknown as { document?: any }).document;
-  if (!doc || typeof doc.querySelectorAll !== "function") return false;
+  if (!doc || typeof doc.querySelectorAll !== "function") {
+    if (failure) failure.kind = "unavailable";
+    return false;
+  }
   if (options.openAgent) {
     options.openAgent.open();
     for (;;) {
@@ -1451,7 +1477,10 @@ async function navigate(
     }
   }
   const root = pickChatRoot(doc, rows.length > 0 ? rows : [row], row, options.visibleOnly);
-  if (!root) return false;
+  if (!root) {
+    if (failure) failure.kind = "unavailable";
+    return false;
+  }
   const cancelForUserIntent = (event: any): void => {
     if (event?.isTrusted === true && version === navigationVersion) cancelChatNavigation();
   };
@@ -1540,7 +1569,10 @@ async function navigate(
     const history = options.getHistory
       ? await withTimeout(options.getHistory(), options.historyTimeoutMs ?? 3000) : undefined;
     if (version !== navigationVersion) return false;
-    if (history?.complete && !historyContainsRow(history, row)) return false;
+    if (history?.complete && !historyContainsRow(history, row)) {
+      if (failure) failure.kind = "not_in_history";
+      return false;
+    }
     const now = options.now ?? Date.now;
     const deadline = now() + CHAT_NAVIGATION_TIMEOUT_MS;
     const wait = options.afterLoad ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
@@ -1582,11 +1614,32 @@ async function navigate(
     let travelDirection: "up" | "down" | null = null;
     let failureCutoff: string | null = null;
     const seekStartedAt = now();
+    const deepJumpTimeLimitMs =
+      typeof options.deepJumpTimeLimitMs === "number" &&
+      Number.isFinite(options.deepJumpTimeLimitMs) &&
+      options.deepJumpTimeLimitMs > 0
+        ? options.deepJumpTimeLimitMs
+        : null;
+    let deepSeekStartedAt: number | null = null;
+    const markDeepSeek = () => {
+      if (deepSeekStartedAt !== null) return;
+      deepSeekStartedAt = now();
+      if (failure) failure.deepSeek = true;
+      options.onDeepSeekStart?.();
+    };
     while (version === navigationVersion) {
       if (await navigateLoaded(row, rows, root, version, options)) return true;
       if (version !== navigationVersion) return false;
       if (now() >= deadline) {
         failureCutoff = "deadline";
+        break;
+      }
+      if (
+        deepSeekStartedAt !== null &&
+        deepJumpTimeLimitMs !== null &&
+        now() - deepSeekStartedAt >= deepJumpTimeLimitMs
+      ) {
+        failureCutoff = "deep_jump_time_limit";
         break;
       }
       const mountedNow = mountedRowIndices(root, rows).indices;
@@ -1663,6 +1716,7 @@ async function navigate(
             }
             if (observed) {
               paginationObserved = true;
+              if (failure) failure.paginationObserved = true;
               pagingInFlight = true;
               lastProgress = now();
             }
@@ -1716,6 +1770,7 @@ async function navigate(
       if (root.querySelector('[data-testid="load-older-history-spinner"]')) {
         pagingInFlight = true;
         paginationObserved = true;
+        if (failure) failure.paginationObserved = true;
       } else if (knownOrderWindow) {
         if (
           !gapImproved &&
@@ -1726,6 +1781,7 @@ async function navigate(
         lastOutcome = null;
         const outcome = seekMountedWindow(root, doc, rows, row, bounds);
         lastOutcome = outcome;
+        if (outcome === "needOlder") markDeepSeek();
         if (outcome === "moved" || outcome === "atNewerEdge") {
           lastAttempt = now();
         } else if (outcome === "needOlder" && now() - lastAttempt >= 250) {
@@ -1771,6 +1827,12 @@ async function navigate(
       await wait();
     }
     if (version === navigationVersion && failureCutoff !== null) {
+      if (failure) {
+        failure.kind = "cutoff";
+        failure.cutoff = failureCutoff;
+        failure.deepSeek = failure.deepSeek || deepSeekStartedAt !== null;
+        failure.paginationObserved = failure.paginationObserved || paginationObserved;
+      }
       emitSeekFailureDiagnostic({
         root,
         doc,

@@ -65,6 +65,7 @@ mock.module("@getpaseo/plugin/client/ui", () => ({
   SettingsAction: undefined,
   SettingsCard: undefined,
   SettingsSection: undefined,
+  SettingsSelect: undefined,
   SettingsSwitch: undefined,
   TextInput: undefined,
 }));
@@ -225,10 +226,12 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     expect(DEFAULT_OUTLINE_SETTINGS).toEqual({
       followVisibleSession: true,
       openPreviewOnRowClick: false,
+      deepJumpTimeLimitSeconds: 10,
     });
     expect(outlineSettingsSchema.parse({})).toEqual({
       followVisibleSession: true,
       openPreviewOnRowClick: false,
+      deepJumpTimeLimitSeconds: 10,
     });
     expect(resolveOutlineSettingsValues({ status: "loading" } as any)).toEqual(
       DEFAULT_OUTLINE_SETTINGS,
@@ -241,7 +244,30 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     ).toEqual({
       followVisibleSession: false,
       openPreviewOnRowClick: true,
+      deepJumpTimeLimitSeconds: 10,
     });
+    expect(
+      resolveOutlineSettingsValues({
+        status: "ready",
+        values: {
+          followVisibleSession: false,
+          openPreviewOnRowClick: true,
+          deepJumpTimeLimitSeconds: 20,
+        },
+      }),
+    ).toEqual({
+      followVisibleSession: false,
+      openPreviewOnRowClick: true,
+      deepJumpTimeLimitSeconds: 20,
+    });
+    for (const invalid of [4, 31, 10.5, "20"]) {
+      expect(
+        resolveOutlineSettingsValues({
+          status: "ready",
+          values: { deepJumpTimeLimitSeconds: invalid },
+        } as any).deepJumpTimeLimitSeconds,
+      ).toBe(10);
+    }
   });
 
   test("shouldOpenPreviewDrawerOnRowPress respects desktop vs mobile and openPreviewOnRowClick", () => {
@@ -295,7 +321,7 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     let outlineState: OutlineSettingsState = {
       status: "ready",
       revision: "rev-1",
-      values: { followVisibleSession: true, openPreviewOnRowClick: false },
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 },
       saving: false,
       saveError: null,
       save: async (values, revision) => {
@@ -318,6 +344,7 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     expect(defaultTexts).toContain("Outline");
     expect(defaultTexts).toContain("Follow visible session");
     expect(defaultTexts).toContain("Open preview on row click");
+    expect(defaultTexts).toContain("Deep jump time limit");
     // Reset button hidden when values match defaults
     expect(defaultTexts).not.toContain("Reset to defaults");
 
@@ -356,14 +383,25 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     followSwitch.props.onValueChange(false);
     previewSwitch.props.onValueChange(true);
     expect(saved).toEqual([
-      { values: { followVisibleSession: false, openPreviewOnRowClick: false }, revision: "rev-1" },
-      { values: { followVisibleSession: true, openPreviewOnRowClick: true }, revision: "rev-1" },
+      { values: { followVisibleSession: false, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 }, revision: "rev-1" },
+      { values: { followVisibleSession: true, openPreviewOnRowClick: true, deepJumpTimeLimitSeconds: 10 }, revision: "rev-1" },
     ]);
+
+    const twentySecondOption = findAll(
+      defaultTree,
+      (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Deep jump time limit: 20 seconds",
+    )[0];
+    expect(twentySecondOption).toBeDefined();
+    twentySecondOption.props.onPress();
+    expect(saved[2]).toEqual({
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 20 },
+      revision: "rev-1",
+    });
 
     // When modified from defaults, Reset to defaults button renders and triggers settings.reset()
     outlineState = {
       ...outlineState,
-      values: { followVisibleSession: false, openPreviewOnRowClick: true },
+      values: { followVisibleSession: false, openPreviewOnRowClick: true, deepJumpTimeLimitSeconds: 10 },
     };
     const modifiedTree = expandTree(SettingsScreen({ theme: TEST_THEME }));
     const resetButtons = findAll(
@@ -380,7 +418,7 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     setUseOutlineSettingsOverride(() => ({
       status: "ready",
       revision: "rev-1",
-      values: { followVisibleSession: true, openPreviewOnRowClick: false },
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 },
       saving: false,
       saveError: null,
       save: async () => true,
@@ -432,7 +470,7 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     setUseOutlineSettingsOverride(() => ({
       status: "ready",
       revision: "rev-1",
-      values: { followVisibleSession: true, openPreviewOnRowClick: false },
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 },
       saving: false,
       saveError: null,
       save: async () => true,
@@ -513,7 +551,7 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     setUseOutlineSettingsOverride(() => ({
       status: "ready",
       revision: "rev-1",
-      values: { followVisibleSession: true, openPreviewOnRowClick: false },
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 },
       saving: false,
       saveError: null,
       save: async () => true,
@@ -587,7 +625,7 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     setUseOutlineSettingsOverride(() => ({
       status: "ready",
       revision: "rev-1",
-      values: { followVisibleSession: true, openPreviewOnRowClick: false },
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 },
       saving: false,
       saveError: null,
       save: async () => true,
@@ -626,7 +664,7 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     setUseOutlineSettingsOverride(() => ({
       status: "ready",
       revision: "rev-1",
-      values: { followVisibleSession: true, openPreviewOnRowClick: false },
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 },
       saving: false,
       saveError: null,
       save: async () => true,
@@ -657,14 +695,14 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     expect(joined).toContain("Re-run a turn in the unverified scope.");
   });
 
-  test("SettingsScreen surfaces outline errors on both switches and offers reload on settings error", async () => {
+  test("SettingsScreen surfaces outline errors on all outline controls and offers reload on settings error", async () => {
     const { SettingsScreen } = await import("./settingsScreen");
 
-    // saveError while ready: both Outline switches carry the error.
+    // saveError while ready: the Outline switches and deep-jump select carry the error.
     setUseOutlineSettingsOverride(() => ({
       status: "ready",
       revision: "rev-1",
-      values: { followVisibleSession: true, openPreviewOnRowClick: false },
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 },
       saving: false,
       saveError: "save_failed",
       save: async () => true,
@@ -677,13 +715,13 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
       (el) => el.type === "Switch" && (el.props?.accessibilityLabel === "Follow visible session" || el.props?.accessibilityLabel === "Open preview on row click"),
     );
     expect(saveErrSwitches).toHaveLength(2);
-    // FallbackSwitch renders the error as text (the inner Switch only takes
-    // value/disabled): the error must appear once per Outline switch.
+    // FallbackSwitch/Select render the error as text (the inner Switch only takes
+    // value/disabled): the error must appear once per Outline control.
     const saveErrOccurrences = collectText(saveErrTree).join("\n").split("save_failed").length - 1;
-    expect(saveErrOccurrences).toBe(2);
+    expect(saveErrOccurrences).toBe(3);
 
-    // settings.status === "error": both switches surface the host error and a
-    // Reload settings action recovers through settings.reload().
+    // settings.status === "error": all Outline controls surface the host error
+    // and a Reload settings action recovers through settings.reload().
     let reloadCalls = 0;
     setUseOutlineSettingsOverride(() => ({
       status: "error",
@@ -705,9 +743,9 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     for (const sw of errSwitches) {
       expect(sw.props.disabled).toBe(true);
     }
-    // The host error renders once per Outline switch plus once on the reload action.
+    // The host error renders once per Outline control plus once on the reload action.
     const errOccurrences = collectText(errTree).join("\n").split("host_settings_down").length - 1;
-    expect(errOccurrences).toBe(3);
+    expect(errOccurrences).toBe(4);
     const reloadButtons = findAll(
       errTree,
       (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Reload settings",
@@ -748,7 +786,7 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     if (missing.status !== "error") throw new Error("expected error state");
     expect(missing.error).toBe("outline_settings_unsupported");
 
-    const readyValues = { followVisibleSession: false, openPreviewOnRowClick: true };
+    const readyValues = { followVisibleSession: false, openPreviewOnRowClick: true, deepJumpTimeLimitSeconds: 10 };
     const ready = outlineSettingsFromHostHook(() => () => ({
       status: "ready",
       revision: "rev-9",

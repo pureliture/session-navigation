@@ -80,6 +80,13 @@ export function resolveOutlineSettingsValues(
         typeof state.values.openPreviewOnRowClick === "boolean"
           ? state.values.openPreviewOnRowClick
           : DEFAULT_OUTLINE_SETTINGS.openPreviewOnRowClick,
+      deepJumpTimeLimitSeconds:
+        typeof state.values.deepJumpTimeLimitSeconds === "number" &&
+        Number.isInteger(state.values.deepJumpTimeLimitSeconds) &&
+        state.values.deepJumpTimeLimitSeconds >= 5 &&
+        state.values.deepJumpTimeLimitSeconds <= 30
+          ? state.values.deepJumpTimeLimitSeconds
+          : DEFAULT_OUTLINE_SETTINGS.deepJumpTimeLimitSeconds,
     };
   }
   return DEFAULT_OUTLINE_SETTINGS;
