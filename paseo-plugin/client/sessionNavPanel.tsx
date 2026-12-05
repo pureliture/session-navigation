@@ -1737,8 +1737,8 @@ export function SessionNavPanel({
     }
     const jumpSeq = ++jumpSeqRef.current;
     const daemonTimelineSeq = (!resolvedScopeKey || needsHermesFallbackMerge) &&
-      typeof row.timeline_index === "number"
-      ? row.timeline_index
+      typeof row.daemon_timeline_seq === "number"
+      ? row.daemon_timeline_seq
       : undefined;
     void scrollToMessageInChat(row, rawRows, {
       accentColor: theme.colors.accent,

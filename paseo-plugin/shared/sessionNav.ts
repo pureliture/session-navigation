@@ -45,6 +45,7 @@ export const RowSchema = z.object({
   replacement_text: z.string().optional(),
   summary_pending: z.boolean().optional(),
   timeline_index: z.number().int().nonnegative().optional(),
+  daemon_timeline_seq: z.number().int().nonnegative().optional(),
 });
 
 export const DbErrorChoicesSchema = z.array(

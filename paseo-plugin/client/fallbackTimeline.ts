@@ -186,7 +186,9 @@ function buildToolCallFallbackRow(entry: any, item: Record<string, any>): Row {
     tokens_display: "—",
     bytes_size: totalBytes,
     summary_line: summary,
-    ...(timelineIndex !== undefined ? { timeline_index: timelineIndex } : {}),
+    ...(timelineIndex !== undefined
+      ? { timeline_index: timelineIndex, daemon_timeline_seq: timelineIndex }
+      : {}),
     ...fallbackToolPreview(item, detail),
   };
 }
@@ -242,7 +244,9 @@ function buildAgentEventFallbackRow(
       bytes_size: utf8ByteLength(fullText),
       summary_line: messageSummarySnippet(headline) || "[Todo]",
       message_text: fullText,
-      ...(timelineIndex !== undefined ? { timeline_index: timelineIndex } : {}),
+      ...(timelineIndex !== undefined
+      ? { timeline_index: timelineIndex, daemon_timeline_seq: timelineIndex }
+      : {}),
     };
   }
 
@@ -273,7 +277,9 @@ function buildAgentEventFallbackRow(
       bytes_size: utf8ByteLength(errText),
       summary_line: messageSummarySnippet(`[Error] ${errText}`) || "[Error]",
       message_text: errText,
-      ...(timelineIndex !== undefined ? { timeline_index: timelineIndex } : {}),
+      ...(timelineIndex !== undefined
+      ? { timeline_index: timelineIndex, daemon_timeline_seq: timelineIndex }
+      : {}),
     };
   }
 
@@ -300,7 +306,9 @@ function buildAgentEventFallbackRow(
       bytes_size: utf8ByteLength(compactText),
       summary_line: messageSummarySnippet(`[Compaction] ${compactText}`) || "[Compaction]",
       message_text: compactText,
-      ...(timelineIndex !== undefined ? { timeline_index: timelineIndex } : {}),
+      ...(timelineIndex !== undefined
+      ? { timeline_index: timelineIndex, daemon_timeline_seq: timelineIndex }
+      : {}),
     };
   }
 
@@ -350,7 +358,9 @@ function buildAgentEventFallbackRow(
       bytes_size: utf8ByteLength(fullText),
       summary_line: messageSummarySnippet(headline) || "[Plugin]",
       message_text: fullText,
-      ...(timelineIndex !== undefined ? { timeline_index: timelineIndex } : {}),
+      ...(timelineIndex !== undefined
+      ? { timeline_index: timelineIndex, daemon_timeline_seq: timelineIndex }
+      : {}),
     };
   }
 
@@ -381,7 +391,9 @@ export function buildFallbackTimelineRows(entries: readonly any[]): Row[] {
         bytes_size: utf8ByteLength(text),
         summary_line: messageSummarySnippet(text),
         message_text: text,
-        ...(timelineIndex !== undefined ? { timeline_index: timelineIndex } : {}),
+        ...(timelineIndex !== undefined
+      ? { timeline_index: timelineIndex, daemon_timeline_seq: timelineIndex }
+      : {}),
       });
     } else if (
       itemType === "tool_call" ||
@@ -470,7 +482,11 @@ export function mergeHermesTimelineRows(
       if (managed) {
         merged.push(
           typeof tRow.timeline_index === "number"
-            ? { ...managed.row, timeline_index: tRow.timeline_index }
+            ? {
+              ...managed.row,
+              timeline_index: tRow.timeline_index,
+              daemon_timeline_seq: tRow.timeline_index,
+            }
             : managed.row,
         );
         continue;
@@ -482,7 +498,11 @@ export function mergeHermesTimelineRows(
     if (managed) {
       merged.push(
         typeof tRow.timeline_index === "number"
-          ? { ...managed, timeline_index: tRow.timeline_index }
+          ? {
+              ...managed,
+              timeline_index: tRow.timeline_index,
+              daemon_timeline_seq: tRow.timeline_index,
+            }
           : managed,
       );
       consumed.add(tRow.tool_call_id);

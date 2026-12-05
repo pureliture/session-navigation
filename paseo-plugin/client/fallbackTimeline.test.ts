@@ -188,6 +188,8 @@ describe("fallbackTimeline", () => {
     const merged = mergeHermesTimelineRows(serverRows, timelineRows, [], parent);
     expect(merged.map((row) => row.item_id)).toEqual(["srv-old", null, "srv-new"]);
     expect(merged[0].timeline_index).toBe(5);
+    expect(merged[0].daemon_timeline_seq).toBeUndefined();
+    expect(merged[2].daemon_timeline_seq).toBe(9001);
   });
 
   test("mergeHermesTimelineRows keeps unmatched rows ahead of a full fallback", () => {
@@ -245,6 +247,7 @@ describe("fallbackTimeline", () => {
       version: 3,
       status: "visible",
       timeline_index: 9000,
+      daemon_timeline_seq: 9000,
     });
   });
 
