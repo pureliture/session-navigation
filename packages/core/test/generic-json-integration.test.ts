@@ -98,12 +98,6 @@ function adversarialContent(kind: "protected" | "escaped"): string {
   return kind === "escaped" ? content.replace("\\\\u0045RROR", "\\u0045RROR") : content;
 }
 
-function isPreserved(result: { ok: boolean; error?: string }): boolean {
-  return (
-    result.ok || result.error === "verification_failed" || result.error === "compression_insufficient"
-  );
-}
-
 function verifiedJsonContext(context: Json | undefined): {
   rawKeys: string[];
   verifiedJson: string;
