@@ -1,5 +1,7 @@
 import {
+  ClientRailJumpDiagnosticSchema,
   ClientSeekDiagnosticSchema,
+  type ClientRailJumpDiagnostic,
   type ClientSeekDiagnostic,
 } from "../shared/sessionNav";
 
@@ -32,6 +34,26 @@ export interface ClientSeekDiag {
   cutoff?: string;
 }
 
+export interface ClientRailDiag {
+  target_seq?: number;
+  tick_count?: number;
+  tick_found?: boolean;
+  tick_seq?: number;
+  click_at_ms?: number;
+  mount_detected?: boolean;
+  mount_detected_at_ms?: number;
+  mount_timed_out?: boolean;
+  mount_timeout_at_ms?: number;
+  mount_timeout_ms?: number;
+  settle_ms?: number;
+  navigate_ms?: number;
+  rail_phase_ms?: number;
+  fallback_ms?: number;
+  result?: string;
+  final_result?: string;
+  total_ms?: number;
+}
+
 export interface ClientPerfDiagInput {
   op: string;
   duration_ms: number;
@@ -48,6 +70,7 @@ export interface ClientPerfDiagInput {
   virtualized?: boolean;
   slow_threshold_ms?: number;
   seek?: ClientSeekDiag;
+  rail?: ClientRailDiag;
 }
 
 export interface ClientPerfDiagEntry {
@@ -66,6 +89,7 @@ export interface ClientPerfDiagEntry {
   cache_hit?: boolean;
   virtualized?: boolean;
   seek?: ClientSeekDiag;
+  rail?: ClientRailDiag;
 }
 
 export const MAX_CLIENT_PERF_DIAG_ENTRIES = 128;
@@ -203,6 +227,45 @@ export function recordClientPerf(input: ClientPerfDiagInput): ClientPerfDiagEntr
     }
     entry.seek = seek;
   }
+  if (input.rail && typeof input.rail === "object") {
+    const rail: ClientRailDiag = {};
+    for (const key of [
+      "target_seq",
+      "tick_count",
+      "tick_seq",
+      "mount_timeout_ms",
+    ] as const) {
+      const value = finiteNonNeg(input.rail[key]);
+      if (value !== undefined) rail[key] = value;
+    }
+    for (const key of [
+      "click_at_ms",
+      "mount_detected_at_ms",
+      "mount_timeout_at_ms",
+      "settle_ms",
+      "navigate_ms",
+      "rail_phase_ms",
+      "fallback_ms",
+      "total_ms",
+    ] as const) {
+      const value = finiteNonNeg(input.rail[key], true);
+      if (value !== undefined) rail[key] = value;
+    }
+    for (const key of [
+      "tick_found",
+      "mount_detected",
+      "mount_timed_out",
+    ] as const) {
+      if (typeof input.rail[key] === "boolean") rail[key] = input.rail[key];
+    }
+    for (const key of ["result", "final_result"] as const) {
+      const value = input.rail[key];
+      if (typeof value === "string" && SAFE_CODE_RE.test(value.trim())) {
+        rail[key] = value.trim().toLowerCase();
+      }
+    }
+    entry.rail = rail;
+  }
 
   ring.push(entry);
   if (ring.length > MAX_CLIENT_PERF_DIAG_ENTRIES) {
@@ -251,6 +314,26 @@ export function clientSeekDiagnosticReport(
     seek: { ...entry.seek },
   };
   const parsed = ClientSeekDiagnosticSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
+}
+
+export function clientRailJumpDiagnosticReport(
+  entry: ClientPerfDiagEntry,
+): ClientRailJumpDiagnostic | null {
+  if (entry.plugin !== "paseo-client" || entry.op !== "chatJump.outlineRail" || !entry.rail) {
+    return null;
+  }
+  const candidate = {
+    plugin: "paseo-client",
+    op: "chatJump.outlineRail",
+    ts: entry.ts,
+    duration_ms: entry.duration_ms,
+    ok: entry.ok,
+    ...(entry.error_code !== undefined ? { error_code: entry.error_code } : {}),
+    ...(entry.row_count !== undefined ? { row_count: entry.row_count } : {}),
+    rail: { ...entry.rail },
+  };
+  const parsed = ClientRailJumpDiagnosticSchema.safeParse(candidate);
   return parsed.success ? parsed.data : null;
 }
 

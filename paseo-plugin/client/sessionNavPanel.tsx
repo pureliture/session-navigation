@@ -18,7 +18,7 @@ import {
   reportClientDiagnosticRpc,
   unhideBatchRpc,
   unhideItemRpc,
-  type ClientSeekDiagnostic,
+  type ClientJumpDiagnostic,
   type Row,
 } from "../shared/sessionNav";
 import { cancelChatNavigation, parseRgb, scrollToMessageInChat, visibleChatValues } from "./chatNavigation";
@@ -178,7 +178,7 @@ export function SessionNavPanel({
   const unhideBatch = useRpc(unhideBatchRpc);
   const dbChoice = useRpc(dbChoiceRpc);
   const reportDiagnosticRpc = useRpc(reportClientDiagnosticRpc);
-  const reportSeekDiagnostic = useCallback((entry: ClientSeekDiagnostic) => {
+  const reportSeekDiagnostic = useCallback((entry: ClientJumpDiagnostic) => {
     void reportDiagnosticRpc(entry).catch(() => {
       // A jump must never fail because best-effort diagnostics could not be sent.
     });

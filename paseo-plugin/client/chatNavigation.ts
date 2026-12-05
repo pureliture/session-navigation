@@ -1,8 +1,13 @@
-import type { ClientSeekDiagnostic, Row } from "../shared/sessionNav";
+import type { ClientJumpDiagnostic, ClientJumpFinalResult, ClientRailJumpResult, Row } from "../shared/sessionNav";
 import type { TimelineHistory } from "./timelineHistory";
 import { fallbackToolPreview } from "./toolPreview";
 import { focusedSessionTab } from "./hostCompat";
-import { clientSeekDiagnosticReport, recordClientPerf } from "./diagnostics";
+import {
+  clientRailJumpDiagnosticReport,
+  clientSeekDiagnosticReport,
+  recordClientPerf,
+  type ClientRailDiag,
+} from "./diagnostics";
 
 const GROUP = '[data-testid="tool-call-group"]';
 const BADGE = '[data-testid="tool-call-badge"]';
@@ -972,6 +977,45 @@ function railTargetMounted(root: any, rows: Row[], row: Row, targetIdx: number):
   return Boolean(findRowMessageNode(root, rows, targetIdx, row, mounted));
 }
 
+type OutlineRailTrace = {
+  now?: () => number;
+  startedAt?: number;
+  diag?: ClientRailDiag & {
+    result: ClientRailJumpResult;
+    rail_phase_ms: number;
+    total_ms: number;
+  };
+};
+
+function emitOutlineRailDiagnostic(input: {
+  rows: Row[];
+  ok: boolean;
+  rail: ClientRailDiag & {
+    result: ClientRailJumpResult;
+    final_result: ClientJumpFinalResult;
+    rail_phase_ms: number;
+    total_ms: number;
+  };
+  report?: (entry: ClientJumpDiagnostic) => void | Promise<unknown>;
+}): void {
+  try {
+    const entry = recordClientPerf({
+      op: "chatJump.outlineRail",
+      duration_ms: input.rail.total_ms,
+      ok: input.ok,
+      error_code: input.ok ? undefined : input.rail.result,
+      row_count: input.rows.length,
+      rail: input.rail,
+    });
+    const report = clientRailJumpDiagnosticReport(entry);
+    if (report && input.report) {
+      try {
+        void Promise.resolve(input.report(report)).catch(() => {});
+      } catch {}
+    }
+  } catch {}
+}
+
 async function tryOutlineRailJump(
   row: Row,
   rows: Row[],
@@ -986,26 +1030,77 @@ async function tryOutlineRailJump(
     !Number.isSafeInteger(targetSeq) ||
     targetSeq < 0
   ) return "fallback";
+  const now = options.now ?? Date.now;
+  const startedAt = now();
+  if (options.outlineRailTrace) {
+    options.outlineRailTrace.now = now;
+    options.outlineRailTrace.startedAt = startedAt;
+  }
+  const elapsedSince = (since: number): number => Math.max(0, now() - since);
+  const railDiag: ClientRailDiag = {
+    target_seq: targetSeq,
+    tick_count: 0,
+    tick_found: false,
+    mount_detected: false,
+    mount_timed_out: false,
+    mount_timeout_ms: OUTLINE_RAIL_MOUNT_TIMEOUT_MS,
+  };
+  const finish = (
+    result: ClientRailJumpResult,
+    outcome: "success" | "fallback" | "cancelled",
+  ): "success" | "fallback" | "cancelled" => {
+    const railPhaseMs = elapsedSince(startedAt);
+    if (options.outlineRailTrace) {
+      options.outlineRailTrace.diag = {
+        ...railDiag,
+        result,
+        rail_phase_ms: railPhaseMs,
+        total_ms: railPhaseMs,
+      };
+    }
+    return outcome;
+  };
+
   const rail = scopedOutlineRail(root);
-  if (!rail) return "fallback";
-  const tick = pickOutlineTick(outlineRailTicks(rail), targetSeq);
-  if (!tick) return "fallback";
-  try { tick.node.click(); } catch { return "fallback"; }
+  if (!rail) return finish("rail-no-rail-fallback", "fallback");
+  const ticks = outlineRailTicks(rail);
+  railDiag.tick_count = ticks.length;
+  const tick = pickOutlineTick(ticks, targetSeq);
+  railDiag.tick_found = Boolean(tick);
+  if (!tick) return finish("rail-no-tick-fallback", "fallback");
+  railDiag.tick_seq = tick.seq;
+  railDiag.click_at_ms = elapsedSince(startedAt);
+  try { tick.node.click(); } catch { return finish("rail-click-error-fallback", "fallback"); }
 
   const doc = options.document ?? (globalThis as unknown as { document?: any }).document;
-  const now = options.now ?? Date.now;
   const deadline = now() + OUTLINE_RAIL_MOUNT_TIMEOUT_MS;
   const wait = options.afterLoad ?? (() => waitForMutationOrFrame(doc, root));
   for (;;) {
-    if (version !== navigationVersion) return "cancelled";
+    if (version !== navigationVersion) return finish("rail-cancelled", "cancelled");
     if (railTargetMounted(root, rows, row, targetIdx)) {
+      railDiag.mount_detected = true;
+      railDiag.mount_detected_at_ms = elapsedSince(startedAt);
+      const settleStartedAt = now();
       const settle = options.afterLoad ?? (() => waitForAnimationFrames(doc, 3));
-      if (!(await navigationDelay(settle, options.cancellation))) return "cancelled";
-      if (version !== navigationVersion) return "cancelled";
-      return await navigateLoaded(row, rows, root, version, options) ? "success" : "fallback";
+      if (!(await navigationDelay(settle, options.cancellation))) {
+        railDiag.settle_ms = elapsedSince(settleStartedAt);
+        return finish("rail-cancelled", "cancelled");
+      }
+      railDiag.settle_ms = elapsedSince(settleStartedAt);
+      if (version !== navigationVersion) return finish("rail-cancelled", "cancelled");
+      const navigateStartedAt = now();
+      const navigated = await navigateLoaded(row, rows, root, version, options);
+      railDiag.navigate_ms = elapsedSince(navigateStartedAt);
+      return navigated
+        ? finish("rail-success", "success")
+        : finish("rail-navigate-fallback", "fallback");
     }
-    if (now() >= deadline) return "fallback";
-    if (!(await navigationDelay(wait, options.cancellation))) return "cancelled";
+    if (now() >= deadline) {
+      railDiag.mount_timed_out = true;
+      railDiag.mount_timeout_at_ms = elapsedSince(startedAt);
+      return finish("rail-timeout-fallback", "fallback");
+    }
+    if (!(await navigationDelay(wait, options.cancellation))) return finish("rail-cancelled", "cancelled");
   }
 }
 
@@ -1075,7 +1170,7 @@ type NavigationOptions = {
   onStart?: () => void;
   onDeepSeekStart?: () => void;
   onNotFound?: (failure: ChatNavigationFailure) => void;
-  reportSeekDiagnostic?: (entry: ClientSeekDiagnostic) => void | Promise<unknown>;
+  reportSeekDiagnostic?: (entry: ClientJumpDiagnostic) => void | Promise<unknown>;
   getHistory?: () => Promise<TimelineHistory>;
   historyTimeoutMs?: number;
   noProgressTimeoutMs?: number;
@@ -1086,6 +1181,7 @@ type NavigationOptions = {
   isDark?: boolean;
   cancellation?: NavigationCancellation;
   targetSeq?: number;
+  outlineRailTrace?: OutlineRailTrace;
 };
 
 function chatScroller(root: any): any {
@@ -1416,9 +1512,10 @@ export async function scrollToMessageInChat(
     paginationObserved: false,
   };
   let navigationPromise: Promise<boolean> | undefined;
+  const outlineRailTrace: OutlineRailTrace = {};
   try {
     options.onStart?.();
-    navigationPromise = navigate(row, rows, version, { ...options, cancellation }, restoreRef, failure);
+    navigationPromise = navigate(row, rows, version, { ...options, cancellation, outlineRailTrace }, restoreRef, failure);
     found = await withTimeout(
       navigationPromise,
       options.timeoutMs ?? CHAT_NAVIGATION_TIMEOUT_MS,
@@ -1430,6 +1527,11 @@ export async function scrollToMessageInChat(
     }
     return false;
   } finally {
+    const finalResult: ClientJumpFinalResult = found
+      ? "jump-success"
+      : cancellation.cancelled
+        ? "jump-cancelled"
+        : "jump-failure";
     cancellation.cancel();
     // Do not consider timeout/cancellation complete until the underlying
     // navigation has observed the cancellation and run its listener cleanup.
@@ -1437,6 +1539,30 @@ export async function scrollToMessageInChat(
     // host-supplied load/expand callback never resolves.
     if (navigationPromise) {
       try { await navigationPromise; } catch { /* The outer race already owns error reporting. */ }
+    }
+    const railDiag = outlineRailTrace.diag;
+    if (
+      railDiag &&
+      outlineRailTrace.now &&
+      typeof outlineRailTrace.startedAt === "number"
+    ) {
+      try {
+        const totalMs = Math.max(0, outlineRailTrace.now() - outlineRailTrace.startedAt);
+        const fallbackMs = railDiag.result.endsWith("-fallback")
+          ? Math.max(0, totalMs - railDiag.rail_phase_ms)
+          : undefined;
+        emitOutlineRailDiagnostic({
+          rows,
+          ok: finalResult === "jump-success",
+          rail: {
+            ...railDiag,
+            ...(fallbackMs !== undefined ? { fallback_ms: fallbackMs } : {}),
+            final_result: finalResult,
+            total_ms: totalMs,
+          },
+          report: options.reportSeekDiagnostic,
+        });
+      } catch {}
     }
     if (activeNavigationCancellation === cancellation) activeNavigationCancellation = null;
     if (!found && version === navigationVersion) {
@@ -1955,7 +2081,7 @@ function emitSeekFailureDiagnostic(input: {
   paginationObserved: boolean;
   spinnerMounted: boolean;
   pagingInFlight: boolean;
-  report?: (entry: ClientSeekDiagnostic) => void | Promise<unknown>;
+  report?: (entry: ClientJumpDiagnostic) => void | Promise<unknown>;
 }): void {
   try {
     const rowNodes = Array.from(input.root.querySelectorAll(ROW)) as any[];

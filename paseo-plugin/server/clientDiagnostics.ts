@@ -2,24 +2,25 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
-  ClientSeekDiagnosticSchema,
-  type ClientSeekDiagnostic,
+  ClientJumpDiagnosticSchema,
+  type ClientJumpDiagnostic,
 } from "../shared/sessionNav";
 
-// Server-side jump-failure diagnostics live in the plugin server process (not
-// in either SQLite worker lane), because report and read RPCs must share one
-// bounded store. The small ring is backed by a bounded JSONL file so evidence
-// also survives a daemon restart. Every write is schema-validated and contains
-// structural counts/positions only — never message text, needles, ids, or scopes.
+// Server-side jump diagnostics live in the plugin server process (not in either
+// SQLite worker lane), because report and read RPCs must share one bounded store.
+// The small ring is backed by a bounded JSONL file so evidence also survives a
+// daemon restart. Every write is schema-validated and contains structural
+// counts/positions/timings only — never message text, needles, ids, or scopes.
 export const MAX_CLIENT_DIAGNOSTIC_RING_ENTRIES = 64;
 export const MAX_CLIENT_DIAGNOSTIC_FILE_ENTRIES = 128;
 export const MAX_CLIENT_DIAGNOSTIC_FILE_BYTES = 64 * 1024;
 
-const ring: ClientSeekDiagnostic[] = [];
+const ring: ClientJumpDiagnostic[] = [];
 let fileLoaded = false;
 
-function cloneDiagnostic(entry: ClientSeekDiagnostic): ClientSeekDiagnostic {
-  return { ...entry, seek: { ...entry.seek } };
+function cloneDiagnostic(entry: ClientJumpDiagnostic): ClientJumpDiagnostic {
+  if (entry.op === "chatJump.seek") return { ...entry, seek: { ...entry.seek } };
+  return { ...entry, rail: { ...entry.rail } };
 }
 
 export function clientSeekDiagnosticsFilePath(): string {
@@ -35,13 +36,13 @@ export function clientSeekDiagnosticsFilePath(): string {
   return join(stateDir, "seek-diagnostics.jsonl");
 }
 
-function parseDiagnosticLines(raw: string): ClientSeekDiagnostic[] {
-  const entries: ClientSeekDiagnostic[] = [];
+function parseDiagnosticLines(raw: string): ClientJumpDiagnostic[] {
+  const entries: ClientJumpDiagnostic[] = [];
   for (const line of raw.split(/\r?\n/u)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
-      const parsed = ClientSeekDiagnosticSchema.safeParse(JSON.parse(trimmed));
+      const parsed = ClientJumpDiagnosticSchema.safeParse(JSON.parse(trimmed));
       if (parsed.success) entries.push(parsed.data);
     } catch {
       // Corrupt or partial lines are ignored; diagnostics must never fail reads.
@@ -50,7 +51,7 @@ function parseDiagnosticLines(raw: string): ClientSeekDiagnostic[] {
   return entries;
 }
 
-function readDiagnosticsFile(path: string): ClientSeekDiagnostic[] {
+function readDiagnosticsFile(path: string): ClientJumpDiagnostic[] {
   try {
     return parseDiagnosticLines(readFileSync(path, "utf8"));
   } catch {
@@ -58,14 +59,14 @@ function readDiagnosticsFile(path: string): ClientSeekDiagnostic[] {
   }
 }
 
-function serializedBytes(entries: ClientSeekDiagnostic[]): number {
+function serializedBytes(entries: ClientJumpDiagnostic[]): number {
   return entries.reduce(
     (total, entry) => total + Buffer.byteLength(`${JSON.stringify(entry)}\n`, "utf8"),
     0,
   );
 }
 
-function boundedFileEntries(entries: ClientSeekDiagnostic[]): ClientSeekDiagnostic[] {
+function boundedFileEntries(entries: ClientJumpDiagnostic[]): ClientJumpDiagnostic[] {
   const bounded = entries.slice(-MAX_CLIENT_DIAGNOSTIC_FILE_ENTRIES).map(cloneDiagnostic);
   while (bounded.length > 1 && serializedBytes(bounded) > MAX_CLIENT_DIAGNOSTIC_FILE_BYTES) {
     bounded.shift();
@@ -73,7 +74,7 @@ function boundedFileEntries(entries: ClientSeekDiagnostic[]): ClientSeekDiagnost
   return bounded;
 }
 
-function writeDiagnosticsFile(path: string, entries: ClientSeekDiagnostic[]): void {
+function writeDiagnosticsFile(path: string, entries: ClientJumpDiagnostic[]): void {
   const bounded = boundedFileEntries(entries);
   mkdirSync(dirname(path), { recursive: true });
   const payload = bounded.map((entry) => JSON.stringify(entry)).join("\n") + (bounded.length ? "\n" : "");
@@ -87,8 +88,8 @@ function ensureFileLoaded(): void {
   ring.push(...entries.slice(-MAX_CLIENT_DIAGNOSTIC_RING_ENTRIES));
 }
 
-export function recordClientSeekDiagnostic(input: unknown): ClientSeekDiagnostic | null {
-  const parsed = ClientSeekDiagnosticSchema.safeParse(input);
+export function recordClientSeekDiagnostic(input: unknown): ClientJumpDiagnostic | null {
+  const parsed = ClientJumpDiagnosticSchema.safeParse(input);
   if (!parsed.success) return null;
   ensureFileLoaded();
   const entry = cloneDiagnostic(parsed.data);
@@ -107,7 +108,7 @@ export function recordClientSeekDiagnostic(input: unknown): ClientSeekDiagnostic
 
 export function recentClientSeekDiagnostics(
   limit = MAX_CLIENT_DIAGNOSTIC_RING_ENTRIES,
-): ClientSeekDiagnostic[] {
+): ClientJumpDiagnostic[] {
   ensureFileLoaded();
   const n = Math.max(0, Math.min(MAX_CLIENT_DIAGNOSTIC_RING_ENTRIES, Math.trunc(limit)));
   if (n === 0) return [];

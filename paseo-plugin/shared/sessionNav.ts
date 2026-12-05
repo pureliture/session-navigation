@@ -330,10 +330,11 @@ export const getAdapterTogglesRpc = defineRpc({
 
 const SAFE_CLIENT_DIAG_CODE_RE = /^[A-Za-z0-9_.-]{1,40}$/;
 const nonNegativeInt = z.number().int().nonnegative();
+const nonNegativeFiniteNumber = z.number().finite().nonnegative();
 
-// Structural jump-failure facts only. This schema deliberately has no message
-// text, needle, id, scope, or free-form string fields; strict objects reject
-// unknown keys rather than letting a caller smuggle content through them.
+// Structural jump facts only. These schemas deliberately have no message text,
+// needle, id, scope, or free-form string fields; strict objects reject unknown
+// keys rather than letting a caller smuggle content through them.
 export const ClientSeekDiagSchema = z.strictObject({
   target_kind: z.enum(["user", "assistant", "agent", "tool"]).optional(),
   target_order: nonNegativeInt.optional(),
@@ -375,9 +376,69 @@ export const ClientSeekDiagnosticSchema = z.strictObject({
 
 export type ClientSeekDiagnostic = z.infer<typeof ClientSeekDiagnosticSchema>;
 
+export const ClientRailJumpResultSchema = z.enum([
+  "rail-success",
+  "rail-timeout-fallback",
+  "rail-no-rail-fallback",
+  "rail-no-tick-fallback",
+  "rail-click-error-fallback",
+  "rail-navigate-fallback",
+  "rail-cancelled",
+]);
+
+export type ClientRailJumpResult = z.infer<typeof ClientRailJumpResultSchema>;
+
+export const ClientJumpFinalResultSchema = z.enum([
+  "jump-success",
+  "jump-failure",
+  "jump-cancelled",
+]);
+
+export type ClientJumpFinalResult = z.infer<typeof ClientJumpFinalResultSchema>;
+
+export const ClientRailDiagSchema = z.strictObject({
+  target_seq: nonNegativeInt,
+  tick_count: nonNegativeInt,
+  tick_found: z.boolean(),
+  tick_seq: nonNegativeInt.optional(),
+  click_at_ms: nonNegativeFiniteNumber.optional(),
+  mount_detected: z.boolean(),
+  mount_detected_at_ms: nonNegativeFiniteNumber.optional(),
+  mount_timed_out: z.boolean(),
+  mount_timeout_at_ms: nonNegativeFiniteNumber.optional(),
+  mount_timeout_ms: nonNegativeInt,
+  settle_ms: nonNegativeFiniteNumber.optional(),
+  navigate_ms: nonNegativeFiniteNumber.optional(),
+  rail_phase_ms: nonNegativeFiniteNumber,
+  fallback_ms: nonNegativeFiniteNumber.optional(),
+  result: ClientRailJumpResultSchema,
+  final_result: ClientJumpFinalResultSchema,
+  total_ms: nonNegativeFiniteNumber,
+});
+
+export const ClientRailJumpDiagnosticSchema = z.strictObject({
+  plugin: z.literal("paseo-client"),
+  op: z.literal("chatJump.outlineRail"),
+  ts: nonNegativeInt,
+  duration_ms: z.number().finite().nonnegative(),
+  ok: z.boolean(),
+  error_code: z.string().regex(SAFE_CLIENT_DIAG_CODE_RE).optional(),
+  row_count: nonNegativeInt.optional(),
+  rail: ClientRailDiagSchema,
+});
+
+export type ClientRailJumpDiagnostic = z.infer<typeof ClientRailJumpDiagnosticSchema>;
+
+export const ClientJumpDiagnosticSchema = z.discriminatedUnion("op", [
+  ClientSeekDiagnosticSchema,
+  ClientRailJumpDiagnosticSchema,
+]);
+
+export type ClientJumpDiagnostic = z.infer<typeof ClientJumpDiagnosticSchema>;
+
 export const reportClientDiagnosticRpc = defineRpc({
   name: "session-nav.report-client-diagnostic",
-  input: ClientSeekDiagnosticSchema,
+  input: ClientJumpDiagnosticSchema,
   output: z.object({
     ok: z.boolean(),
     error: z.string().optional(),
@@ -391,7 +452,7 @@ export const clientDiagnosticsRpc = defineRpc({
   }),
   output: z.object({
     ok: z.boolean(),
-    entries: z.array(ClientSeekDiagnosticSchema),
+    entries: z.array(ClientJumpDiagnosticSchema),
     error: z.string().optional(),
   }),
 });

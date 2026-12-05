@@ -72,20 +72,26 @@ Any Paseo update can break either host-internal path.
 The long-term fix requires host support; see the draft upstream API proposal at
 `docs/proposals/paseo-chat-navigation-api.md`.
 
-## Jump 실패 진단 읽기
+## Jump 진단 읽기
 
-Outline row jump이 실패하면 플러그인은 perf-diag 모드와 무관하게 구조적 진단 한
-건을 서버에 보고한다. 여기에는 target kind/order, mounted order 범위, row/role
+Outline row jump이 rail fast path를 시도하면 플러그인은 perf-diag 모드와 무관하게
+성공·fallback·취소를 `chatJump.outlineRail` 진단 한 건으로 서버에 보고한다.
+여기에는 target/tick seq, tick 수와 발견 여부, click·mount·timeout 시각(rail
+시작 기준 ms), settle/`navigateLoaded` 소요, rail 단계 `result`, 전체 jump
+`final_result`, `rail_phase_ms`·`fallback_ms`·`total_ms`만 포함된다.
+`total_ms`는 rail 시작부터 전체 jump 종료까지이고, `fallback_ms`는 rail 단계
+이후 fallback seek에 소요된 시간이다. 최상위 `ok`는 전체 jump 성공 여부다.
+seek fallback이 실패 cutoff까지 가면 기존처럼 `chatJump.seek` 실패 진단도 한
+건 보고한다. seek 진단에는 target kind/order, mounted order 범위, row/role
 marker 수, best gap, older-history 요청 수, pagination/spinner 상태, cutoff 사유
-같은 count·position·boolean만 포함된다. cutoff는 `pagination_stall`,
-`deep_jump_time_limit`, `no_progress`, `deadline`처럼 실제 중단 사유를 가리킨다.
-message text, needle, row id, scope key는 스키마상 아예 실을 수 없다.
+같은 count·position·boolean만 포함된다. message text, needle, row id, scope key는
+스키마상 아예 실을 수 없다.
 
-실패 후 확인 방법:
+확인 방법:
 
 1. Paseo에서 **Open session navigation settings**(Command Center)를 열거나
    Session navigation 패널의 설정 버튼을 연다.
-2. **Diagnostics** 섹션에서 최근 jump 실패 최대 5건을 JSON으로 확인한다.
+2. **Diagnostics** 섹션에서 최근 jump 진단 최대 5건을 JSON으로 확인한다.
 3. daemon 재시작 후에도 보려면 bounded JSONL 파일을 직접 연다. 기본 위치는
    `$XDG_DATA_HOME/session-navigation/seek-diagnostics.jsonl`이며,
    `XDG_DATA_HOME`이 없으면

@@ -3,7 +3,9 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  ClientRailJumpDiagnosticSchema,
   ClientSeekDiagnosticSchema,
+  type ClientRailJumpDiagnostic,
   type ClientSeekDiagnostic,
 } from "../shared/sessionNav";
 import {
@@ -43,6 +45,34 @@ function diagnostic(ts: number): ClientSeekDiagnostic {
       mounted_max_order: 773,
       best_gap: 730,
       cutoff: "pagination_stall",
+    },
+  };
+}
+
+function railDiagnostic(ts: number): ClientRailJumpDiagnostic {
+  return {
+    plugin: "paseo-client",
+    op: "chatJump.outlineRail",
+    ts,
+    duration_ms: 37.5,
+    ok: true,
+    row_count: 774,
+    rail: {
+      target_seq: 20,
+      tick_count: 3,
+      tick_found: true,
+      tick_seq: 20,
+      click_at_ms: 0,
+      mount_detected: true,
+      mount_detected_at_ms: 20,
+      mount_timed_out: false,
+      mount_timeout_ms: 4000,
+      settle_ms: 12.5,
+      navigate_ms: 5,
+      rail_phase_ms: 37.5,
+      result: "rail-success",
+      final_result: "jump-success",
+      total_ms: 37.5,
     },
   };
 }
@@ -90,6 +120,31 @@ test("reported seek diagnostics are strict, retrievable, durable, and free of me
     });
     expect(readFileSync(file, "utf8")).not.toContain("secret user prompt");
     expect(readFileSync(file, "utf8")).not.toContain("secret needle");
+  });
+});
+
+test("successful rail diagnostics are strict, retrievable, durable, and structural", () => {
+  withDiagnosticsFile((file) => {
+    const input = railDiagnostic(1700000001000);
+    expect(reportClientDiagnostic(input)).toEqual({ ok: true });
+    expect(readFileSync(file, "utf8")).toContain("rail-success");
+
+    resetClientSeekDiagnosticsForTest();
+    const reloaded = listClientDiagnostics({ limit: 10 });
+    expect(reloaded.ok).toBe(true);
+    expect(reloaded.entries).toHaveLength(1);
+    expect(reloaded.entries[0]).toEqual(input);
+
+    const withText = {
+      ...input,
+      rail: { ...input.rail, tick_label: "secret user prompt" },
+    };
+    expect(ClientRailJumpDiagnosticSchema.safeParse(withText).success).toBe(false);
+    expect(reportClientDiagnostic(withText as unknown as ClientRailJumpDiagnostic)).toEqual({
+      ok: false,
+      error: "invalid_diagnostic",
+    });
+    expect(readFileSync(file, "utf8")).not.toContain("secret user prompt");
   });
 });
 

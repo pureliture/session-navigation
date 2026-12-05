@@ -266,7 +266,7 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
       : diagnosticsQuery.isPending
         ? "Loading diagnostics…"
         : diagnosticsEntries.length === 0
-          ? "No jump failures recorded."
+          ? "No jump diagnostics recorded."
           : null;
   const visibleDiagnostics = diagnosticsEntries.slice(-5).reverse();
 
@@ -382,7 +382,7 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
       <SettingsSection title="Diagnostics">
         <SettingsCard>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-            Jump failure entries are structural only: counts, positions, booleans and cutoff reasons — never message text, needles, ids, or scopes. The durable bounded copy is seek-diagnostics.jsonl in the session-navigation data directory.
+            Jump diagnostic entries are structural only: counts, positions, booleans, timing fields and outcome/cutoff reasons — never message text, needles, ids, or scopes. The durable bounded copy is seek-diagnostics.jsonl in the session-navigation data directory.
           </Text>
           {diagnosticsMessage ? (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{diagnosticsMessage}</Text>
