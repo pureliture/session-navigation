@@ -910,6 +910,13 @@ function emitScroll(scrollable: any, doc: any, type: "scroll" | "wheel", deltaY 
   if (Constructor) scrollable.dispatchEvent?.(new Constructor(type, { bubbles: true, deltaY }));
 }
 
+function writeScrollPosition(scrollable: any, doc: any, top: number, deltaY: number): void {
+  emitScroll(scrollable, doc, "wheel", deltaY);
+  if (typeof scrollable.scrollTo === "function") scrollable.scrollTo({ top, behavior: "instant" });
+  else scrollable.scrollTop = top;
+  emitScroll(scrollable, doc, "scroll", deltaY);
+}
+
 type SearchBounds = {
   low?: number;
   high?: number;
@@ -1325,10 +1332,7 @@ function seekMountedWindow(
         ? extent
         : Math.min(extent, position + step);
     const top = negative ? next - extent : inverted ? extent - next : next;
-    emitScroll(scrollable, doc, "wheel", older ? -1 : 1);
-    if (typeof scrollable.scrollTo === "function") scrollable.scrollTo({ top, behavior: "instant" });
-    else scrollable.scrollTop = top;
-    emitScroll(scrollable, doc, "scroll", older ? -1 : 1);
+    writeScrollPosition(scrollable, doc, top, older ? -1 : 1);
     return "moved";
   }
   const minMountedOrder = Math.min(...mountedOrders);
@@ -1352,9 +1356,7 @@ function seekMountedWindow(
         ? (bounds.low + bounds.high) / 2
         : Math.max(0, Math.min(extent, position + (older ? -step : step)));
   const top = negative ? next - extent : inverted ? extent - next : next;
-  if (typeof scrollable.scrollTo === "function") scrollable.scrollTo({ top, behavior: "instant" });
-  else scrollable.scrollTop = top;
-  emitScroll(scrollable, doc, "scroll", older ? -1 : 1);
+  writeScrollPosition(scrollable, doc, top, older ? -1 : 1);
   return "moved";
 }
 

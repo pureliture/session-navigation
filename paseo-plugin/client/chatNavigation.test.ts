@@ -979,6 +979,81 @@ test("clicking an older mounted row dispatches upward wheel intent to release Pa
   expect(notFoundFired).toBe(false);
 });
 
+test("followOutput re-pinning freezes a mounted-window seek unless upward wheel intent precedes scroll writes", async () => {
+  class FakeEvent {
+    type: string;
+    deltaY?: number;
+    constructor(type: string, init?: { deltaY?: number }) {
+      this.type = type;
+      this.deltaY = init?.deltaY;
+    }
+  }
+  const rows: Row[] = Array.from({ length: 940 }, (_, idx) => ({
+    ...row(`follow-row-${idx}`, "user"),
+    timeline_index: idx,
+  }));
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 94_000;
+  root.clientHeight = 500;
+  const extent = root.scrollHeight - root.clientHeight;
+  root.scrollTop = extent;
+  const doc = new Element().add(root);
+  (doc as any).defaultView = {
+    Event: FakeEvent,
+    WheelEvent: FakeEvent,
+    getComputedStyle: () => ({ flexDirection: "column" }),
+  };
+  let followOutput = true;
+  let userIntentUntil = -1;
+  let upwardWheelIntents = 0;
+  let clock = 0;
+  let lastTop = root.scrollTop;
+  const render = () => {
+    if (followOutput) {
+      root.scrollTop = extent;
+      lastTop = extent;
+    }
+    const first = Math.max(0, Math.min(rows.length - 1, Math.floor(root.scrollTop / 100)));
+    root.children = [];
+    for (let idx = first; idx <= Math.min(rows.length - 1, first + 4); idx++) {
+      root.add(new Element({
+        "data-history-row-id": `follow-row-${idx}`,
+        "data-index": String(idx),
+      }));
+    }
+  };
+  root.addEventListener("wheel", (event) => {
+    if ((event.deltaY ?? 0) < 0) {
+      upwardWheelIntents++;
+      userIntentUntil = clock + 100;
+    }
+  });
+  root.addEventListener("scroll", () => {
+    const top = root.scrollTop;
+    const upward = top < lastTop - 1;
+    const downward = top > lastTop + 1;
+    if (followOutput && upward && clock < userIntentUntil) followOutput = false;
+    if (!followOutput && downward && top >= extent - 1) followOutput = true;
+    lastTop = top;
+  });
+  render();
+  let reported: any = null;
+  const found = await scrollToMessageInChat(rows[1], rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => {
+      clock += 100;
+      render();
+    },
+    reportSeekDiagnostic: (entry) => { reported = entry; },
+  });
+  expect(found).toBe(true);
+  expect(followOutput).toBe(false);
+  expect(upwardWheelIntents).toBeGreaterThan(0);
+  expect(root.querySelector('[data-history-row-id="follow-row-1"]')?.scrolled).toBe(true);
+  expect(reported).toBeNull();
+});
+
 test("Markdown bold/code messages match HTML-rendered chat DOM, two <paseo-system> notices never collide on XML header, and Paseo virtualizer data-index=38 scrolls UP to row 1085", async () => {
   // 1. Markdown-formatted Outline row matches rendered HTML textContent (without ** or `)
   const mdRow: Row = {
