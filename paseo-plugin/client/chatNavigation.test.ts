@@ -22,8 +22,11 @@ class Element {
   getAttribute(name: string) { return this.attrs[name] ?? null; }
   matches(selector: string): boolean {
     return selector.split(",").some((part) =>
-      [...part.matchAll(/\[([^=\]]+)(?:="([^"]*)")?\]/g)].every(([, name, value]) =>
-        value === undefined ? this.attrs[name] !== undefined : this.attrs[name] === value));
+      [...part.matchAll(/\[([^=\]^]+)(?:(\^)?="([^"]*)")?\]/g)].every(([, name, prefix, value]) => {
+        const actual = this.attrs[name];
+        if (value === undefined) return actual !== undefined;
+        return prefix === "^" ? actual?.startsWith(value) === true : actual === value;
+      }));
   }
   querySelectorAll(selector: string): Element[] {
     return this.children.flatMap((child) => [
@@ -73,6 +76,176 @@ class Element {
   scrollTo({ top }: { top: number }) { this.scrollTop = top; }
   scrollIntoView() { this.scrolled = true; }
 }
+
+function outlineRailHarness(seqs: number[]) {
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  const rail = new Element({ "data-testid": "chat-outline-rail" });
+  const clicked: number[] = [];
+  const ticks = seqs.map((seq) => {
+    const tick = new Element({ "data-testid": `chat-outline-tick-${seq}` });
+    tick.onClick = () => { clicked.push(seq); };
+    return tick;
+  });
+  rail.add(...ticks);
+  const surface = new Element().add(root, rail);
+  const doc = new Element().add(surface);
+  return { root, rail, ticks, clicked, surface, doc };
+}
+
+test("outline rail fast path clicks the exact prompt tick and finishes without pagination movement", async () => {
+  const target: Row = {
+    ...row("prompt-20", "user"),
+    timeline_index: 20,
+    summary_line: "Prompt twenty unique long text",
+    message_text: "Prompt twenty unique long text",
+  };
+  const h = outlineRailHarness([10, 20, 30]);
+  h.root.scrollHeight = 1000;
+  h.root.clientHeight = 100;
+  h.root.scrollTop = 500;
+  const targetNode = new Element({ "data-message-id": "prompt-20" }, "Prompt twenty unique long text");
+  h.ticks[1].onClick = () => { h.clicked.push(20); h.root.add(targetNode); };
+  let waits = 0;
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 20,
+    afterLoad: async () => { waits++; },
+  })).toBe(true);
+  expect(h.clicked).toEqual([20]);
+  expect(targetNode.scrolled).toBe(true);
+  expect(h.root.scrollTop).toBe(500);
+  expect(waits).toBe(1);
+});
+
+test("outline rail fast path chooses the nearest preceding prompt for a non-prompt row", async () => {
+  const target: Row = {
+    ...row("assistant-25", "assistant"),
+    timeline_index: 25,
+    summary_line: "Assistant twenty five unique long text",
+    message_text: "Assistant twenty five unique long text",
+  };
+  const h = outlineRailHarness([10, 20, 30]);
+  const targetNode = new Element({ "data-message-id": "assistant-25" }, "Assistant twenty five unique long text");
+  h.ticks[1].onClick = () => { h.clicked.push(20); h.root.add(targetNode); };
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 25,
+    afterLoad: async () => {},
+  })).toBe(true);
+  expect(h.clicked).toEqual([20]);
+  expect(targetNode.scrolled).toBe(true);
+});
+
+test("outline rail fast path uses the first prompt when the target predates every tick", async () => {
+  const target: Row = {
+    ...row("prompt-5", "user"),
+    timeline_index: 5,
+    summary_line: "Prompt five unique long text",
+    message_text: "Prompt five unique long text",
+  };
+  const h = outlineRailHarness([10, 20]);
+  const targetNode = new Element({ "data-message-id": "prompt-5" }, "Prompt five unique long text");
+  h.ticks[0].onClick = () => { h.clicked.push(10); h.root.add(targetNode); };
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 5,
+    afterLoad: async () => {},
+  })).toBe(true);
+  expect(h.clicked).toEqual([10]);
+  expect(targetNode.scrolled).toBe(true);
+});
+
+test("missing outline rail keeps the pagination seek path available", async () => {
+  const target: Row = {
+    ...row("seek-target", "user"),
+    timeline_index: 20,
+    summary_line: "Seek target unique long text",
+    message_text: "Seek target unique long text",
+  };
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 1000;
+  root.clientHeight = 100;
+  root.scrollTop = 500;
+  const doc = new Element().add(root);
+  const targetNode = new Element({ "data-message-id": "seek-target" }, "Seek target unique long text");
+  let rounds = 0;
+  expect(await scrollToMessageInChat(target, [target], {
+    document: doc,
+    targetSeq: 20,
+    afterLoad: async () => {
+      rounds++;
+      if (rounds === 2) root.add(targetNode);
+    },
+  })).toBe(true);
+  expect(rounds).toBe(2);
+  expect(targetNode.scrolled).toBe(true);
+});
+
+test("unproductive outline rail click falls back to the pagination seek path", async () => {
+  const target: Row = {
+    ...row("late-target", "user"),
+    timeline_index: 20,
+    summary_line: "Late target unique long text",
+    message_text: "Late target unique long text",
+  };
+  const rows = [
+    target,
+    { ...row("later-user", "user"), timeline_index: 30, summary_line: "Later user unique long text", message_text: "Later user unique long text" },
+    { ...row("later-assistant", "assistant"), timeline_index: 31, summary_line: "Later assistant unique long text", message_text: "Later assistant unique long text" },
+  ];
+  const h = outlineRailHarness([10, 20]);
+  h.root.scrollHeight = 1000;
+  h.root.clientHeight = 100;
+  h.root.scrollTop = 500;
+  const targetNode = new Element({ "data-message-id": "late-target" }, "Late target unique long text");
+  let clock = 0;
+  let rounds = 0;
+  expect(await scrollToMessageInChat(target, rows, {
+    document: h.doc,
+    targetSeq: 20,
+    now: () => clock,
+    afterLoad: async () => {
+      rounds++;
+      clock += 100;
+      if (rounds === 43) h.root.add(targetNode);
+    },
+  })).toBe(true);
+  expect(h.clicked).toEqual([20]);
+  expect(rounds).toBeGreaterThanOrEqual(43);
+  expect(targetNode.scrolled).toBe(true);
+});
+
+test("outline rail fast path scopes ticks to the selected chat pane", async () => {
+  const target: Row = {
+    ...row("pane-target", "assistant"),
+    timeline_index: 25,
+    summary_line: "Pane target unique long text",
+    message_text: "Pane target unique long text",
+  };
+  const anchor: Row = {
+    ...row("pane-anchor", "user"),
+    timeline_index: 20,
+    summary_line: "Pane anchor unique long text",
+    message_text: "Pane anchor unique long text",
+  };
+  const rows = [anchor, target];
+  const wrong = outlineRailHarness([20]);
+  const right = outlineRailHarness([20]);
+  wrong.surface.attrs["data-pane"] = "wrong";
+  right.surface.attrs["data-pane"] = "right";
+  right.root.add(new Element({ "data-message-id": "pane-anchor" }, "Pane anchor unique long text"));
+  const targetNode = new Element({ "data-message-id": "pane-target" }, "Pane target unique long text");
+  right.ticks[0].onClick = () => { right.clicked.push(20); right.root.add(targetNode); };
+  const doc = new Element().add(wrong.surface, right.surface);
+  expect(await scrollToMessageInChat(target, rows, {
+    document: doc,
+    targetSeq: 25,
+    afterLoad: async () => {},
+  })).toBe(true);
+  expect(wrong.clicked).toEqual([]);
+  expect(right.clicked).toEqual([20]);
+  expect(targetNode.scrolled).toBe(true);
+});
 
 test("ignored tabs open the main agent before waiting for its chat and scrolling the row", async () => {
   const target = row("main-message", "user");

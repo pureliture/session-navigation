@@ -438,41 +438,53 @@ export function mergeHermesTimelineRows(
   const consumed = new Set<string>();
   // Count fallback message identities first; each managed server row consumes
   // at most one fallback copy of the same message. The managed copy is kept
-  // (it carries item_id/version/status) and the display-only fallback copy is
-  // suppressed below. Count-based consumption — not a global key set — keeps
-  // distinct rows that merely share a text prefix.
+  // (it carries item_id/version/status) in the fallback copy's chronological
+  // position. Count-based consumption — not a global key set — keeps distinct
+  // rows that merely share a text prefix.
   const timelineMessageCounts = new Map<string, number>();
   for (const tRow of timeline) {
     const key = messageDedupeKey(tRow);
     if (key) timelineMessageCounts.set(key, (timelineMessageCounts.get(key) ?? 0) + 1);
   }
-  const suppressedTimelineCopies = new Map<string, number>();
-  for (const row of rows) {
+  const managedMessagesByKey = new Map<string, { row: Row; index: number }[]>();
+  rows.forEach((row, index) => {
     const key = messageDedupeKey(row);
-    if (!key) continue;
-    const remaining =
-      (timelineMessageCounts.get(key) ?? 0) - (suppressedTimelineCopies.get(key) ?? 0);
-    if (remaining > 0) suppressedTimelineCopies.set(key, (suppressedTimelineCopies.get(key) ?? 0) + 1);
-  }
-  const consumeSuppressedCopy = (key: string | null): boolean => {
-    if (!key) return false;
-    const remaining = suppressedTimelineCopies.get(key) ?? 0;
-    if (remaining <= 0) return false;
-    suppressedTimelineCopies.set(key, remaining - 1);
-    return true;
+    if (!key || !timelineMessageCounts.has(key)) return;
+    const queue = managedMessagesByKey.get(key) ?? [];
+    queue.push({ row, index });
+    managedMessagesByKey.set(key, queue);
+  });
+  const consumedMessageIndexes = new Set<number>();
+  const consumeManagedMessage = (key: string | null): { row: Row; index: number } | null => {
+    if (!key) return null;
+    const queue = managedMessagesByKey.get(key);
+    const managed = queue?.shift() ?? null;
+    if (!managed) return null;
+    consumedMessageIndexes.add(managed.index);
+    return managed;
   };
   const merged: Row[] = [];
   for (const tRow of timeline) {
     if (tRow.kind === "user" || tRow.kind === "assistant" || tRow.kind === "agent") {
-      // A managed server copy exists: keep it (metadata preserved) and drop
-      // this display-only duplicate.
-      if (consumeSuppressedCopy(messageDedupeKey(tRow))) continue;
+      const managed = consumeManagedMessage(messageDedupeKey(tRow));
+      if (managed) {
+        merged.push(
+          typeof tRow.timeline_index === "number"
+            ? { ...managed.row, timeline_index: tRow.timeline_index }
+            : managed.row,
+        );
+        continue;
+      }
       merged.push({ ...tRow, item_id: null, manageable: false });
       continue;
     }
     const managed = tRow.tool_call_id ? managedByCallId.get(tRow.tool_call_id) : undefined;
     if (managed) {
-      merged.push(managed);
+      merged.push(
+        typeof tRow.timeline_index === "number"
+          ? { ...managed, timeline_index: tRow.timeline_index }
+          : managed,
+      );
       consumed.add(tRow.tool_call_id);
     } else {
       const hasChild =
@@ -485,7 +497,8 @@ export function mergeHermesTimelineRows(
       });
     }
   }
-  const unmatched = rows.filter((row) => {
+  const unmatched = rows.filter((row, index) => {
+    if (consumedMessageIndexes.has(index)) return false;
     if (row.tool_call_id && consumed.has(row.tool_call_id)) return false;
     return true;
   });

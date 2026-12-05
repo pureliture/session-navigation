@@ -8,6 +8,9 @@ const GROUP = '[data-testid="tool-call-group"]';
 const BADGE = '[data-testid="tool-call-badge"]';
 const ROW = "[data-message-id], [data-history-row-id]";
 const TURN_SUMMARY = '[data-testid="turn-summary"]';
+const OUTLINE_RAIL = '[data-testid="chat-outline-rail"]';
+const OUTLINE_TICK_PREFIX = "chat-outline-tick-";
+const OUTLINE_RAIL_MOUNT_TIMEOUT_MS = 4000;
 const FOLLOWING = 4;
 
 const SYSTEM_BLOCK_RE =
@@ -868,6 +871,144 @@ function pickChatRoot(doc: any, rows: Row[], target: Row, visibleOnly = false): 
   return ranked[0][0];
 }
 
+type OutlineTick = { node: any; seq: number };
+
+function parentDomNode(node: any): any {
+  return node?.parentElement ?? node?.parentNode ?? node?.parent ?? null;
+}
+
+function scopedOutlineRail(root: any): any {
+  let scope = root;
+  while (scope) {
+    const rails = Array.from(scope.querySelectorAll?.(OUTLINE_RAIL) ?? []) as any[];
+    if (rails.length > 0) {
+      const visibleRails = rails.filter(visible);
+      const candidates = visibleRails.length > 0 ? visibleRails : rails;
+      return candidates.length === 1 ? candidates[0] : null;
+    }
+    scope = parentDomNode(scope);
+  }
+  return null;
+}
+
+function outlineRailTicks(rail: any): OutlineTick[] {
+  const selector = `[data-testid^="${OUTLINE_TICK_PREFIX}"]`;
+  let nodes = Array.from(rail?.querySelectorAll?.(selector) ?? []) as any[];
+  if (nodes.length === 0) {
+    nodes = (Array.from(rail?.querySelectorAll?.("[data-testid]") ?? []) as any[]).filter((node) =>
+      String(node?.getAttribute?.("data-testid") ?? "").startsWith(OUTLINE_TICK_PREFIX));
+  }
+  const bySeq = new Map<number, any>();
+  for (const node of nodes) {
+    const testId = node?.getAttribute?.("data-testid");
+    if (typeof testId !== "string" || !testId.startsWith(OUTLINE_TICK_PREFIX)) continue;
+    const suffix = testId.slice(OUTLINE_TICK_PREFIX.length);
+    if (!/^\d+$/u.test(suffix)) continue;
+    const seq = Number.parseInt(suffix, 10);
+    if (Number.isSafeInteger(seq) && !bySeq.has(seq)) bySeq.set(seq, node);
+  }
+  return [...bySeq.entries()]
+    .map(([seq, node]) => ({ seq, node }))
+    .sort((a, b) => a.seq - b.seq);
+}
+
+function pickOutlineTick(ticks: OutlineTick[], targetSeq: number): OutlineTick | null {
+  let preceding: OutlineTick | null = null;
+  for (const tick of ticks) {
+    if (tick.seq > targetSeq) break;
+    preceding = tick;
+  }
+  return preceding ?? ticks[0] ?? null;
+}
+
+function waitForAnimationFrames(doc: any, count: number): Promise<void> {
+  const view = doc?.defaultView;
+  const raf = typeof view?.requestAnimationFrame === "function"
+    ? view.requestAnimationFrame.bind(view)
+    : null;
+  if (!raf) return new Promise<void>((resolve) => setTimeout(resolve, 50));
+  return new Promise<void>((resolve) => {
+    let remaining = count;
+    const step = () => {
+      remaining -= 1;
+      if (remaining <= 0) resolve();
+      else raf(step);
+    };
+    raf(step);
+  });
+}
+
+function waitForMutationOrFrame(doc: any, root: any): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const view = doc?.defaultView;
+    let settled = false;
+    let observer: any = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { observer?.disconnect?.(); } catch { }
+      resolve();
+    };
+    const timer = setTimeout(finish, 100);
+    try {
+      const Observer = view?.MutationObserver;
+      if (Observer && root) {
+        observer = new Observer(finish);
+        observer.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
+      }
+    } catch { }
+    const raf = typeof view?.requestAnimationFrame === "function"
+      ? view.requestAnimationFrame.bind(view)
+      : null;
+    if (raf) raf(() => raf(finish));
+  });
+}
+
+function railTargetMounted(root: any, rows: Row[], row: Row, targetIdx: number): boolean {
+  if (findIdentity(root, row)) return true;
+  if (paseoSystemMessageId(row)) return true;
+  const { indices: mounted } = mountedRowIndices(root, rows);
+  return Boolean(findRowMessageNode(root, rows, targetIdx, row, mounted));
+}
+
+async function tryOutlineRailJump(
+  row: Row,
+  rows: Row[],
+  root: any,
+  version: number,
+  options: NavigationOptions,
+  targetIdx: number,
+): Promise<"success" | "fallback" | "cancelled"> {
+  const targetSeq = options.targetSeq;
+  if (
+    typeof targetSeq !== "number" ||
+    !Number.isSafeInteger(targetSeq) ||
+    targetSeq < 0
+  ) return "fallback";
+  const rail = scopedOutlineRail(root);
+  if (!rail) return "fallback";
+  const tick = pickOutlineTick(outlineRailTicks(rail), targetSeq);
+  if (!tick) return "fallback";
+  try { tick.node.click(); } catch { return "fallback"; }
+
+  const doc = options.document ?? (globalThis as unknown as { document?: any }).document;
+  const now = options.now ?? Date.now;
+  const deadline = now() + OUTLINE_RAIL_MOUNT_TIMEOUT_MS;
+  const wait = options.afterLoad ?? (() => waitForMutationOrFrame(doc, root));
+  for (;;) {
+    if (version !== navigationVersion) return "cancelled";
+    if (railTargetMounted(root, rows, row, targetIdx)) {
+      const settle = options.afterLoad ?? (() => waitForAnimationFrames(doc, 3));
+      if (!(await navigationDelay(settle, options.cancellation))) return "cancelled";
+      if (version !== navigationVersion) return "cancelled";
+      return await navigateLoaded(row, rows, root, version, options) ? "success" : "fallback";
+    }
+    if (now() >= deadline) return "fallback";
+    if (!(await navigationDelay(wait, options.cancellation))) return "cancelled";
+  }
+}
+
 const CHAT_NAVIGATION_TIMEOUT_MS = 30000;
 const CHAT_NAVIGATION_CANCEL_KEYS = new Set(["PageUp", "PageDown", "ArrowUp", "ArrowDown", "Home", "End", " "]);
 
@@ -944,6 +1085,7 @@ type NavigationOptions = {
   accentColor?: string;
   isDark?: boolean;
   cancellation?: NavigationCancellation;
+  targetSeq?: number;
 };
 
 function chatScroller(root: any): any {
@@ -1427,6 +1569,9 @@ async function navigate(
         return true;
       }
     }
+    const railOutcome = await tryOutlineRailJump(row, rows, root, version, options, targetIdx);
+    if (railOutcome === "success") return true;
+    if (railOutcome === "cancelled") return false;
     const history = options.getHistory
       ? await withTimeout(options.getHistory(), options.historyTimeoutMs ?? 3000) : undefined;
     if (version !== navigationVersion) return false;

@@ -240,7 +240,12 @@ describe("fallbackTimeline", () => {
     const merged = mergeHermesTimelineRows(serverRows, timelineRows, [], parent);
     expect(merged).toHaveLength(1);
     // The managed server copy wins so hide/unhide metadata survives the merge.
-    expect(merged[0]).toMatchObject({ item_id: "srv-summary", version: 3, status: "visible" });
+    expect(merged[0]).toMatchObject({
+      item_id: "srv-summary",
+      version: 3,
+      status: "visible",
+      timeline_index: 9000,
+    });
   });
 
   test("mergeHermesTimelineRows dedupes a compaction summary across agent-vs-user kinds (FN)", () => {
