@@ -1148,11 +1148,6 @@ def _classify_cleanup_intent(state: PluginState, user_text: Any, turn_key: str) 
     return intent
 
 
-def _cleanup_intent_allows(state: PluginState, user_text: Any, turn_key: str) -> bool:
-    """Return True only when cleanup intent is explicitly cleanup_allowed."""
-    return _classify_cleanup_intent(state, user_text, turn_key) == "cleanup_allowed"
-
-
 def _can_add_supervision(request: dict[str, Any], api_mode: str, turn_id: Any) -> bool:
     """Only steer supported requests that expose the cleanup tool or its bridge."""
     if api_mode not in SUPPORTED_API_MODES:
