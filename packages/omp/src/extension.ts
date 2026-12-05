@@ -6,7 +6,6 @@ import {
   ADAPTER_RPC_TIMEOUT_MS,
   BoundaryReminder,
   CLEANUP_GUIDANCE,
-  MAX_SUMMARY_CONCURRENCY,
   MAX_CHUNK_RECORDS,
   SUMMARY_TIMEOUT_MS,
   dropHiddenMessages,

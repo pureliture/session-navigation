@@ -22,9 +22,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
-dependencies = [
-    "cachetools>=5.5,<8",
-]
+dependencies = []
 
 [project.optional-dependencies]
 dev = [
