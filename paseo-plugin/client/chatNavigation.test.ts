@@ -325,6 +325,12 @@ test("present target still navigates; incomplete or failed fetch cannot establis
 
 test("complete history bounds stalled DOM paging to a few seconds", async () => {
   const f = fixture();
+  // Freeze the scrollable away from its older edge: this covers the idle
+  // no-progress cutoff, not the newer pagination-pending grace path.
+  f.root.scrollHeight = 4000;
+  f.root.clientHeight = 500;
+  f.root.scrollTop = 2000;
+  f.root.scrollTo = () => {};
   let clock = 0, notice = false;
   const target = row("known-but-unmounted", "user");
   expect(await scrollToMessageInChat(target, [target, ...f.rows], {
@@ -1346,6 +1352,87 @@ test("streaming tail DOM churn does not keep an older unmounted seek alive", asy
   expect(root.scrollTop).toBe(4500);
 });
 
+test("pagination pending without a spinner survives a slow first older page", async () => {
+  const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+    ...row(`pending-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Pending row ${idx} unique long text`,
+    message_text: `Pending row ${idx} unique long text`,
+  }));
+  const target = rows[0];
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 10000;
+  root.clientHeight = 500;
+  root.scrollTop = 0;
+  for (let i = 80; i <= 89; i++) {
+    root.add(new Element(
+      { "data-history-row-id": `pending-row-${i}` },
+      `Pending row ${i} unique long text`,
+    ));
+  }
+  const doc = new Element().add(root);
+  const targetNode = new Element(
+    { "data-history-row-id": "pending-row-0" },
+    "Pending row 0 unique long text",
+  );
+  let clock = 0;
+  const found = await scrollToMessageInChat(target, rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => {
+      clock += 100;
+      if (clock !== 3000 || root.children.includes(targetNode)) return;
+      root.add(targetNode);
+      for (let i = 1; i <= 79; i++) {
+        root.add(new Element(
+          { "data-history-row-id": `pending-row-${i}` },
+          `Pending row ${i} unique long text`,
+        ));
+      }
+    },
+  });
+  expect(found).toBe(true);
+  expect(clock).toBeGreaterThanOrEqual(3000);
+  expect(targetNode.scrolled).toBe(true);
+});
+
+test("stalled pending older pagination without a spinner fails at the pagination cutoff", async () => {
+  const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+    ...row(`stalled-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Stalled row ${idx} unique long text`,
+    message_text: `Stalled row ${idx} unique long text`,
+  }));
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 10000;
+  root.clientHeight = 500;
+  root.scrollTop = 0;
+  for (let i = 80; i <= 89; i++) {
+    root.add(new Element(
+      { "data-history-row-id": `stalled-row-${i}` },
+      `Stalled row ${i} unique long text`,
+    ));
+  }
+  const doc = new Element().add(root);
+  let clock = 0;
+  let notices = 0;
+  let reported: any = null;
+  const found = await scrollToMessageInChat(rows[0], rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => { clock += 100; },
+    onNotFound: () => { notices++; },
+    reportSeekDiagnostic: (entry) => { reported = entry; },
+  });
+  expect(found).toBe(false);
+  expect(notices).toBe(1);
+  expect(clock).toBe(15000);
+  expect(reported?.seek?.cutoff).toBe("pagination_stall");
+  expect(reported?.seek?.pagination_pending).toBe(true);
+  expect(reported?.seek?.spinner_mounted).toBe(false);
+  expect(reported?.seek?.older_requests).toBeGreaterThan(0);
+});
+
 test("trusted user wheel cancels an unmounted seek while untrusted synthetic wheel does not", async () => {
   const rows: Row[] = Array.from({ length: 30 }, (_, idx) => ({
     ...row(idx === 5 ? "cancel-target" : `cancel-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
@@ -2171,12 +2258,31 @@ test("a failed seek that closed the order gap leaves the scroll where it is; zer
 
 test("a failed seek emits one structural diagnostic entry without message text", async () => {
   const { clearClientPerf, recentClientPerf } = await import("./diagnostics");
+  const {
+    recentClientSeekDiagnostics,
+    recordClientSeekDiagnostic,
+    resetClientSeekDiagnosticsForTest,
+  } = await import("../server/clientDiagnostics.ts");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const diagnosticsDir = mkdtempSync(join(tmpdir(), "session-nav-client-diag-"));
+  const diagnosticsFile = join(diagnosticsDir, "seek-diagnostics.jsonl");
+  const previousDiagnosticsFile = process.env.SESSION_NAVIGATION_SEEK_DIAGNOSTICS_FILE;
+  const globalMode = globalThis as { __sessionNavPerfDiagMode?: unknown };
+  const previousMode = globalMode.__sessionNavPerfDiagMode;
+  process.env.SESSION_NAVIGATION_SEEK_DIAGNOSTICS_FILE = diagnosticsFile;
+  globalMode.__sessionNavPerfDiagMode = "off";
+  resetClientSeekDiagnosticsForTest();
   clearClientPerf();
   try {
     const root = new Element({ "data-testid": "agent-chat-scroll" });
     root.scrollHeight = 20000;
     root.clientHeight = 500;
     root.scrollTop = 6000;
+    // Freeze the window away from the older edge so this diagnostic covers the
+    // idle no-progress cutoff rather than the pagination-pending stall cutoff.
+    root.scrollTo = () => {};
     const doc = new Element().add(root);
     const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
       ...row(`drow_${idx}`, idx % 2 === 0 ? "user" : "assistant"),
@@ -2202,6 +2308,9 @@ test("a failed seek emits one structural diagnostic entry without message text",
       now: () => clock,
       noProgressTimeoutMs: 800,
       afterLoad: async () => { clock += 100; },
+      reportSeekDiagnostic: (entry) => {
+        recordClientSeekDiagnostic(entry);
+      },
     });
     expect(found).toBe(false);
     const entries = recentClientPerf().filter((entry) => entry.op === "chatJump.seek");
@@ -2227,7 +2336,31 @@ test("a failed seek emits one structural diagnostic entry without message text",
     // Structural facts only: no message text or needle content may leak.
     expect(JSON.stringify(entries[0])).not.toContain("Diagnostic row");
     expect(JSON.stringify(entries[0])).not.toContain("unique long text");
+
+    // Even with perf diagnostics explicitly off, the failure reaches the
+    // server-side persistent surface through the strict diagnostic report path.
+    const persistentEntries = recentClientSeekDiagnostics();
+    expect(persistentEntries).toHaveLength(1);
+    expect(persistentEntries[0].op).toBe("chatJump.seek");
+    expect(persistentEntries[0].seek.cutoff).toBe("no_progress");
+    expect(persistentEntries[0].seek.target_order).toBe(10);
+    expect(persistentEntries[0].seek.older_requests).toBe(0);
+    expect(persistentEntries[0].seek.pagination_pending).toBe(false);
+    expect(persistentEntries[0].seek.spinner_mounted).toBe(false);
+    expect(JSON.stringify(persistentEntries[0])).not.toContain("Diagnostic row");
+    expect(JSON.stringify(persistentEntries[0])).not.toContain("unique long text");
+
+    // Clearing only process memory simulates a daemon restart; the bounded
+    // JSONL backing file repopulates the inspectable ring on the next read.
+    resetClientSeekDiagnosticsForTest();
+    expect(recentClientSeekDiagnostics()).toHaveLength(1);
   } finally {
+    if (previousDiagnosticsFile === undefined) delete process.env.SESSION_NAVIGATION_SEEK_DIAGNOSTICS_FILE;
+    else process.env.SESSION_NAVIGATION_SEEK_DIAGNOSTICS_FILE = previousDiagnosticsFile;
+    if (previousMode === undefined) delete globalMode.__sessionNavPerfDiagMode;
+    else globalMode.__sessionNavPerfDiagMode = previousMode;
+    resetClientSeekDiagnosticsForTest();
+    rmSync(diagnosticsDir, { recursive: true, force: true });
     clearClientPerf();
   }
 });

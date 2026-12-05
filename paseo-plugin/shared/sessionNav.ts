@@ -327,6 +327,69 @@ export const getAdapterTogglesRpc = defineRpc({
   output: AdapterTogglesResultSchema,
 });
 
+const SAFE_CLIENT_DIAG_CODE_RE = /^[A-Za-z0-9_.-]{1,40}$/;
+const nonNegativeInt = z.number().int().nonnegative();
+
+// Structural jump-failure facts only. This schema deliberately has no message
+// text, needle, id, scope, or free-form string fields; strict objects reject
+// unknown keys rather than letting a caller smuggle content through them.
+export const ClientSeekDiagSchema = z.strictObject({
+  target_kind: z.enum(["user", "assistant", "agent", "tool"]).optional(),
+  target_order: nonNegativeInt.optional(),
+  row_candidates: nonNegativeInt.optional(),
+  with_history_row_id: nonNegativeInt.optional(),
+  with_message_id: nonNegativeInt.optional(),
+  needle_outside_rows: z.boolean().optional(),
+  user_message_inside: nonNegativeInt.optional(),
+  user_message_outside: nonNegativeInt.optional(),
+  assistant_message_inside: nonNegativeInt.optional(),
+  assistant_message_outside: nonNegativeInt.optional(),
+  mounted_min_order: nonNegativeInt.optional(),
+  mounted_max_order: nonNegativeInt.optional(),
+  best_gap: nonNegativeInt.optional(),
+  older_requests: nonNegativeInt.optional(),
+  pagination_pending: z.boolean().optional(),
+  pagination_observed: z.boolean().optional(),
+  spinner_mounted: z.boolean().optional(),
+  paging_inflight: z.boolean().optional(),
+  cutoff: z.string().regex(SAFE_CLIENT_DIAG_CODE_RE).optional(),
+});
+
+export const ClientSeekDiagnosticSchema = z.strictObject({
+  plugin: z.literal("paseo-client"),
+  op: z.literal("chatJump.seek"),
+  ts: nonNegativeInt,
+  duration_ms: z.number().finite().nonnegative(),
+  ok: z.literal(false),
+  error_code: z.string().regex(SAFE_CLIENT_DIAG_CODE_RE).optional(),
+  row_count: nonNegativeInt.optional(),
+  candidate_count: nonNegativeInt.optional(),
+  seek: ClientSeekDiagSchema,
+});
+
+export type ClientSeekDiagnostic = z.infer<typeof ClientSeekDiagnosticSchema>;
+
+export const reportClientDiagnosticRpc = defineRpc({
+  name: "session-nav.report-client-diagnostic",
+  input: ClientSeekDiagnosticSchema,
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string().optional(),
+  }),
+});
+
+export const clientDiagnosticsRpc = defineRpc({
+  name: "session-nav.client-diagnostics",
+  input: z.object({
+    limit: z.number().int().min(1).max(64).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    entries: z.array(ClientSeekDiagnosticSchema),
+    error: z.string().optional(),
+  }),
+});
+
 export const setAdapterToggleRpc = defineRpc({
   name: "session-nav.set-adapter-toggle",
   input: z.object({

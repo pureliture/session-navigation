@@ -42,6 +42,30 @@ replacement beside the originals, including pending-summary state; hidden messag
 show **Removed from context**. Text previews are bounded to 8 KiB per payload with a
 truncation marker. IDs and metadata remain selectable.
 
+## Jump 실패 진단 읽기
+
+Outline row jump이 실패하면 플러그인은 perf-diag 모드와 무관하게 구조적 진단 한
+건을 서버에 보고한다. 여기에는 target kind/order, mounted order 범위, row/role
+marker 수, best gap, older-history 요청 수, pagination/spinner 상태, cutoff 사유
+같은 count·position·boolean만 포함된다. message
+text, needle, row id, scope key는 스키마상 아예 실을 수 없다.
+
+실패 후 확인 방법:
+
+1. Paseo에서 **Open session navigation settings**(Command Center)를 열거나
+   Session navigation 패널의 설정 버튼을 연다.
+2. **Diagnostics** 섹션에서 최근 jump 실패 최대 5건을 JSON으로 확인한다.
+3. daemon 재시작 후에도 보려면 bounded JSONL 파일을 직접 연다. 기본 위치는
+   `$XDG_DATA_HOME/session-navigation/seek-diagnostics.jsonl`이며,
+   `XDG_DATA_HOME`이 없으면
+   `~/.local/share/session-navigation/seek-diagnostics.jsonl`이다.
+   `SESSION_NAVIGATION_STATE_PATH`를 바꿨다면 그 state 파일과 같은 디렉터리의
+   `seek-diagnostics.jsonl`이다. 테스트/특수 설치는
+   `SESSION_NAVIGATION_SEEK_DIAGNOSTICS_FILE`로 위치를 바꿀 수 있다.
+   예: `tail -n 5 ~/.local/share/session-navigation/seek-diagnostics.jsonl`
+
+메모리 ring은 최근 64건, JSONL은 최근 128건 및 64 KiB로 제한된다.
+
 ## Data access and limitations
 
 ### Subagents

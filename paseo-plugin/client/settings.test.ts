@@ -7,9 +7,11 @@ import {
   outlineSettingsSchema,
 } from "../shared/outlineSettings";
 import {
+  clientDiagnosticsRpc,
   getAdapterTogglesRpc,
   setAdapterToggleRpc,
   type AdapterTogglesResult,
+  type ClientSeekDiagnostic,
 } from "../shared/sessionNav";
 import {
   outlineSettingsFromHostHook,
@@ -31,6 +33,10 @@ let currentToggleData: AdapterTogglesResult = {
     profileCount: 2,
     statusText: "2 profiles (paused)",
   },
+};
+let currentDiagnosticsData: { ok: boolean; entries: ClientSeekDiagnostic[]; error?: string } = {
+  ok: true,
+  entries: [],
 };
 const invalidatedKeys: any[] = [];
 const setQueryDataCalls: Array<{ key: any; data: any }> = [];
@@ -70,6 +76,9 @@ mock.module("@getpaseo/plugin/client", () => ({
     if (def.name === getAdapterTogglesRpc.name) {
       return currentToggleData;
     }
+    if (def.name === clientDiagnosticsRpc.name) {
+      return currentDiagnosticsData;
+    }
     if (def.name === setAdapterToggleRpc.name) {
       if (nextToggleResultOverride) {
         const override = nextToggleResultOverride;
@@ -104,6 +113,13 @@ mock.module("@tanstack/react-query", () => ({
   }),
   useQuery: (opts: { queryKey: any; queryFn: () => Promise<any> }) => {
     void opts;
+    if (Array.isArray(opts.queryKey) && opts.queryKey[1] === "client-diagnostics") {
+      return {
+        data: currentDiagnosticsData,
+        isPending: false,
+        error: null,
+      };
+    }
     if (togglesQueryError) {
       return {
         data: undefined,
@@ -198,6 +214,7 @@ afterEach(() => {
       statusText: "2 profiles (paused)",
     },
   };
+  currentDiagnosticsData = { ok: true, entries: [] };
 });
 
 describe("Outline settings & Session Navigation SettingsScreen", () => {
@@ -356,6 +373,58 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     expect(resetButtons).toHaveLength(1);
     resetButtons[0].props.onPress();
     expect(resetCalls).toBe(1);
+  });
+
+  test("SettingsScreen exposes recent structural seek diagnostics", async () => {
+    const { SettingsScreen } = await import("./settingsScreen");
+    setUseOutlineSettingsOverride(() => ({
+      status: "ready",
+      revision: "rev-1",
+      values: { followVisibleSession: true, openPreviewOnRowClick: false },
+      saving: false,
+      saveError: null,
+      save: async () => true,
+      reset: async () => true,
+      reload: async () => {},
+    }));
+    currentDiagnosticsData = {
+      ok: true,
+      entries: [{
+        plugin: "paseo-client",
+        op: "chatJump.seek",
+        ts: 1700000000000,
+        duration_ms: 15000,
+        ok: false,
+        error_code: "pagination_stall",
+        row_count: 774,
+        candidate_count: 40,
+        seek: {
+          target_kind: "user",
+          target_order: 0,
+          row_candidates: 40,
+          with_history_row_id: 35,
+          with_message_id: 5,
+          needle_outside_rows: false,
+          user_message_inside: 12,
+          user_message_outside: 0,
+          assistant_message_inside: 20,
+          assistant_message_outside: 0,
+          mounted_min_order: 730,
+          mounted_max_order: 773,
+          best_gap: 730,
+          cutoff: "pagination_stall",
+        },
+      }],
+    };
+
+    const tree = expandTree(SettingsScreen({ theme: TEST_THEME }));
+    const joined = collectText(tree).join("\n");
+    expect(joined).toContain("Diagnostics");
+    expect(joined).toContain("seek-diagnostics.jsonl");
+    expect(joined).toContain("pagination_stall");
+    expect(joined).toContain('"target_order":0');
+    expect(joined).toContain('"best_gap":730');
+    expect(joined).not.toContain("secret user prompt");
   });
 
   test("SettingsScreen displays unverified warning/remediation, preserves fail-closed or partial-update responses via setQueryData, and offers profile reconciliation", async () => {

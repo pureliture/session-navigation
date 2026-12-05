@@ -1,8 +1,8 @@
-import type { Row } from "../shared/sessionNav";
+import type { ClientSeekDiagnostic, Row } from "../shared/sessionNav";
 import type { TimelineHistory } from "./timelineHistory";
 import { fallbackToolPreview } from "./toolPreview";
 import { focusedSessionTab } from "./hostCompat";
-import { recordClientPerf } from "./diagnostics";
+import { clientSeekDiagnosticReport, recordClientPerf } from "./diagnostics";
 
 const GROUP = '[data-testid="tool-call-group"]';
 const BADGE = '[data-testid="tool-call-badge"]';
@@ -890,6 +890,7 @@ type NavigationOptions = {
   now?: () => number;
   onStart?: () => void;
   onNotFound?: () => void;
+  reportSeekDiagnostic?: (entry: ClientSeekDiagnostic) => void | Promise<unknown>;
   getHistory?: () => Promise<TimelineHistory>;
   historyTimeoutMs?: number;
   noProgressTimeoutMs?: number;
@@ -1551,13 +1552,18 @@ async function navigate(
         : null;
     // Older-history pagination is slow (relay + virtualizer settle take seconds per
     // page). With a known mounted order, only a decreasing target gap refreshes
-    // progress; streaming-tail DOM churn does not. A mounted spinner still marks
+    // progress; streaming-tail DOM churn does not. Once loadOlder has been issued,
+    // pagination remains pending for cutoff purposes even between spinner frames:
+    // the relay can legitimately leave the DOM frozen for longer than the idle
+    // cutoff before the first page arrives. A mounted spinner still marks
     // pagination in flight. Unknown-order windows retain the legacy signature,
     // row-count, scroll-extent, and movement signals below.
     const paginationCutoff = noProgressCutoff === null ? null : Math.max(noProgressCutoff, 15000);
     let lastOutcome: SeekOutcome | null = null;
     let pagingInFlight = false;
+    let paginationPending = false;
     let paginationObserved = false;
+    let olderRequests = 0;
     let lastMovedTop: number | null = null;
     let movedStreakDir = 0;
     let movedStreakCount = 0;
@@ -1634,15 +1640,6 @@ async function navigate(
           (!paginationObserved || (lastOutcome !== "needOlder" && lastOutcome !== "moved"))
         ) pagingInFlight = false;
       } else if (lastOutcome !== "needOlder" && lastOutcome !== "moved") pagingInFlight = false;
-      const cutoff = pagingInFlight ? paginationCutoff : noProgressCutoff;
-      if (
-        cutoff !== null &&
-        now() - lastProgress >= cutoff &&
-        !root.querySelector('[data-testid="load-older-history-spinner"]')
-      ) {
-        failureCutoff = pagingInFlight ? "pagination_stall" : "no_progress";
-        break;
-      }
       if (!root.querySelector('[data-testid="load-older-history-spinner"]') && now() - lastAttempt >= 100) {
         lastOutcome = null;
         const outcome = seekMountedWindow(root, doc, rows, row, bounds);
@@ -1651,10 +1648,30 @@ async function navigate(
           lastAttempt = now();
         } else if (outcome === "needOlder" && now() - lastAttempt >= 250) {
           loadOlder(root, doc);
+          olderRequests++;
+          const scrollable = chatScroller(root);
+          const scrollExtent = Math.max(0, (scrollable?.scrollHeight ?? 0) - (scrollable?.clientHeight ?? 0));
+          // A non-scrollable chat cannot relay older pages; do not turn its
+          // synthetic needOlder fallback into a fifteen-second pagination wait.
+          if (scrollExtent > 0) paginationPending = true;
           lastAttempt = now();
         }
       } else if (!knownOrderWindow) {
         lastOutcome = null;
+      }
+      // Evaluate cutoffs only after the edge transition above: the same pass
+      // that first reaches the loaded window's older edge and issues loadOlder
+      // must already use the pagination grace cutoff, even if the pre-edge
+      // sweep consumed most of the shorter idle clock.
+      const paginationCutoffActive = pagingInFlight || paginationPending;
+      const cutoff = paginationCutoffActive ? paginationCutoff : noProgressCutoff;
+      if (
+        cutoff !== null &&
+        now() - lastProgress >= cutoff &&
+        !root.querySelector('[data-testid="load-older-history-spinner"]')
+      ) {
+        failureCutoff = paginationCutoffActive ? "pagination_stall" : "no_progress";
+        break;
       }
       await wait();
     }
@@ -1667,6 +1684,12 @@ async function navigate(
         bestGap: seekGap.best,
         elapsedMs: now() - seekStartedAt,
         cutoff: failureCutoff,
+        olderRequests,
+        paginationPending,
+        paginationObserved,
+        spinnerMounted: Boolean(root.querySelector('[data-testid="load-older-history-spinner"]')),
+        pagingInFlight,
+        report: options.reportSeekDiagnostic,
       });
     }
     restoreUnlessProgress();
@@ -1687,6 +1710,12 @@ function emitSeekFailureDiagnostic(input: {
   bestGap: number;
   elapsedMs: number;
   cutoff: string;
+  olderRequests: number;
+  paginationPending: boolean;
+  paginationObserved: boolean;
+  spinnerMounted: boolean;
+  pagingInFlight: boolean;
+  report?: (entry: ClientSeekDiagnostic) => void | Promise<unknown>;
 }): void {
   try {
     const rowNodes = Array.from(input.root.querySelectorAll(ROW)) as any[];
@@ -1728,7 +1757,7 @@ function emitSeekFailureDiagnostic(input: {
     }
     const scanNow = mountedRowIndices(input.root, input.rows);
     const ordersNow = scanNow.indices.map((idx) => rowOrder(input.rows, idx));
-    recordClientPerf({
+    const entry = recordClientPerf({
       op: "chatJump.seek",
       duration_ms: Math.max(0, input.elapsedMs),
       ok: false,
@@ -1749,9 +1778,24 @@ function emitSeekFailureDiagnostic(input: {
         mounted_min_order: ordersNow.length > 0 ? Math.min(...ordersNow) : undefined,
         mounted_max_order: ordersNow.length > 0 ? Math.max(...ordersNow) : undefined,
         best_gap: Number.isFinite(input.bestGap) ? input.bestGap : undefined,
+        older_requests: input.olderRequests,
+        pagination_pending: input.paginationPending,
+        pagination_observed: input.paginationObserved,
+        spinner_mounted: input.spinnerMounted,
+        paging_inflight: input.pagingInFlight,
         cutoff: input.cutoff,
       },
     });
+    const report = clientSeekDiagnosticReport(entry);
+    if (report && input.report) {
+      try {
+        void Promise.resolve(input.report(report)).catch(() => {
+          // Diagnostics are best-effort and must never affect navigation.
+        });
+      } catch {
+        // Diagnostics are best-effort and must never affect navigation.
+      }
+    }
   } catch {
     // Diagnostics must never break navigation.
   }

@@ -1,3 +1,8 @@
+import {
+  ClientSeekDiagnosticSchema,
+  type ClientSeekDiagnostic,
+} from "../shared/sessionNav";
+
 // Structural facts captured when a chat jump seek fails. Counts, orders and
 // booleans only: never message text, needle content, or identity values.
 export interface ClientSeekDiag {
@@ -14,6 +19,11 @@ export interface ClientSeekDiag {
   mounted_min_order?: number;
   mounted_max_order?: number;
   best_gap?: number;
+  older_requests?: number;
+  pagination_pending?: boolean;
+  pagination_observed?: boolean;
+  spinner_mounted?: boolean;
+  paging_inflight?: boolean;
   cutoff?: string;
 }
 
@@ -160,13 +170,20 @@ export function recordClientPerf(input: ClientPerfDiagInput): ClientPerfDiagEntr
       "mounted_min_order",
       "mounted_max_order",
       "best_gap",
+      "older_requests",
     ] as const;
     for (const key of numericKeys) {
       const value = finiteNonNeg(input.seek[key]);
       if (value !== undefined) seek[key] = value;
     }
-    if (typeof input.seek.needle_outside_rows === "boolean") {
-      seek.needle_outside_rows = input.seek.needle_outside_rows;
+    for (const key of [
+      "needle_outside_rows",
+      "pagination_pending",
+      "pagination_observed",
+      "spinner_mounted",
+      "paging_inflight",
+    ] as const) {
+      if (typeof input.seek[key] === "boolean") seek[key] = input.seek[key];
     }
     for (const key of ["target_kind", "cutoff"] as const) {
       const value = input.seek[key];
@@ -201,6 +218,30 @@ export function recordClientPerf(input: ClientPerfDiagInput): ClientPerfDiagEntr
   }
 
   return entry;
+}
+
+// Convert the renderer-local perf entry into the exact strict RPC payload.
+// Schema validation is intentional even though recordClientPerf sanitizes:
+// the server contract must never be able to carry message text or ids.
+export function clientSeekDiagnosticReport(
+  entry: ClientPerfDiagEntry,
+): ClientSeekDiagnostic | null {
+  if (entry.plugin !== "paseo-client" || entry.op !== "chatJump.seek" || entry.ok !== false || !entry.seek) {
+    return null;
+  }
+  const candidate = {
+    plugin: "paseo-client",
+    op: "chatJump.seek",
+    ts: entry.ts,
+    duration_ms: entry.duration_ms,
+    ok: false,
+    ...(entry.error_code !== undefined ? { error_code: entry.error_code } : {}),
+    ...(entry.row_count !== undefined ? { row_count: entry.row_count } : {}),
+    ...(entry.candidate_count !== undefined ? { candidate_count: entry.candidate_count } : {}),
+    seek: { ...entry.seek },
+  };
+  const parsed = ClientSeekDiagnosticSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
 }
 
 export function recentClientPerf(limit = MAX_CLIENT_PERF_DIAG_ENTRIES): ClientPerfDiagEntry[] {

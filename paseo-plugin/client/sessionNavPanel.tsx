@@ -15,8 +15,10 @@ import {
   hideItemRpc,
   listItemsRpc,
   listScopesRpc,
+  reportClientDiagnosticRpc,
   unhideBatchRpc,
   unhideItemRpc,
+  type ClientSeekDiagnostic,
   type Row,
 } from "../shared/sessionNav";
 import { cancelChatNavigation, parseRgb, scrollToMessageInChat, visibleChatValues } from "./chatNavigation";
@@ -164,6 +166,12 @@ export function SessionNavPanel({
   const hideBatch = useRpc(hideBatchRpc);
   const unhideBatch = useRpc(unhideBatchRpc);
   const dbChoice = useRpc(dbChoiceRpc);
+  const reportDiagnosticRpc = useRpc(reportClientDiagnosticRpc);
+  const reportSeekDiagnostic = useCallback((entry: ClientSeekDiagnostic) => {
+    void reportDiagnosticRpc(entry).catch(() => {
+      // A jump must never fail because best-effort diagnostics could not be sent.
+    });
+  }, [reportDiagnosticRpc]);
 
   const [tabState, setTabState] = useTabState(tab, panelTabStateSchema, DEFAULT_TAB_STATE);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -1711,6 +1719,7 @@ export function SessionNavPanel({
       isDark,
       onStart: () => setNotice("Jumping…"),
       onNotFound: () => setNotice("Not loaded in chat"),
+      reportSeekDiagnostic,
     }).finally(() => {
       // Completion (found, failed, or cancelled) ends the progress indication;
       // a failure replaces it with "Not loaded in chat" via onNotFound first.

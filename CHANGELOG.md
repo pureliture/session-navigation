@@ -17,6 +17,18 @@
   kind/order, row candidate 수, identity attribute 보유 수, role marker의
   row 내외 분포, mounted order 범위, best gap, cutoff 사유만 담고 message
   text/needle/id 값은 절대 포함하지 않는다.
+- older-history pagination을 시작한 뒤에는 spinner가 보이지 않는 relay 대기
+  구간에서도 jump를 pagination-pending 상태로 취급한다. 진행이 없는 일반
+  탐색은 기존 2.5초(complete-history는 4초) cutoff를 유지하지만, scrollable
+  chat에서 `loadOlder`가 실제로 발행된 뒤에는 15초 pagination cutoff를
+  적용해 첫 older page가 몇 초 늦게 도착해도 jump가 살아남는다. 진짜로
+  멈춘 pagination은 15초 cutoff 또는 30초 hard ceiling에서 실패하며,
+  streaming tail churn은 여전히 진행으로 세지 않는다.
+- jump 실패 진단을 perf-diag 모드와 무관하게 strict RPC로 plugin server에
+  전달한다. 서버는 최근 64건의 in-memory ring과 최근 128건/64 KiB의 durable
+  `seek-diagnostics.jsonl` backing file에 보관하고, Settings의 Diagnostics
+  섹션에서 최근 5건을 읽을 수 있다. strict schema는 message text, needle,
+  row id, scope key를 원천 차단한다.
 - jump UX를 개선했다. 탐색 중 notice 영역에 "Jumping…" 진행 표시를 보여주고,
   실패 시 target까지의 order gap이 한 번이라도 줄었다면 사용자를 target에 더
   가까운 위치에 남기고 초기 스크롤 복원을 생략한다(측정 가능한 진행이 전혀

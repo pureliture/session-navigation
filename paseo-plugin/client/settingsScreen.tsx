@@ -15,7 +15,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { Pressable, ScrollView as RnScrollView, Switch, Text, View } from "react-native";
 import { DEFAULT_OUTLINE_SETTINGS } from "../shared/outlineSettings";
-import { getAdapterTogglesRpc, setAdapterToggleRpc, type AdapterTogglesResult } from "../shared/sessionNav";
+import {
+  clientDiagnosticsRpc,
+  getAdapterTogglesRpc,
+  setAdapterToggleRpc,
+  type AdapterTogglesResult,
+} from "../shared/sessionNav";
 import { resolveOutlineSettingsValues, useOutlineSettings } from "./outlineSettingsHook";
 
 const ScrollView = UiScrollView ?? RnScrollView;
@@ -81,6 +86,16 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
   const settings = useOutlineSettings();
   const getTogglesRpc = useRpc(getAdapterTogglesRpc);
   const setToggleRpc = useRpc(setAdapterToggleRpc);
+  const getDiagnosticsRpc = useRpc(clientDiagnosticsRpc);
+
+  const diagnosticsQuery = useQuery({
+    queryKey: ["session-nav", "client-diagnostics"],
+    queryFn: async () => {
+      const result = await getDiagnosticsRpc({ limit: 5 });
+      if (!result.ok) throw new Error(result.error ?? "diagnostics_failed");
+      return result;
+    },
+  });
 
   const togglesQuery = useQuery({
     queryKey: ["session-nav", "adapter-toggles"],
@@ -200,6 +215,17 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
       ? settings.error
       : settings.saveError;
 
+  const diagnosticsEntries = diagnosticsQuery.data?.entries ?? [];
+  const diagnosticsMessage =
+    diagnosticsQuery.error instanceof Error
+      ? diagnosticsQuery.error.message
+      : diagnosticsQuery.isPending
+        ? "Loading diagnostics…"
+        : diagnosticsEntries.length === 0
+          ? "No jump failures recorded."
+          : null;
+  const visibleDiagnostics = diagnosticsEntries.slice(-5).reverse();
+
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
@@ -290,6 +316,25 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
               }}
             />
           ) : null}
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="Diagnostics">
+        <SettingsCard>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+            Jump failure entries are structural only: counts, positions, booleans and cutoff reasons — never message text, needles, ids, or scopes. The durable bounded copy is seek-diagnostics.jsonl in the session-navigation data directory.
+          </Text>
+          {diagnosticsMessage ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{diagnosticsMessage}</Text>
+          ) : null}
+          {visibleDiagnostics.map((entry, index) => (
+            <Text
+              key={`${entry.ts}-${index}`}
+              style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}
+            >
+              {JSON.stringify(entry)}
+            </Text>
+          ))}
         </SettingsCard>
       </SettingsSection>
     </ScrollView>
