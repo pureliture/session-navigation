@@ -164,3 +164,26 @@ def recent_perf(limit: int = MAX_PERF_DIAG_ENTRIES) -> list[dict[str, Any]]:
 def clear_perf() -> None:
     with _lock:
         _ring.clear()
+
+
+def log_event(logger: logging.Logger, name: str, *, level: int = logging.INFO, **fields: Any) -> None:
+    if not logger.isEnabledFor(level):
+        return
+    safe_str = re.compile(r"^[A-Za-z0-9_.:,%-]{0,200}$")
+    rendered = []
+    for key, value in fields.items():
+        if value is None:
+            text = "-"
+        elif isinstance(value, bool):
+            text = "1" if value else "0"
+        elif isinstance(value, int):
+            text = str(value)
+        elif isinstance(value, float):
+            text = str(round(value, 1))
+        elif isinstance(value, str) and safe_str.fullmatch(value):
+            text = value
+        else:
+            text = "invalid"
+        rendered.append(f"{key}={text}")
+    suffix = " " + " ".join(rendered) if rendered else ""
+    logger.log(level, "manage-context event=%s%s", name, suffix)

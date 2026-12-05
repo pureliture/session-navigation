@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import time
+import uuid
 from typing import Any
 
 from session_navigation.policy import required_evidence_lines
@@ -17,9 +20,98 @@ from session_navigation.summary import (
     validate_summary_text,
 )
 from session_navigation.transport import Summarizer, SummarizerError, SummarizerUnavailable
+from .diagnostics import log_event
+from .usage import estimate_tokens
+
+logger = logging.getLogger(__name__)
+_USAGE_LEDGER_WRITE_FAILED = "write_failed"
+
+_KNOWN_CTX_LLM_ERROR_CODES = frozenset({
+    "missing_text",
+    "invalid_json",
+    "invalid_schema",
+    "verification_failed",
+    "summarizer_unavailable",
+    "summary_deadline",
+    "summary_budget",
+    "request_failed",
+    "timeout",
+    "rate_limited",
+    "context_length_exceeded",
+    "authentication_failed",
+    "permission_denied",
+    "model_unavailable",
+})
+
+
+def _usage_count(usage: Any, name: str) -> int | None:
+    value = getattr(usage, name, None) if usage is not None else None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _llm_reason(exc: BaseException) -> str:
+    reason = getattr(exc, "reason", None) or getattr(exc, "code", None)
+    if isinstance(reason, str) and reason in _KNOWN_CTX_LLM_ERROR_CODES:
+        return reason
+    return "request_failed"
+
+
+def record_llm_usage(store: Any, scope_key: str | None, kind: str, result: Any) -> int:
+    usage = getattr(result, "usage", None)
+    prompt_tokens = _usage_count(usage, "input_tokens") or 0
+    completion_tokens = _usage_count(usage, "output_tokens") or 0
+    total_tokens = _usage_count(usage, "total_tokens") or 0
+    if total_tokens == 0:
+        total_tokens = prompt_tokens + completion_tokens
+    if total_tokens == 0:
+        return 0
+    record_call = getattr(store, "record_call", None)
+    if store is None or not callable(record_call):
+        return total_tokens
+    cost_usd = getattr(usage, "cost_usd", None) if usage is not None else None
+    audit = getattr(result, "audit", None)
+    response_id = (audit.get("response_id") or audit.get("id")) if isinstance(audit, dict) else None
+    if isinstance(response_id, str) and response_id:
+        digest = hashlib.sha256(response_id.encode("utf-8", "replace")).hexdigest()
+        call_key = f"{kind}:{digest}"
+    else:
+        call_key = f"{kind}:{uuid.uuid4().hex}"
+    try:
+        record_call(
+            scope_key if isinstance(scope_key, str) else "",
+            call_key,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            cost_usd=cost_usd,
+            recorded_at=time.time(),
+        )
+    except Exception:
+        log_event(logger, "usage_ledger", level=logging.WARNING, kind=kind, **{"error": _USAGE_LEDGER_WRITE_FAILED})
+    return total_tokens
+
+
+def complete_with_usage(llm: Any, store: Any, scope_key: str | None, kind: str, **kwargs: Any) -> tuple[Any, int]:
+    started = time.monotonic()
+    try:
+        result = llm.complete(**kwargs)
+    except Exception:
+        log_event(logger, "llm", kind=kind, outcome="request_failed", elapsed_ms=int((time.monotonic() - started) * 1000))
+        raise
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    tokens = record_llm_usage(store, scope_key, kind, result)
+    usage = getattr(result, "usage", None)
+    log_event(logger, "llm", kind=kind, outcome="returned", elapsed_ms=elapsed_ms, total_tokens=tokens,
+              cache_read_tokens=_usage_count(usage, "cache_read_tokens"),
+              cache_write_tokens=_usage_count(usage, "cache_write_tokens"))
+    return result, tokens
 
 
 class CtxLlmSummarizer:
+    accepts_budget = True
+
     def __init__(
         self,
         ctx: Any,
@@ -86,16 +178,16 @@ class CtxLlmSummarizer:
             if on_call is not None:
                 on_call()
             try:
-                result = llm.complete(
+                result, _tokens = complete_with_usage(
+                    llm,
+                    self._store,
+                    scope_key,
+                    "summary",
                     messages=list(messages), timeout=self._timeout, max_tokens=self._max_tokens,
                     purpose="manage-context-summarize",
                 )
             except Exception as exc:
-                reason = getattr(exc, "reason", None) or getattr(exc, "code", None)
-                if not isinstance(reason, str) or not reason:
-                    reason = "request_failed"
-                raise SummarizerUnavailable(reason) from exc
-            self._record_usage(result, scope_key)
+                raise SummarizerUnavailable(_llm_reason(exc)) from exc
             text = getattr(result, "text", None)
             if not isinstance(text, str):
                 raise SummarizerUnavailable("missing_text")
@@ -122,6 +214,9 @@ class CtxLlmSummarizer:
         *,
         action: str = "auto",
         scope_key: str | None = None,
+        deadline: float | None = None,
+        report: dict | None = None,
+        token_budget: int | None = None,
     ) -> tuple[dict[str, str], str | None]:
         llm = self.ctx_llm
         if llm is None:
@@ -130,6 +225,13 @@ class CtxLlmSummarizer:
         chunks = chunk_sequence_steps(steps)
         step_traces: dict[str, str] = {}
         prior_summary = ""
+        stopped: str | None = None
+        remaining_tokens = token_budget
+        if report is not None:
+            report["llm_calls"] = 0
+            report["llm_tokens"] = 0
+            report["stopped"] = None
+            report["chunk_failures"] = {}
         for chunk in chunks:
             prompt = sequence_summary_prompt(chunk, prior_summary or None)
             messages = [{"role": "user", "content": prompt}]
@@ -137,18 +239,46 @@ class CtxLlmSummarizer:
             chunk_ok = False
             last_reason = "verification_failed"
             for attempt in range(2):
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 1.0:
+                        stopped = "summary_deadline"
+                        last_reason = stopped
+                        break
+                    timeout = min(self._timeout, remaining)
+                else:
+                    timeout = self._timeout
+                attempt_tokens = (
+                    sum(estimate_tokens(message.get("content", "")) for message in messages)
+                    + 32 * len(messages)
+                    + out_tokens
+                )
+                if remaining_tokens is not None:
+                    if attempt_tokens > remaining_tokens:
+                        stopped = "summary_budget"
+                        last_reason = stopped
+                        break
+                    remaining_tokens -= attempt_tokens
+                if report is not None:
+                    report["llm_calls"] += 1
                 try:
-                    result = llm.complete(
+                    result, tokens = complete_with_usage(
+                        llm,
+                        self._store,
+                        resolved_scope,
+                        "summary",
                         messages=list(messages),
-                        timeout=self._timeout,
+                        timeout=timeout,
                         max_tokens=out_tokens,
                         purpose="manage-context-summarize",
                     )
                 except Exception as exc:
-                    reason = getattr(exc, "reason", None) or getattr(exc, "code", None)
-                    last_reason = reason if isinstance(reason, str) and reason else "request_failed"
+                    last_reason = _llm_reason(exc)
                     break
-                self._record_usage(result, resolved_scope)
+                if remaining_tokens is not None and tokens > attempt_tokens:
+                    remaining_tokens -= tokens - attempt_tokens
+                if report is not None:
+                    report["llm_tokens"] += tokens
                 text = getattr(result, "text", None)
                 if not isinstance(text, str) or not text.strip():
                     last_reason = "missing_text"
@@ -166,44 +296,18 @@ class CtxLlmSummarizer:
                         {"role": "assistant", "content": text},
                         {"role": "user", "content": feedback},
                     ])
+            if not chunk_ok and report is not None:
+                for step in chunk:
+                    call_id = step.get("call_id")
+                    if isinstance(call_id, str):
+                        report["chunk_failures"][call_id] = last_reason
+            if stopped is not None:
+                break
             if not chunk_ok and action == "summarize":
                 return {}, last_reason
-        return compose_hybrid_slot_summaries(steps, step_traces, prior_summary), None
-    def _record_usage(self, result: Any, scope_key: str | None) -> None:
-        usage = getattr(result, "usage", None)
-        if self._store is not None and hasattr(self._store, "record_call"):
-            prompt_tokens = getattr(usage, "input_tokens", 0) if usage is not None else 0
-            completion_tokens = getattr(usage, "output_tokens", 0) if usage is not None else 0
-            total_tokens = getattr(usage, "total_tokens", 0) if usage is not None else 0
-            cost_usd = getattr(usage, "cost_usd", None) if usage is not None else None
-            call_key = f"ctx_llm:{id(result)}"
-            audit = getattr(result, "audit", None)
-            if isinstance(audit, dict):
-                response_id = audit.get("response_id") or audit.get("id")
-                if isinstance(response_id, str) and response_id:
-                    call_key = response_id
-            try:
-                self._store.record_call(
-                    scope_key if isinstance(scope_key, str) else "",
-                    call_key,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    total_tokens=total_tokens,
-                    cost_usd=cost_usd,
-                    recorded_at=time.time(),
-                )
-            except TypeError:
-                try:
-                    self._store.record_call(
-                        scope_key if isinstance(scope_key, str) else "",
-                        call_key,
-                        prompt_tokens,
-                        completion_tokens,
-                        total_tokens,
-                        cost_usd,
-                        time.time(),
-                    )
-                except Exception:
-                    pass
-            except Exception:
-                pass
+        if report is not None:
+            report["stopped"] = stopped
+        hybrid = compose_hybrid_slot_summaries(steps, step_traces, prior_summary)
+        if stopped is not None and action == "summarize":
+            return hybrid, stopped
+        return hybrid, None

@@ -2,6 +2,27 @@
 
 ## Unreleased — manage-context rename (OMP/Hermes)
 
+- Hermes background review fork는 검증된 호스트 prefix와 tool-policy trailer가
+  모두 있는 생성 문장에서 proactive하게 격리하고, 알 수 없는/custom prompt에서는
+  확인된 navigation 도구 거부 출력만 fallback으로 사용한다. 제한된 요청은
+  transcript recording, target publication, parent-session adapter write, cleanup
+  reminder, forced tool choice, usage tracking을 생략하지만 hidden-item projection은
+  유지한다. bridge argument-validation error와 plugin disabled 결과는 거부로
+  취급하지 않는다.
+- 측정된 provider usage가 있는 Hermes summary와 cleanup-intent `ctx.llm` 호출만
+  SQLite `calls` ledger에 기록하고, cache read/write token과 latency는 로컬
+  structured log로 제한한다. bounded `manage`, `reminder`, `restricted`, debug
+  `prefix` event는 tool output body나 raw tool-call/provider ID를 포함하지 않는다.
+- `manage_context(action="auto")`는 4 KiB 미만 결과를 모델에 보내지 않고,
+  측정된 prompt utilization이 50% 이상일 때만 큰 결과를 모델 경로로 선택한다.
+  선택은 128 KiB capped source budget과 estimate 기반 32,768 token budget을
+  따르며 auto/summarize deadline을 적용한다. 행별 `hide_reason`과 상위
+  `summarized`, `hidden`, `hide_reasons`, `llm_calls`, `llm_tokens`, `elapsed_ms`를
+  보고한다. cleanup reminder는 measured prompt utilization이 25% 미만이면 credit을
+  소비하지 않고 미룬다.
+- `manage_context` aggregate 결과는 상위 `status`(`success`/`partial_success`/
+  `failed`), 실패 행의 allowlist 기반 `retryable`/`cause`를 추가하고, 현재
+  transcript 안에서 28자 이상의 unique strict prefix만 canonical ID로 해석한다.
 - OMP npm package renamed `@tkdgur1756/session-navigation-omp` →
   `@pureliture/manage-context-omp`; OMP overlay command renamed
   `/session-navigation` → `/manage-context`.

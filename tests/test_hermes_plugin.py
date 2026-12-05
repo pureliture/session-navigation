@@ -122,7 +122,10 @@ def test_disabled_by_default():
     for name in ("hide_context", "summarize_context", "manage_context"):
         raw = ctx.tools[name]["handler"]({}, session_id="sess-off")
         assert isinstance(raw, str)
-        assert json.loads(raw) == {"ok": False, "error": "disabled"}
+        expected = {"ok": False, "error": "disabled"}
+        if name == "manage_context":
+            expected.update({"status": "failed", "retryable": False})
+        assert json.loads(raw) == expected
     listed = json.loads(ctx.tools["list_context_items"]["handler"]({}, session_id="sess-off"))
     assert listed["ok"] is True and listed["count"] == 0 and listed["items"] == []
     cands = json.loads(ctx.tools["list_context_items"]["handler"]({"view": "candidates"}, session_id="sess-off"))

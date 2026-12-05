@@ -425,6 +425,7 @@ def middleware_step(
     *,
     publish_targets: bool = False,
     summarizer: Any = None,
+    record_units: bool = True,
 ) -> dict[str, Any]:
     """Run one middleware pass: record, plan, apply to a copy (fail-open)."""
     started = time.perf_counter()
@@ -514,36 +515,37 @@ def middleware_step(
     plans = engine.project(scope, records)
     # Pair-atomic units: one pair_ row per transmitted record (call+result).
     unit_count = 0
-    try:
-        units_payload = [
-            {
-                "unit_id": pair_unit_id(scope.scope_key(), record.call_id, record.content_sha256),
-                "kind": "tool_result",
-                "tool_call_id": record.call_id,
-                "content_sha256": record.content_sha256,
-                "char_count": len(record.content),
-            }
-            for record in records
-        ]
-        unit_count = len(units_payload)
-        upsert_batch = getattr(engine.store, "upsert_units", None)
-        if callable(upsert_batch):
-            if units_payload:
-                upsert_batch(scope, units_payload)
-        else:
-            upsert = getattr(engine.store, "upsert_unit", None)
-            if callable(upsert):
-                for unit in units_payload:
-                    upsert(
-                        scope,
-                        unit_id=unit["unit_id"],
-                        kind=unit["kind"],
-                        tool_call_id=unit["tool_call_id"],
-                        content_sha256=unit["content_sha256"],
-                        char_count=unit["char_count"],
-                    )
-    except Exception:
-        pass
+    if record_units:
+        try:
+            units_payload = [
+                {
+                    "unit_id": pair_unit_id(scope.scope_key(), record.call_id, record.content_sha256),
+                    "kind": "tool_result",
+                    "tool_call_id": record.call_id,
+                    "content_sha256": record.content_sha256,
+                    "char_count": len(record.content),
+                }
+                for record in records
+            ]
+            unit_count = len(units_payload)
+            upsert_batch = getattr(engine.store, "upsert_units", None)
+            if callable(upsert_batch):
+                if units_payload:
+                    upsert_batch(scope, units_payload)
+            else:
+                upsert = getattr(engine.store, "upsert_unit", None)
+                if callable(upsert):
+                    for unit in units_payload:
+                        upsert(
+                            scope,
+                            unit_id=unit["unit_id"],
+                            kind=unit["kind"],
+                            tool_call_id=unit["tool_call_id"],
+                            content_sha256=unit["content_sha256"],
+                            char_count=unit["char_count"],
+                        )
+        except Exception:
+            pass
     plan_dicts = resolve_plan_dicts(
         engine, scope, observed_entries, primary_plans=plans,
     )
