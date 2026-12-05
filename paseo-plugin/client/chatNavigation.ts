@@ -1381,6 +1381,59 @@ async function navigate(
     const bounds: SearchBounds = {};
     const signature = () => JSON.stringify((Array.from(root.querySelectorAll(ROW)) as any[]).map((node) =>
       [node.getAttribute("data-history-row-id"), node.getAttribute("data-message-id"), node.getAttribute("data-index")]));
+    // Classify structural mutations by where the stable row-key sequence changed.
+    // Pure tail growth is streaming noise even when it increases row count or
+    // scrollHeight; only evidence of older rows entering at the leading edge is
+    // pagination progress. Virtualized windows can drop rows at the opposite end
+    // while sliding, so after the exact prefix/suffix cases fall back to a
+    // two-key overlap shift in either direction. Ambiguous or full replacements
+    // are deliberately not progress: host virtualization makes them impossible
+    // to distinguish from a rewrite, and a safe stall is preferable to a live
+    // stream masquerading as pagination.
+    const mutationDirection = (
+      beforeSignature: string,
+      afterSignature: string,
+    ): "prepend" | "append" | "replace" | null => {
+      if (beforeSignature === afterSignature) return null;
+      let beforeRaw: unknown;
+      let afterRaw: unknown;
+      try {
+        beforeRaw = JSON.parse(beforeSignature);
+        afterRaw = JSON.parse(afterSignature);
+      } catch {
+        return "replace";
+      }
+      if (!Array.isArray(beforeRaw) || !Array.isArray(afterRaw)) return "replace";
+      const keyOf = (parts: unknown) => Array.isArray(parts) ? parts.map((part) => String(part ?? "")).join("\u0000") : "";
+      const before = beforeRaw.map(keyOf);
+      const after = afterRaw.map(keyOf);
+      if (after.length > before.length) {
+        if (before.every((key, idx) => after[idx] === key)) return "append";
+        if (before.every((key, idx) => after[after.length - before.length + idx] === key)) return "prepend";
+      }
+      const positions = new Map<string, number[]>();
+      after.forEach((key, idx) => {
+        const list = positions.get(key) ?? [];
+        if (list.length < 4) list.push(idx);
+        positions.set(key, list);
+      });
+      const shifts = new Map<number, number>();
+      before.forEach((key, beforeIdx) => {
+        for (const afterIdx of positions.get(key) ?? []) {
+          const shift = afterIdx - beforeIdx;
+          if (shift !== 0) shifts.set(shift, (shifts.get(shift) ?? 0) + 1);
+        }
+      });
+      let prependScore = 0;
+      let appendScore = 0;
+      for (const [shift, count] of shifts) {
+        if (shift > 0) prependScore = Math.max(prependScore, count);
+        else appendScore = Math.max(appendScore, count);
+      }
+      if (prependScore >= 2 && prependScore > appendScore) return "prepend";
+      if (appendScore >= 2 && appendScore > prependScore) return "append";
+      return "replace";
+    };
     let previousSignature = signature(), lastProgress = now();
     let lastRowCount = Array.from(root.querySelectorAll(ROW)).length;
     let lastScrollHeight = 0;
@@ -1400,10 +1453,14 @@ async function navigate(
     // pagination remains pending for cutoff purposes even between spinner frames:
     // the relay can legitimately leave the DOM frozen for longer than the idle
     // cutoff before the first page arrives. A mounted spinner still marks
-    // pagination in flight. Unknown-order windows retain the legacy signature,
-    // row-count, scroll-extent, and movement signals below.
+    // pagination in flight. Unknown-order windows use leading-edge signature
+    // evidence plus bounded commanded movement below; tail growth is not progress.
     const paginationCutoff = noProgressCutoff === null ? null : Math.max(noProgressCutoff, 15000);
     let lastOutcome: SeekOutcome | null = null;
+    // Set only by an iteration that actually issued a movement command. A stale
+    // "moved" outcome must not reinterpret host layout drift while later
+    // iterations are suppressed by the pagination spinner.
+    let movementEvidencePending = false;
     let pagingInFlight = false;
     let paginationPending = false;
     let paginationObserved = false;
@@ -1443,6 +1500,8 @@ async function navigate(
         failureCutoff = "deep_jump_time_limit";
         break;
       }
+      const movementEvidence = movementEvidencePending;
+      movementEvidencePending = false;
       const mountedNow = mountedRowIndices(root, rows).indices;
       const mountedNowOrders = mountedNow.map((idx) => rowOrder(rows, idx));
       const knownOrderWindow = targetOrder >= 0 && mountedNowOrders.length > 0;
@@ -1467,7 +1526,7 @@ async function navigate(
         // identity/position based.
         if (targetOrder < minMounted || targetOrder > maxMounted) {
           const direction = targetOrder < minMounted ? "up" : "down";
-          if (lastOutcome === "moved") {
+          if (movementEvidence) {
             const coordinate = scrollTravelCoordinate(chatScroller(root), doc);
             if (coordinate !== null) {
               if (travelReference === null || travelDirection !== direction) {
@@ -1483,6 +1542,12 @@ async function navigate(
                 }
               }
             }
+          } else {
+            // The reference belongs to one issued command only. Keeping it across
+            // spinner-suppressed iterations would count host/layout drift that
+            // accumulated while this loop issued no command at all.
+            travelReference = null;
+            travelDirection = null;
           }
           // A page can arrive without exposing any usable identity anchor when
           // collapseTurns hides most of its rows inside a turn summary. Once an
@@ -1497,24 +1562,25 @@ async function navigate(
             let observed = false;
             const currentSignature = signature();
             if (currentSignature !== previousSignature) {
+              const direction = mutationDirection(previousSignature, currentSignature);
               previousSignature = currentSignature;
-              observed = true;
+              if (direction === "prepend") {
+                // A real leading-edge page satisfies the request that armed the
+                // latch. Without this reset every later tail append would look
+                // like another page and keep the seek alive until the deadline.
+                paginationPending = false;
+                observed = true;
+              }
             }
             const rowCount = Array.from(root.querySelectorAll(ROW)).length;
-            if (rowCount !== lastRowCount) {
-              lastRowCount = rowCount;
-              observed = true;
-            }
+            if (rowCount !== lastRowCount) lastRowCount = rowCount;
             let scrollHeight = lastScrollHeight;
             try {
               scrollHeight = chatScroller(root)?.scrollHeight ?? lastScrollHeight;
             } catch {
               scrollHeight = lastScrollHeight;
             }
-            if (scrollHeight !== lastScrollHeight) {
-              lastScrollHeight = scrollHeight;
-              observed = true;
-            }
+            if (scrollHeight !== lastScrollHeight) lastScrollHeight = scrollHeight;
             if (observed) {
               paginationObserved = true;
               if (failure) failure.paginationObserved = true;
@@ -1530,17 +1596,24 @@ async function navigate(
         travelReference = null;
         travelDirection = null;
         const currentSignature = signature();
-        if (currentSignature !== previousSignature) { previousSignature = currentSignature; lastProgress = now(); }
+        if (currentSignature !== previousSignature) {
+          const direction = mutationDirection(previousSignature, currentSignature);
+          previousSignature = currentSignature;
+          if (direction === "prepend") {
+            lastProgress = now();
+            pagingInFlight = true;
+          }
+        }
         const rowCount = Array.from(root.querySelectorAll(ROW)).length;
-        if (rowCount !== lastRowCount) { lastRowCount = rowCount; lastProgress = now(); pagingInFlight = true; }
+        if (rowCount !== lastRowCount) lastRowCount = rowCount;
         let scrollHeight = lastScrollHeight;
         try {
           scrollHeight = chatScroller(root)?.scrollHeight ?? lastScrollHeight;
         } catch {
           scrollHeight = lastScrollHeight;
         }
-        if (scrollHeight !== lastScrollHeight) { lastScrollHeight = scrollHeight; lastProgress = now(); pagingInFlight = true; }
-        if (lastOutcome === "moved") {
+        if (scrollHeight !== lastScrollHeight) lastScrollHeight = scrollHeight;
+        if (movementEvidence) {
           // Virtualized chats reuse row nodes: signature/row count can stay frozen
           // while seek visibly advances. Steady movement in one direction refreshes
           // the short no-progress clock a few times; beyond that a frozen signature
@@ -1580,8 +1653,10 @@ async function navigate(
       } else if (lastOutcome !== "needOlder" && lastOutcome !== "moved") pagingInFlight = false;
       if (!root.querySelector('[data-testid="load-older-history-spinner"]') && now() - lastAttempt >= 100) {
         lastOutcome = null;
+        movementEvidencePending = false;
         const outcome = seekMountedWindow(root, doc, rows, row, bounds);
         lastOutcome = outcome;
+        if (outcome === "moved") movementEvidencePending = true;
         if (outcome === "needOlder") markDeepSeek();
         if (outcome === "moved" || outcome === "atNewerEdge") {
           lastAttempt = now();
@@ -1608,8 +1683,6 @@ async function navigate(
           }
           lastAttempt = now();
         }
-      } else if (!knownOrderWindow) {
-        lastOutcome = null;
       }
       // Evaluate cutoffs only after the edge transition above: the same pass
       // that first reaches the loaded window's older edge and issues loadOlder

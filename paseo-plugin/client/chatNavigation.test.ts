@@ -1744,6 +1744,158 @@ test("stalled pending older pagination without a spinner fails at the pagination
   expect(reported?.seek?.older_requests).toBeGreaterThan(0);
 });
 
+test("older page arrival releases the pending latch so live-tail growth cannot reach the deadline", async () => {
+  const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+    ...row(`latch-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Latch row ${idx} unique long text`,
+    message_text: `Latch row ${idx} unique long text`,
+  }));
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 10000;
+  root.clientHeight = 500;
+  root.scrollTop = 0;
+  root.add(new Element({ "data-testid": "older-history-slot" }));
+  for (let i = 80; i <= 89; i++) {
+    root.add(new Element(
+      { "data-history-row-id": `latch-row-${i}` },
+      `Latch row ${i} unique long text`,
+    ));
+  }
+  const doc = new Element().add(root);
+  let clock = 0;
+  let prepended = false;
+  let tail = 0;
+  let failure: any = null;
+  const found = await scrollToMessageInChat(rows[0], rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => {
+      clock += 100;
+      if (!prepended) {
+        prepended = true;
+        const olderNodes: Element[] = [];
+        for (let i = 70; i <= 79; i++) {
+          olderNodes.push(new Element(
+            { "data-history-row-id": `latch-row-${i}` },
+            `Latch row ${i} unique long text`,
+          ));
+        }
+        root.children.unshift(...olderNodes);
+        for (const node of olderNodes) node.parent = root;
+        root.scrollHeight += 1000;
+        return;
+      }
+      tail++;
+      if (tail <= 5) {
+        root.add(new Element(
+          { "data-history-row-id": `latch-live-tail-${tail}` },
+          `Unrelated live tail row ${tail} with unique long text`,
+        ));
+      }
+      // Streaming can keep growing the scroll extent even after the virtualizer
+      // stops adding row nodes; extent growth alone must not look like a page.
+      root.scrollHeight += 120;
+    },
+    onNotFound: (entry) => { failure = entry; },
+  });
+  expect(found).toBe(false);
+  expect(failure).toMatchObject({ kind: "cutoff", cutoff: "pagination_stall" });
+  expect(clock).toBeLessThan(20000);
+});
+
+test("unknown-order windows do not count live-tail growth as progress", async () => {
+  const rows: Row[] = Array.from({ length: 30 }, (_, idx) => ({
+    ...row(idx === 5 ? "unknown-target" : `unknown-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Unknown row ${idx} unique long text`,
+    message_text: `Unknown row ${idx} unique long text`,
+  }));
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 5000;
+  root.clientHeight = 500;
+  root.scrollTop = 4500;
+  root.add(
+    new Element({ "data-history-row-id": "skeleton-0", "data-index": "0" }),
+    new Element({ "data-history-row-id": "skeleton-1", "data-index": "1" }),
+  );
+  const doc = new Element().add(root);
+  let clock = 0;
+  let tail = 0;
+  let failure: any = null;
+  const found = await scrollToMessageInChat(rows[5], rows, {
+    document: doc,
+    now: () => clock,
+    noProgressTimeoutMs: 600,
+    afterLoad: async () => {
+      clock += 100;
+      tail++;
+      root.add(new Element(
+        { "data-history-row-id": `unknown-live-tail-${tail}` },
+        `Unrelated streaming tail ${tail}`,
+      ));
+      root.scrollHeight += 120;
+      root.scrollTop = root.scrollHeight - root.clientHeight;
+    },
+    onNotFound: (entry) => { failure = entry; },
+  });
+  expect(found).toBe(false);
+  expect(failure).toMatchObject({ kind: "cutoff", cutoff: "no_progress" });
+  expect(clock).toBeLessThan(5000);
+});
+
+test("stale moved outcomes do not count layout drift while the spinner suppresses commands", async () => {
+  const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+    ...row(`stale-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Stale row ${idx} unique long text`,
+    message_text: `Stale row ${idx} unique long text`,
+  }));
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 100000;
+  root.clientHeight = 500;
+  root.scrollTop = 20000;
+  for (let i = 80; i <= 89; i++) {
+    root.add(new Element(
+      { "data-history-row-id": `stale-row-${i}` },
+      `Stale row ${i} unique long text`,
+    ));
+  }
+  const doc = new Element().add(root);
+  const spinner = new Element({ "data-testid": "load-older-history-spinner" });
+  let freezeWrites = false;
+  let currentTop = root.scrollTop;
+  Object.defineProperty(root, "scrollTop", {
+    get: () => currentTop,
+    set: (value: number) => {
+      if (!freezeWrites) currentTop = value;
+    },
+  });
+  let clock = 0;
+  let iteration = 0;
+  let failure: any = null;
+  const found = await scrollToMessageInChat(rows[0], rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => {
+      iteration++;
+      clock += 100;
+      if (iteration === 1) root.add(spinner);
+      if (iteration >= 1 && iteration < 50) {
+        root.scrollTop = Math.max(0, root.scrollTop - 100);
+      }
+      if (iteration === 50) {
+        root.children = root.children.filter((node) => node !== spinner);
+        freezeWrites = true;
+      }
+    },
+    onNotFound: (entry) => { failure = entry; },
+  });
+  expect(found).toBe(false);
+  expect(failure).toMatchObject({ kind: "cutoff", cutoff: "pagination_stall" });
+  expect(clock).toBeLessThan(18000);
+});
+
 test("trusted user wheel cancels an unmounted seek while untrusted synthetic wheel does not", async () => {
   const rows: Row[] = Array.from({ length: 30 }, (_, idx) => ({
     ...row(idx === 5 ? "cancel-target" : `cancel-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
