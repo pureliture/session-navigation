@@ -47,22 +47,6 @@ export const RowSchema = z.object({
   timeline_index: z.number().int().nonnegative().optional(),
 });
 
-export const DbErrorChoicesSchema = z.array(
-  z.enum(["abort_request", "send_original"]),
-);
-
-export const DbErrorSchema = z.object({
-  ok: z.literal(false),
-  error: z.literal("db_error"),
-  choices: DbErrorChoicesSchema,
-});
-
-export const VersionConflictSchema = z.object({
-  ok: z.literal(false),
-  error: z.literal("version_conflict"),
-  item: RowSchema.nullable().optional(),
-});
-
 export const MutationResultSchema = z.object({
   ok: z.boolean(),
   item_id: z.string().nullable().optional(),
