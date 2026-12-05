@@ -49,14 +49,6 @@ export async function readSessionTimelineIds(timeline: Pick<PaseoAgentTimelineHa
   return { ids: extractIdsFromEntries(entries), complete };
 }
 
-export async function readSessionTailIds(
-  timeline: Pick<PaseoAgentTimelineHandle, "refetch">,
-  limit = 200,
-): Promise<{ ids: string[]; complete: boolean }> {
-  const page = await readSessionTimelinePage(timeline, undefined, limit);
-  return { ids: page.ids, complete: page.complete };
-}
-
 export async function readSessionTimelinePage(
   timeline: Pick<PaseoAgentTimelineHandle, "refetch">,
   cursor?: SessionTimelineCursor,
