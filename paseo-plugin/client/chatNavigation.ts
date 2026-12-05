@@ -2,6 +2,7 @@ import type { Row } from "../shared/sessionNav";
 import type { TimelineHistory } from "./timelineHistory";
 import { fallbackToolPreview } from "./toolPreview";
 import { focusedSessionTab } from "./hostCompat";
+import { recordClientPerf } from "./diagnostics";
 
 const GROUP = '[data-testid="tool-call-group"]';
 const BADGE = '[data-testid="tool-call-badge"]';
@@ -923,76 +924,276 @@ type SearchBounds = {
 
 type SeekOutcome = "moved" | "needOlder" | "atNewerEdge" | "unknown";
 
-function mountedRowIndices(root: any, rows: Row[]): { indices: number[]; virtual: any[] } {
-  const virtual = Array.from(root.querySelectorAll("[data-history-row-id][data-index]")) as any[];
-  const nodes = virtual.length ? virtual : (Array.from(root.querySelectorAll(ROW)) as any[]);
-  const collected = new Set<number>();
+type MountedRowScan = {
+  indices: number[];
+  virtual: any[];
+  // Per scanned node: the single outline row it is anchored to, or null when the
+  // node was scanned but stays unidentified (no unique id/strong-text match, or
+  // an ambiguous multi-row id match). Presence of the key means "scanned".
+  assignments: Map<any, number | null>;
+};
 
+// Identify the outline rows a single mounted node anchors to. Identity attributes
+// (own, then tool-ish descendants) outrank text; a strong (>8 char) unique-longest
+// text needle is the fallback. Returns every distinct id-matched row plus the
+// unique text-matched row so callers can judge ambiguity themselves.
+function scanMountedRowNode(node: any, rows: Row[]): { idRows: number[]; textRow: number | null } {
+  const idRows: number[] = [];
   const collectUniqueIdMatch = (value: string): boolean => {
-    const idMatches: number[] = [];
+    let hit = -1;
+    let count = 0;
     for (let i = 0; i < rows.length; i++) {
       if (rowIdentityIds(rows[i]).some((id) => identityMatches(value, id))) {
-        idMatches.push(i);
-        if (idMatches.length > 1) return false;
+        hit = i;
+        count++;
+        if (count > 1) return false;
       }
     }
-    if (idMatches.length === 1) {
-      collected.add(idMatches[0]);
+    if (count === 1) {
+      if (!idRows.includes(hit)) idRows.push(hit);
       return true;
     }
     return false;
   };
 
+  const ownValues = IDENTITY_ATTRIBUTES.map((attr) => node.getAttribute(attr)).filter(Boolean) as string[];
+  let matchedById = false;
+  for (const value of ownValues) {
+    if (collectUniqueIdMatch(value)) matchedById = true;
+  }
+  if (!matchedById && typeof node.querySelectorAll === "function") {
+    const descAttrs = ["data-tool-call-id", "data-call-id", "data-item-id"];
+    for (const desc of Array.from(node.querySelectorAll(descAttrs.map((a) => `[${a}]`).join(", "))) as any[]) {
+      for (const attr of descAttrs) {
+        const val = desc.getAttribute?.(attr);
+        if (val && collectUniqueIdMatch(val)) matchedById = true;
+      }
+    }
+  }
+  if (matchedById) return { idRows, textRow: null };
+  if (domNodeIsToolCall(node) || domNodeIsThought(node)) return { idRows, textRow: null };
+  // Never treat Paseo's 40-item virtualizer `data-index` as an index into Outline `rows`.
+  const raw = node.textContent ?? "";
+  let longest = 0;
+  let matched: number[] = [];
+  rows.forEach((candidate, candidateIndex) => {
+    if (candidate.kind === "tool" || paseoSystemMessageId(candidate)) return;
+    const needles = textNeedles(messageHints(candidate), MESSAGE_TEXT_NEEDLE_MAX_LEN);
+    const needle = needles.filter((value) => matchesNeedle(raw, value)).sort((x, y) => y.length - x.length)[0];
+    // Short (<=8 char) needles like "수정 결과" false-match unrelated chats and
+    // poison seek direction (older target misread as newer). Only long needles
+    // may establish the mounted window; ID matches above are unaffected.
+    if (needle && needle.length > 8) {
+      if (needle.length > longest) {
+        longest = needle.length;
+        matched = [candidateIndex];
+      } else if (needle.length === longest) {
+        matched.push(candidateIndex);
+      }
+    }
+  });
+  return { idRows, textRow: matched.length === 1 ? matched[0] : null };
+}
+
+function scanAssignment(scan: { idRows: number[]; textRow: number | null }): number | null {
+  if (scan.idRows.length === 1) return scan.idRows[0];
+  if (scan.idRows.length === 0) return scan.textRow;
+  // Several distinct rows claim this node: ambiguous, never a positional anchor.
+  return null;
+}
+
+function mountedRowIndices(root: any, rows: Row[]): MountedRowScan {
+  const virtual = Array.from(root.querySelectorAll("[data-history-row-id][data-index]")) as any[];
+  const nodes = virtual.length ? virtual : (Array.from(root.querySelectorAll(ROW)) as any[]);
+  const collected = new Set<number>();
+  const assignments = new Map<any, number | null>();
+
+  const collectStandaloneIdMatch = (value: string): void => {
+    let hit = -1;
+    let count = 0;
+    for (let i = 0; i < rows.length; i++) {
+      if (rowIdentityIds(rows[i]).some((id) => identityMatches(value, id))) {
+        hit = i;
+        count++;
+        if (count > 1) return;
+      }
+    }
+    if (count === 1) collected.add(hit);
+  };
+
   for (const node of nodes) {
-    const ownValues = IDENTITY_ATTRIBUTES.map((attr) => node.getAttribute(attr)).filter(Boolean) as string[];
-    let matchedById = false;
-    for (const value of ownValues) {
-      if (collectUniqueIdMatch(value)) matchedById = true;
-    }
-    if (!matchedById && typeof node.querySelectorAll === "function") {
-      const descAttrs = ["data-tool-call-id", "data-call-id", "data-item-id"];
-      for (const desc of Array.from(node.querySelectorAll(descAttrs.map((a) => `[${a}]`).join(", "))) as any[]) {
-        for (const attr of descAttrs) {
-          const val = desc.getAttribute?.(attr);
-          if (val && collectUniqueIdMatch(val)) matchedById = true;
-        }
-      }
-    }
-    if (matchedById) continue;
-    if (domNodeIsToolCall(node) || domNodeIsThought(node)) continue;
-    // Never treat Paseo's 40-item virtualizer `data-index` as an index into Outline `rows`.
-    const raw = node.textContent ?? "";
-    let longest = 0;
-    let matched: number[] = [];
-    rows.forEach((candidate, candidateIndex) => {
-      if (candidate.kind === "tool" || paseoSystemMessageId(candidate)) return;
-      const needles = textNeedles(messageHints(candidate), MESSAGE_TEXT_NEEDLE_MAX_LEN);
-      const needle = needles.filter((value) => matchesNeedle(raw, value)).sort((x, y) => y.length - x.length)[0];
-      // Short (<=8 char) needles like "수정 결과" false-match unrelated chats and
-      // poison seek direction (older target misread as newer). Only long needles
-      // may establish the mounted window; ID matches above are unaffected.
-      if (needle && needle.length > 8) {
-        if (needle.length > longest) {
-          longest = needle.length;
-          matched = [candidateIndex];
-        } else if (needle.length === longest) {
-          matched.push(candidateIndex);
-        }
-      }
-    });
-    if (matched.length === 1) {
-      collected.add(matched[0]);
-    }
+    const scan = scanMountedRowNode(node, rows);
+    for (const rowIdx of scan.idRows) collected.add(rowIdx);
+    if (scan.textRow !== null) collected.add(scan.textRow);
+    assignments.set(node, scanAssignment(scan));
   }
 
   if (virtual.length === 0 && typeof root.querySelectorAll === "function") {
     for (const toolNode of Array.from(root.querySelectorAll("[data-tool-call-id]")) as any[]) {
       const val = toolNode.getAttribute?.("data-tool-call-id");
-      if (val) collectUniqueIdMatch(val);
+      if (val) collectStandaloneIdMatch(val);
     }
   }
 
-  return { indices: [...collected], virtual };
+  return { indices: [...collected], virtual, assignments };
+}
+
+function rowNodeParent(node: any): any {
+  return node?.parent ?? node?.parentElement ?? node?.parentNode ?? null;
+}
+
+// Outermost ROW nodes in document order. Rendered chats nest ROW elements
+// (beautiful-chat wraps an inner data-history-row-id node in an outer
+// data-message-id node for one logical row); counting both would double-count
+// a single stream item, so only the outermost shell of each logical row is a
+// positional unit.
+function outermostRowNodes(root: any): any[] {
+  const all = Array.from(root.querySelectorAll(ROW)) as any[];
+  return all.filter((node) => {
+    let parent = rowNodeParent(node);
+    while (parent && parent !== root) {
+      if (typeof parent.matches === "function" && parent.matches(ROW)) return false;
+      parent = rowNodeParent(parent);
+    }
+    return true;
+  });
+}
+
+// Positional triangulation.
+//
+// Identity matching is impossible by construction for rows whose host stream id
+// is synthesized from mount state (e.g. the first user message `:initial-message`
+// renders as `user_<ts>_<hash>_<streamlen>`), and text needles fail whenever the
+// rendered text diverges from the outline text. When the target's order lies
+// inside the mounted window, its node must be among the mounted ROW nodes, so we
+// instead count nodes in DOM order from the nearest identified anchor.
+//
+// Acceptance rules (deliberately conservative; any failure rejects the match):
+//  1. At least one anchor: a sequence node assigned to exactly one outline row by
+//     the same unique-identity/strong-text machinery that builds mountedRowIndices.
+//  2. Window coverage: the target order must satisfy the same ±3 slack / edge
+//     gate navigateLoaded already applies — outside the spanned orders positional
+//     evidence is meaningless because the target may not be mounted at all.
+//  3. The candidate sits at `anchorPosition + (targetIdx - anchorRowIdx)`. If that
+//     node is itself assigned to the target row, the match is accepted directly
+//     (the position independently confirms the identity/text assignment). If it
+//     is assigned to a DIFFERENT row, the position is owned and the match dies.
+//  4. Otherwise the candidate must be unidentified AND the cardinality must be
+//     exact, because rows and host nodes are not guaranteed 1:1 (tool groups
+//     collapse several rows into one stream item, thoughts add extra items):
+//     - bracketed run: the maximal run of consecutive unidentified nodes around
+//       the candidate is bounded by two anchors, and the number of nodes in the
+//       run must equal the number of outline rows strictly between the anchor
+//       rows. Any surplus/deficit (collapsed groups, thoughts, segmented
+//       messages) breaks equality and the match is rejected as ambiguous.
+//     - timeline-edge run: the run touches the first sequence node with no lower
+//       anchor. It is only usable when the host cannot page older history
+//       (atOlderEdge), because only then is the first mounted node the first
+//       timeline item; the node count before the upper anchor must equal the
+//       number of outline rows before the upper anchor row. The newer edge is
+//       symmetric.
+//  5. The candidate must pass the existing eligibility gates (thought/tool
+//     filtering, role markers, not owned by another row's identity).
+// When every rule holds the positional evidence is unambiguous and the match is
+// preferred even over text-needle matches: a needle can false-positive on quoted
+// or duplicated text, while exact-count bracketing cannot fire on the wrong node
+// without the counts themselves lining up.
+function findPositionalRowNode(
+  root: any,
+  rows: Row[],
+  targetIdx: number,
+  row: Row,
+  scan: MountedRowScan,
+  edges?: { atOlderEdge: boolean; atNewerEdge: boolean },
+): any {
+  if (targetIdx < 0 || rows.length === 0) return null;
+  const targetOrder = rowOrder(rows, targetIdx);
+  const seq = outermostRowNodes(root);
+  if (seq.length === 0) return null;
+
+  const assignmentFor = (node: any): number | null => {
+    let result: number | null = null;
+    let conflict = false;
+    const consider = (value: number | null | undefined): void => {
+      if (value === null || value === undefined) return;
+      if (result === null) result = value;
+      else if (result !== value) conflict = true;
+    };
+    if (scan.assignments.has(node)) {
+      consider(scan.assignments.get(node));
+    } else {
+      consider(scanAssignment(scanMountedRowNode(node, rows)));
+    }
+    // Nested inner ROW shells can carry the identity the outer shell lacks
+    // (beautiful-chat nesting); fold descendant assignments into the logical row.
+    if (typeof node.querySelectorAll === "function") {
+      for (const desc of Array.from(node.querySelectorAll(ROW)) as any[]) {
+        if (scan.assignments.has(desc)) consider(scan.assignments.get(desc));
+        else consider(scanAssignment(scanMountedRowNode(desc, rows)));
+      }
+    }
+    return conflict ? null : result;
+  };
+
+  const assigned: (number | null)[] = seq.map((node) => assignmentFor(node));
+  const anchors: { p: number; rowIdx: number; order: number }[] = [];
+  assigned.forEach((rowIdx, p) => {
+    if (typeof rowIdx === "number" && rowIdx >= 0 && rowIdx < rows.length) {
+      anchors.push({ p, rowIdx, order: rowOrder(rows, rowIdx) });
+    }
+  });
+  if (anchors.length === 0) return null;
+  const orders = anchors.map((anchor) => anchor.order);
+  const minOrder = Math.min(...orders);
+  const maxOrder = Math.max(...orders);
+  if (
+    (targetOrder < minOrder - 3 && !edges?.atOlderEdge) ||
+    (targetOrder > maxOrder + 3 && !edges?.atNewerEdge)
+  ) {
+    return null;
+  }
+
+  let nearest = anchors[0];
+  for (const anchor of anchors) {
+    const distance = Math.abs(anchor.rowIdx - targetIdx);
+    const best = Math.abs(nearest.rowIdx - targetIdx);
+    if (distance < best || (distance === best && anchor.rowIdx < nearest.rowIdx)) {
+      nearest = anchor;
+    }
+  }
+  const offset = targetIdx - nearest.rowIdx;
+  const position = nearest.p + offset;
+  if (position < 0 || position >= seq.length) return null;
+  const candidate = seq[position];
+  const candidateRow = assigned[position];
+  if (candidateRow !== null && candidateRow !== targetIdx) return null;
+
+  if (candidateRow !== targetIdx) {
+    // Unidentified candidate: require exact cardinality (rule 4).
+    let runStart = position;
+    while (runStart - 1 >= 0 && assigned[runStart - 1] === null) runStart--;
+    let runEnd = position;
+    while (runEnd + 1 < seq.length && assigned[runEnd + 1] === null) runEnd++;
+    const runLength = runEnd - runStart + 1;
+    const leftRow = runStart > 0 ? assigned[runStart - 1] : null;
+    const rightRow = runEnd < seq.length - 1 ? assigned[runEnd + 1] : null;
+    let cardinalityOk = false;
+    if (leftRow !== null && rightRow !== null) {
+      const rowGap = rightRow - leftRow - 1;
+      cardinalityOk = rowGap === runLength && targetIdx > leftRow && targetIdx < rightRow;
+    } else if (leftRow === null && rightRow !== null) {
+      // Timeline start edge: only trust the count when older pagination is
+      // exhausted, so the first mounted node really is the first stream item.
+      cardinalityOk = Boolean(edges?.atOlderEdge) && runLength === rightRow && targetIdx < rightRow;
+    } else if (leftRow !== null && rightRow === null) {
+      const rowsAfter = rows.length - 1 - leftRow;
+      cardinalityOk = Boolean(edges?.atNewerEdge) && runLength === rowsAfter && targetIdx > leftRow;
+    }
+    if (!cardinalityOk) return null;
+  }
+
+  if (!isEligibleMessageDomNode(candidate, row, rows, targetIdx)) return null;
+  return candidate;
 }
 
 function scrollPositionMetrics(scrollable: any, doc: any): {
@@ -1287,7 +1488,17 @@ async function navigate(
         }
       }
     };
-    if (restoreRef) restoreRef.fn = restoreInitialScroll;
+    // Gap progress is tracked from the first known-order measurement: if the
+    // seek ever closes the target gap below its initial value, a failure leaves
+    // the scroll where the seek left it (the user is closer to the target than
+    // when they clicked). With zero measurable progress the initial position is
+    // restored exactly as before.
+    const seekGap = { initial: null as number | null, best: Infinity };
+    const restoreUnlessProgress = () => {
+      const madeProgress = seekGap.initial !== null && seekGap.best < seekGap.initial;
+      if (!madeProgress) restoreInitialScroll();
+    };
+    if (restoreRef) restoreRef.fn = restoreUnlessProgress;
 
     const targetIdx = rowPositionIndex(rows, row);
     const targetOrder = targetIdx >= 0 ? rowOrder(rows, targetIdx) : -1;
@@ -1296,9 +1507,13 @@ async function navigate(
     } else if (paseoSystemMessageId(row)) {
       if (await navigateLoaded(row, rows, root, version, options)) return true;
     } else {
-      const { indices: mounted, virtual } = mountedRowIndices(root, rows);
+      const scan = mountedRowIndices(root, rows);
+      const { indices: mounted, virtual } = scan;
       const edges = computeScrollEdges(root, initialScroller, doc, virtual);
-      if (findRowMessageNode(root, rows, targetIdx, row, mounted, edges)) {
+      if (
+        findRowMessageNode(root, rows, targetIdx, row, mounted, edges) ||
+        findPositionalRowNode(root, rows, targetIdx, row, scan, edges)
+      ) {
         const mountedOrders = mounted.map((idx) => rowOrder(rows, idx));
         const windowCoversTarget =
           mountedOrders.length === 0 ||
@@ -1343,14 +1558,18 @@ async function navigate(
     let lastOutcome: SeekOutcome | null = null;
     let pagingInFlight = false;
     let paginationObserved = false;
-    let bestGap = Infinity;
     let lastMovedTop: number | null = null;
     let movedStreakDir = 0;
     let movedStreakCount = 0;
+    let failureCutoff: string | null = null;
+    const seekStartedAt = now();
     while (version === navigationVersion) {
       if (await navigateLoaded(row, rows, root, version, options)) return true;
       if (version !== navigationVersion) return false;
-      if (now() >= deadline) break;
+      if (now() >= deadline) {
+        failureCutoff = "deadline";
+        break;
+      }
       const mountedNow = mountedRowIndices(root, rows).indices;
       const mountedNowOrders = mountedNow.map((idx) => rowOrder(rows, idx));
       const knownOrderWindow = targetOrder >= 0 && mountedNowOrders.length > 0;
@@ -1359,8 +1578,9 @@ async function navigate(
         const minMounted = Math.min(...mountedNowOrders);
         const maxMounted = Math.max(...mountedNowOrders);
         const gap = targetOrder < minMounted ? minMounted - targetOrder : targetOrder > maxMounted ? targetOrder - maxMounted : 0;
-        if (gap < bestGap) {
-          bestGap = gap;
+        if (seekGap.initial === null) seekGap.initial = gap;
+        if (gap < seekGap.best) {
+          seekGap.best = gap;
           lastProgress = now();
           pagingInFlight = true;
           gapImproved = true;
@@ -1419,7 +1639,10 @@ async function navigate(
         cutoff !== null &&
         now() - lastProgress >= cutoff &&
         !root.querySelector('[data-testid="load-older-history-spinner"]')
-      ) break;
+      ) {
+        failureCutoff = pagingInFlight ? "pagination_stall" : "no_progress";
+        break;
+      }
       if (!root.querySelector('[data-testid="load-older-history-spinner"]') && now() - lastAttempt >= 100) {
         lastOutcome = null;
         const outcome = seekMountedWindow(root, doc, rows, row, bounds);
@@ -1435,10 +1658,102 @@ async function navigate(
       }
       await wait();
     }
-    restoreInitialScroll();
+    if (version === navigationVersion && failureCutoff !== null) {
+      emitSeekFailureDiagnostic({
+        root,
+        row,
+        rows,
+        targetOrder,
+        bestGap: seekGap.best,
+        elapsedMs: now() - seekStartedAt,
+        cutoff: failureCutoff,
+      });
+    }
+    restoreUnlessProgress();
     return false;
   } finally {
     for (const remove of removals.splice(0)) remove();
+  }
+}
+
+// One structural diagnostic entry per failed seek. Structural facts only —
+// counts, positions, booleans — never message text, needles, or id values, so
+// the entry is safe to keep in the client perf ring and stderr mirror.
+function emitSeekFailureDiagnostic(input: {
+  root: any;
+  row: Row;
+  rows: Row[];
+  targetOrder: number;
+  bestGap: number;
+  elapsedMs: number;
+  cutoff: string;
+}): void {
+  try {
+    const rowNodes = Array.from(input.root.querySelectorAll(ROW)) as any[];
+    let withHistoryRowId = 0;
+    let withMessageId = 0;
+    for (const node of rowNodes) {
+      if (node?.getAttribute?.("data-history-row-id")) withHistoryRowId++;
+      if (node?.getAttribute?.("data-message-id")) withMessageId++;
+    }
+    // "Rendered but invisible to the matcher": needle text exists in a node that
+    // is not inside any ROW candidate and does not merely wrap ROW descendants.
+    let needleOutsideRows = false;
+    const needles = rowNeedles(input.row);
+    if (needles.length > 0 && typeof input.root.querySelectorAll === "function") {
+      for (const node of Array.from(input.root.querySelectorAll("*")) as any[]) {
+        if (!node || typeof node.closest !== "function") continue;
+        if (node.closest(ROW)) continue;
+        if (typeof node.querySelector === "function" && node.querySelector(ROW)) continue;
+        const raw = node.textContent ?? "";
+        if (raw && needles.some((needle) => matchesNeedle(raw, needle))) {
+          needleOutsideRows = true;
+          break;
+        }
+      }
+    }
+    let userInside = 0;
+    let userOutside = 0;
+    let assistantInside = 0;
+    let assistantOutside = 0;
+    for (const testId of ["user-message", "assistant-message"]) {
+      for (const node of Array.from(input.root.querySelectorAll(`[data-testid="${testId}"]`)) as any[]) {
+        const insideRow = typeof node?.closest === "function" && Boolean(node.closest(ROW));
+        if (testId === "user-message") {
+          if (insideRow) userInside++;
+          else userOutside++;
+        } else if (insideRow) assistantInside++;
+        else assistantOutside++;
+      }
+    }
+    const scanNow = mountedRowIndices(input.root, input.rows);
+    const ordersNow = scanNow.indices.map((idx) => rowOrder(input.rows, idx));
+    recordClientPerf({
+      op: "chatJump.seek",
+      duration_ms: Math.max(0, input.elapsedMs),
+      ok: false,
+      error_code: input.cutoff,
+      row_count: input.rows.length,
+      candidate_count: rowNodes.length,
+      seek: {
+        target_kind: typeof input.row.kind === "string" ? input.row.kind : undefined,
+        target_order: input.targetOrder >= 0 ? input.targetOrder : undefined,
+        row_candidates: rowNodes.length,
+        with_history_row_id: withHistoryRowId,
+        with_message_id: withMessageId,
+        needle_outside_rows: needleOutsideRows,
+        user_message_inside: userInside,
+        user_message_outside: userOutside,
+        assistant_message_inside: assistantInside,
+        assistant_message_outside: assistantOutside,
+        mounted_min_order: ordersNow.length > 0 ? Math.min(...ordersNow) : undefined,
+        mounted_max_order: ordersNow.length > 0 ? Math.max(...ordersNow) : undefined,
+        best_gap: Number.isFinite(input.bestGap) ? input.bestGap : undefined,
+        cutoff: input.cutoff,
+      },
+    });
+  } catch {
+    // Diagnostics must never break navigation.
   }
 }
 
@@ -1460,7 +1775,8 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
   const isToolTarget = row.kind === "tool" || Boolean(sysMsgId);
   if (!isToolTarget) {
     if (direct) return highlightAndScroll(direct, hlOpts);
-    const { indices: mounted, virtual } = mountedRowIndices(root, rows);
+    const scan = mountedRowIndices(root, rows);
+    const { indices: mounted, virtual } = scan;
     const scrollable = chatScroller(root);
     const edges = computeScrollEdges(root, scrollable, doc, virtual);
     const targetOrder = targetIdx >= 0 ? rowOrder(rows, targetIdx) : -1;
@@ -1473,6 +1789,12 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
     ) {
       return false;
     }
+    // Unambiguous positional evidence (exact-count bracketing between anchors)
+    // outranks text needles: needles false-positive on quoted/duplicated text,
+    // while synthesized-id rows (e.g. `:initial-message`) cannot needle-match at
+    // all. A positional hit is treated exactly like a needle hit from here on.
+    const positionalNode = findPositionalRowNode(root, rows, targetIdx, row, scan, edges);
+    if (positionalNode) return highlightAndScroll(positionalNode, hlOpts);
     const matchedNode = findRowMessageNode(root, rows, targetIdx, row, mounted, edges);
     if (matchedNode) return highlightAndScroll(matchedNode, hlOpts);
     if ((row.kind === "assistant" || row.kind === "agent") && targetIdx >= 0 && !options.turnExpanded) {

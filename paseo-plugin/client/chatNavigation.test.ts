@@ -1966,3 +1966,339 @@ test("native role guard prevents user rows from matching assistant-message nodes
   })).toBe(false);
   expect(userDom.scrolled).toBe(false);
 });
+
+test("positional triangulation finds an identity-less, text-mismatched user row between two identified anchors", async () => {
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 2000;
+  root.clientHeight = 500;
+  root.scrollTop = 0;
+  const doc = new Element().add(root);
+  const toolBefore: Row = {
+    ...row("display_before", "tool"),
+    tool_call_id: "call_anchor_before",
+    timeline_index: 0,
+    summary_line: "anchor before",
+  };
+  const target: Row = {
+    ...row("msg:user:1700000000000:aabbccdd", "user"),
+    timeline_index: 1,
+    summary_line: "the original prompt text",
+    message_text: "the original prompt text",
+  };
+  const toolAfter: Row = {
+    ...row("display_after", "tool"),
+    tool_call_id: "call_anchor_after",
+    timeline_index: 2,
+    summary_line: "anchor after",
+  };
+  const rows = [toolBefore, target, toolAfter];
+  // Worst case: the host synthesized an unguessable positional id for the
+  // first user message AND the rendered text does not match the outline needle.
+  const beforeNode = new Element(
+    { "data-history-row-id": "agent_tool_call_anchor_before", "data-message-id": "agent_tool_call_anchor_before" },
+    "anchor before output",
+  );
+  const targetNode = new Element(
+    { "data-history-row-id": "user_1700000000000_ab12cd_3", "data-message-id": "user_1700000000000_ab12cd_3" },
+    "rewritten rendered decoration",
+  );
+  const afterNode = new Element(
+    { "data-history-row-id": "agent_tool_call_anchor_after", "data-message-id": "agent_tool_call_anchor_after" },
+    "anchor after output",
+  );
+  root.add(beforeNode, targetNode, afterNode);
+  let clock = 0;
+  const found = await scrollToMessageInChat(target, rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => { clock += 250; },
+  });
+  expect(found).toBe(true);
+  expect(targetNode.scrolled).toBe(true);
+  expect(beforeNode.scrolled).toBe(false);
+  expect(afterNode.scrolled).toBe(false);
+});
+
+test("positional triangulation refuses an ambiguous offset with an extra unidentified row", async () => {
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 2000;
+  root.clientHeight = 500;
+  root.scrollTop = 0;
+  const doc = new Element().add(root);
+  const toolBefore: Row = {
+    ...row("display_before", "tool"),
+    tool_call_id: "call_anchor_before",
+    timeline_index: 0,
+    summary_line: "anchor before",
+  };
+  const target: Row = {
+    ...row("msg:user:1700000000000:aabbccdd", "user"),
+    timeline_index: 1,
+    summary_line: "the original prompt text",
+    message_text: "the original prompt text",
+  };
+  const toolAfter: Row = {
+    ...row("display_after", "tool"),
+    tool_call_id: "call_anchor_after",
+    timeline_index: 2,
+    summary_line: "anchor after",
+  };
+  const rows = [toolBefore, target, toolAfter];
+  const beforeNode = new Element(
+    { "data-history-row-id": "agent_tool_call_anchor_before", "data-message-id": "agent_tool_call_anchor_before" },
+    "anchor before output",
+  );
+  const targetNode = new Element(
+    { "data-history-row-id": "user_1700000000000_ab12cd_3", "data-message-id": "user_1700000000000_ab12cd_3" },
+    "rewritten rendered decoration",
+  );
+  // A second unidentified stream item at the same positional offset (e.g. a
+  // thought or collapsed-group artifact) makes the count ambiguous: 2 nodes
+  // for a 1-row gap, so no positional match is allowed.
+  const extraNode = new Element(
+    { "data-history-row-id": "user_1700000001000_xy99zz_4", "data-message-id": "user_1700000001000_xy99zz_4" },
+    "another rewritten decoration",
+  );
+  const afterNode = new Element(
+    { "data-history-row-id": "agent_tool_call_anchor_after", "data-message-id": "agent_tool_call_anchor_after" },
+    "anchor after output",
+  );
+  root.add(beforeNode, targetNode, extraNode, afterNode);
+  let clock = 0;
+  let notices = 0;
+  const found = await scrollToMessageInChat(target, rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => { clock += 250; },
+    onNotFound: () => { notices++; },
+  });
+  expect(found).toBe(false);
+  expect(notices).toBe(1);
+  expect(targetNode.scrolled).toBe(false);
+  expect(extraNode.scrolled).toBe(false);
+});
+
+test("fallback timeline row identity prefers clientMessageId over messageId (host stream id precedence)", async () => {
+  const { buildFallbackTimelineRows } = await import("./fallbackTimeline");
+  const rows = buildFallbackTimelineRows([{
+    seqStart: 7,
+    item: { type: "user_message", messageId: "server-mid", clientMessageId: "client-mid", text: "hello world" },
+  }]);
+  expect(rows).toHaveLength(1);
+  expect(rows[0].item_id).toBe("client-mid");
+  // Host order is clientMessageId || messageId || synthesized; item.id stays last.
+  const onlyServer = buildFallbackTimelineRows([{
+    seqStart: 8,
+    item: { type: "user_message", messageId: "server-mid", text: "hello world" },
+  }]);
+  expect(onlyServer[0].item_id).toBe("server-mid");
+  const onlyId = buildFallbackTimelineRows([{
+    seqStart: 9,
+    item: { type: "user_message", id: "item-id", text: "hello world" },
+  }]);
+  expect(onlyId[0].item_id).toBe("item-id");
+});
+
+test("a failed seek that closed the order gap leaves the scroll where it is; zero-progress failure still restores", async () => {
+  const build = () => {
+    const root = new Element({ "data-testid": "agent-chat-scroll" });
+    root.scrollHeight = 20000;
+    root.clientHeight = 500;
+    root.scrollTop = 6000;
+    const doc = new Element().add(root);
+    const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+      ...row(`prow_${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+      timeline_index: idx,
+      summary_line: `Progress row ${idx} unique long text`,
+      message_text: `Progress row ${idx} unique long text`,
+    }));
+    return { root, doc, rows };
+  };
+
+  // Progress variant: the window follows the scroll but the host never renders
+  // the target stream item, so the gap closes to zero without a match.
+  {
+    const { root, doc, rows } = build();
+    const target = rows[10];
+    const render = () => {
+      const first = Math.max(0, Math.floor(root.scrollTop / 100));
+      root.children = [];
+      for (let i = first; i <= Math.min(99, first + 4); i++) {
+        if (i === 10) continue;
+        root.add(new Element(
+          { "data-history-row-id": `prow_${i}`, "data-index": String(i - first) },
+          rows[i].summary_line,
+        ));
+      }
+    };
+    render();
+    let clock = 0;
+    let notices = 0;
+    const found = await scrollToMessageInChat(target, rows, {
+      document: doc,
+      now: () => clock,
+      noProgressTimeoutMs: 800,
+      afterLoad: async () => { clock += 100; render(); },
+      onNotFound: () => { notices++; },
+    });
+    expect(found).toBe(false);
+    expect(notices).toBe(1);
+    expect(root.scrollTop).toBeLessThan(6000);
+  }
+
+  // Zero-progress variant: the mounted window never changes, so the initial
+  // scroll position is restored exactly as before.
+  {
+    const { root, doc, rows } = build();
+    const target = rows[10];
+    for (let i = 60; i <= 64; i++) {
+      root.add(new Element(
+        { "data-history-row-id": `prow_${i}`, "data-index": String(i - 60) },
+        rows[i].summary_line,
+      ));
+    }
+    let clock = 0;
+    const found = await scrollToMessageInChat(target, rows, {
+      document: doc,
+      now: () => clock,
+      noProgressTimeoutMs: 800,
+      afterLoad: async () => { clock += 100; },
+    });
+    expect(found).toBe(false);
+    expect(root.scrollTop).toBe(6000);
+  }
+});
+
+test("a failed seek emits one structural diagnostic entry without message text", async () => {
+  const { clearClientPerf, recentClientPerf } = await import("./diagnostics");
+  clearClientPerf();
+  try {
+    const root = new Element({ "data-testid": "agent-chat-scroll" });
+    root.scrollHeight = 20000;
+    root.clientHeight = 500;
+    root.scrollTop = 6000;
+    const doc = new Element().add(root);
+    const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+      ...row(`drow_${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+      timeline_index: idx,
+      summary_line: `Diagnostic row ${idx} unique long text`,
+      message_text: `Diagnostic row ${idx} unique long text`,
+    }));
+    const target = rows[10];
+    for (let i = 60; i <= 64; i++) {
+      const node = new Element(
+        { "data-history-row-id": `drow_${i}`, "data-index": String(i - 60) },
+        rows[i].summary_line,
+      );
+      if (i % 2 === 0) node.add(new Element({ "data-testid": "user-message" }, rows[i].summary_line));
+      else node.add(new Element({ "data-testid": "assistant-message" }, rows[i].summary_line));
+      root.add(node);
+    }
+    // A stray role marker outside any ROW candidate must be counted separately.
+    root.add(new Element({ "data-testid": "user-message" }, "stray compositor artifact"));
+    let clock = 0;
+    const found = await scrollToMessageInChat(target, rows, {
+      document: doc,
+      now: () => clock,
+      noProgressTimeoutMs: 800,
+      afterLoad: async () => { clock += 100; },
+    });
+    expect(found).toBe(false);
+    const entries = recentClientPerf().filter((entry) => entry.op === "chatJump.seek");
+    expect(entries).toHaveLength(1);
+    const seek = entries[0].seek;
+    expect(seek).toBeDefined();
+    expect(typeof seek?.row_candidates).toBe("number");
+    expect(typeof seek?.with_history_row_id).toBe("number");
+    expect(typeof seek?.with_message_id).toBe("number");
+    expect(typeof seek?.needle_outside_rows).toBe("boolean");
+    expect(typeof seek?.user_message_inside).toBe("number");
+    expect(typeof seek?.user_message_outside).toBe("number");
+    expect(typeof seek?.assistant_message_inside).toBe("number");
+    expect(typeof seek?.assistant_message_outside).toBe("number");
+    expect(seek?.user_message_inside).toBeGreaterThanOrEqual(2);
+    expect(seek?.user_message_outside).toBe(1);
+    expect(seek?.target_kind).toBe("user");
+    expect(seek?.target_order).toBe(10);
+    expect(seek?.mounted_min_order).toBe(60);
+    expect(seek?.mounted_max_order).toBe(64);
+    expect(seek?.cutoff).toBe("no_progress");
+    expect(entries[0].ok).toBe(false);
+    // Structural facts only: no message text or needle content may leak.
+    expect(JSON.stringify(entries[0])).not.toContain("Diagnostic row");
+    expect(JSON.stringify(entries[0])).not.toContain("unique long text");
+  } finally {
+    clearClientPerf();
+  }
+});
+
+test("positional edge rule finds the first user message at the older timeline edge, but never away from it", async () => {
+  const build = (scrollTop: number) => {
+    const root = new Element({ "data-testid": "agent-chat-scroll" });
+    root.scrollHeight = 6000;
+    root.clientHeight = 500;
+    root.scrollTop = scrollTop;
+    const doc = new Element().add(root);
+    // `:initial-message` carries no messageId/clientMessageId, so the host id is
+    // an unguessable positional synthesis; tool rows anchor the window by stable ids.
+    const target: Row = {
+      ...row("msg:user:1700000000000:initial00", "user"),
+      timeline_index: 0,
+      summary_line: "first session prompt text",
+      message_text: "first session prompt text",
+    };
+    const toolA: Row = { ...row("display_ta", "tool"), tool_call_id: "call_edge_a", timeline_index: 1, summary_line: "edge tool a" };
+    const toolB: Row = { ...row("display_tb", "tool"), tool_call_id: "call_edge_b", timeline_index: 2, summary_line: "edge tool b" };
+    const rows = [target, toolA, toolB];
+    const targetNode = new Element(
+      { "data-history-row-id": "user_1700000000000_deadbeef_3", "data-message-id": "user_1700000000000_deadbeef_3" },
+      "rendered host decoration",
+    );
+    const nodeA = new Element(
+      { "data-history-row-id": "agent_tool_call_edge_a", "data-message-id": "agent_tool_call_edge_a" },
+      "edge tool a output",
+    );
+    const nodeB = new Element(
+      { "data-history-row-id": "agent_tool_call_edge_b", "data-message-id": "agent_tool_call_edge_b" },
+      "edge tool b output",
+    );
+    root.add(targetNode, nodeA, nodeB);
+    return { root, doc, rows, target, targetNode };
+  };
+
+  // At the older edge (scrollTop <= 2, no spinner) the first mounted node is the
+  // first stream item, so the edge cardinality rule may accept positionally.
+  {
+    const f = build(0);
+    let clock = 0;
+    const found = await scrollToMessageInChat(f.target, f.rows, {
+      document: f.doc,
+      now: () => clock,
+      afterLoad: async () => { clock += 250; },
+    });
+    expect(found).toBe(true);
+    expect(f.targetNode.scrolled).toBe(true);
+  }
+
+  // Away from the edge the same window is positional-inadmissible: the run of
+  // unidentified nodes touches the sequence start without proof that it is the
+  // timeline start, so the seek must not jump. The scroll position is frozen so
+  // the window can never drift into the older-edge state mid-seek: any jump here
+  // could only come from positional evidence accepted without edge proof.
+  {
+    const f = build(2500);
+    f.root.scrollTo = () => {};
+    let clock = 0;
+    let notices = 0;
+    const found = await scrollToMessageInChat(f.target, f.rows, {
+      document: f.doc,
+      now: () => clock,
+      noProgressTimeoutMs: 750,
+      afterLoad: async () => { clock += 250; },
+      onNotFound: () => { notices++; },
+    });
+    expect(found).toBe(false);
+    expect(notices).toBe(1);
+    expect(f.targetNode.scrolled).toBe(false);
+  }
+});

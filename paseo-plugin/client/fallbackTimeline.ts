@@ -9,10 +9,14 @@ function entryTimelineIndex(entry: any): number | undefined {
 }
 
 function resolveRawMessageId(item: Record<string, any>): string | null {
-  if (typeof item.messageId === "string" && item.messageId.length > 0) return item.messageId;
+  // Host stream id precedence is clientMessageId || messageId || synthesized:
+  // the chat DOM keys data-history-row-id/data-message-id by that same id, so
+  // the outline row identity must resolve in the same order or identity
+  // matching never fires for rows that carry both ids.
   if (typeof item.clientMessageId === "string" && item.clientMessageId.length > 0) {
     return item.clientMessageId;
   }
+  if (typeof item.messageId === "string" && item.messageId.length > 0) return item.messageId;
   if (typeof item.id === "string" && item.id.length > 0) return item.id;
   return null;
 }

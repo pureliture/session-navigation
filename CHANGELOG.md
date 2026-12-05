@@ -2,6 +2,25 @@
 
 ## Unreleased — manage-context rename (OMP/Hermes)
 
+- Paseo Outline의 chat jump 매칭을 위치 기반 삼각측량으로 재설계했다. 가상화된
+  창 안에서 identity/강한 text로 식별된 anchor row들의 DOM 순서를 세어 target
+  row의 예상 위치를 계산하며, 모호성을 배제하는 보수적 수용 규칙(bracketed run의
+  정확한 cardinality, timeline edge에서만 신뢰하는 edge run, 다른 row 소유
+  위치 거부)을 모두 통과할 때만 text needle보다 우선 적용한다. 호스트가
+  mount 상태로 synthesized id를 부여해 identity 매칭이 원천적으로 불가능한
+  첫 user 메시지(`:initial-message`)도 older timeline edge에서 찾을 수 있다.
+- fallback timeline의 message id 해석을 호스트 stream id 우선순위와 동일하게
+  `clientMessageId` → `messageId` 순으로 정렬했다. 두 id를 모두 가진 row에서
+  outline row identity와 chat DOM의 `data-history-row-id`/`data-message-id`가
+  어긋나 identity 매칭이 성립하지 않던 문제를 수정한다.
+- jump 탐색 실패 시 구조적 진단 항목을 client perf ring에 기록한다. target
+  kind/order, row candidate 수, identity attribute 보유 수, role marker의
+  row 내외 분포, mounted order 범위, best gap, cutoff 사유만 담고 message
+  text/needle/id 값은 절대 포함하지 않는다.
+- jump UX를 개선했다. 탐색 중 notice 영역에 "Jumping…" 진행 표시를 보여주고,
+  실패 시 target까지의 order gap이 한 번이라도 줄었다면 사용자를 target에 더
+  가까운 위치에 남기고 초기 스크롤 복원을 생략한다(측정 가능한 진행이 전혀
+  없을 때만 복원). 새 jump이 진행 표시를 덮어쓰는 race도 막는다.
 - Paseo Outline의 오래된 row로 jump하는 동안 streaming tail의 DOM 변화를 진행으로
   오인하지 않도록 `scrollToMessageInChat`을 수정했다. target order를 아는 경우
   진행은 target까지의 order gap 감소와 관찰된 older-history pagination으로만

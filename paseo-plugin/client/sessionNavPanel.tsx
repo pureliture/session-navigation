@@ -172,6 +172,7 @@ export function SessionNavPanel({
   const [dbErrorOpen, setDbErrorOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const jumpSeqRef = useRef(0);
   const prevFollowInitKeyRef = useRef(`${params.agentId}\0${effectiveFollowVisible}\0${canFollowLive}`);
   useEffect(() => {
     const nextInitKey = `${params.agentId}\0${effectiveFollowVisible}\0${canFollowLive}`;
@@ -1704,11 +1705,18 @@ export function SessionNavPanel({
     if (!hasDocument) {
       return;
     }
+    const jumpSeq = ++jumpSeqRef.current;
     void scrollToMessageInChat(row, rawRows, {
       accentColor: theme.colors.accent,
       isDark,
-      onStart: () => setNotice((current) => current === "Not loaded in chat" ? null : current),
+      onStart: () => setNotice("Jumping…"),
       onNotFound: () => setNotice("Not loaded in chat"),
+    }).finally(() => {
+      // Completion (found, failed, or cancelled) ends the progress indication;
+      // a failure replaces it with "Not loaded in chat" via onNotFound first.
+      // A superseded jump must not clear the newer jump's progress notice.
+      if (jumpSeq !== jumpSeqRef.current) return;
+      setNotice((current) => current === "Jumping…" ? null : current);
     });
   };
 

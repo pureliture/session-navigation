@@ -1,3 +1,22 @@
+// Structural facts captured when a chat jump seek fails. Counts, orders and
+// booleans only: never message text, needle content, or identity values.
+export interface ClientSeekDiag {
+  target_kind?: string;
+  target_order?: number;
+  row_candidates?: number;
+  with_history_row_id?: number;
+  with_message_id?: number;
+  needle_outside_rows?: boolean;
+  user_message_inside?: number;
+  user_message_outside?: number;
+  assistant_message_inside?: number;
+  assistant_message_outside?: number;
+  mounted_min_order?: number;
+  mounted_max_order?: number;
+  best_gap?: number;
+  cutoff?: string;
+}
+
 export interface ClientPerfDiagInput {
   op: string;
   duration_ms: number;
@@ -13,6 +32,7 @@ export interface ClientPerfDiagInput {
   cache_hit?: boolean;
   virtualized?: boolean;
   slow_threshold_ms?: number;
+  seek?: ClientSeekDiag;
 }
 
 export interface ClientPerfDiagEntry {
@@ -30,6 +50,7 @@ export interface ClientPerfDiagEntry {
   candidate_count?: number;
   cache_hit?: boolean;
   virtualized?: boolean;
+  seek?: ClientSeekDiag;
 }
 
 export const MAX_CLIENT_PERF_DIAG_ENTRIES = 128;
@@ -125,6 +146,36 @@ export function recordClientPerf(input: ClientPerfDiagInput): ClientPerfDiagEntr
   if (candidateCount !== undefined) entry.candidate_count = candidateCount;
   if (typeof input.cache_hit === "boolean") entry.cache_hit = input.cache_hit;
   if (typeof input.virtualized === "boolean") entry.virtualized = input.virtualized;
+  if (input.seek && typeof input.seek === "object") {
+    const seek: ClientSeekDiag = {};
+    const numericKeys = [
+      "target_order",
+      "row_candidates",
+      "with_history_row_id",
+      "with_message_id",
+      "user_message_inside",
+      "user_message_outside",
+      "assistant_message_inside",
+      "assistant_message_outside",
+      "mounted_min_order",
+      "mounted_max_order",
+      "best_gap",
+    ] as const;
+    for (const key of numericKeys) {
+      const value = finiteNonNeg(input.seek[key]);
+      if (value !== undefined) seek[key] = value;
+    }
+    if (typeof input.seek.needle_outside_rows === "boolean") {
+      seek.needle_outside_rows = input.seek.needle_outside_rows;
+    }
+    for (const key of ["target_kind", "cutoff"] as const) {
+      const value = input.seek[key];
+      if (typeof value === "string" && SAFE_CODE_RE.test(value.trim())) {
+        seek[key] = value.trim().toLowerCase();
+      }
+    }
+    entry.seek = seek;
+  }
 
   ring.push(entry);
   if (ring.length > MAX_CLIENT_PERF_DIAG_ENTRIES) {
