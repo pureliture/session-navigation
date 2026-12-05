@@ -873,7 +873,46 @@ const CHAT_NAVIGATION_CANCEL_KEYS = new Set(["PageUp", "PageDown", "ArrowUp", "A
 
 let navigationVersion = 0;
 
+type NavigationCancellation = {
+  cancelled: boolean;
+  promise: Promise<void>;
+  cancel: () => void;
+};
+
+function createNavigationCancellation(): NavigationCancellation {
+  let resolveCancel!: () => void;
+  const promise = new Promise<void>((resolve) => { resolveCancel = resolve; });
+  const cancellation: NavigationCancellation = {
+    cancelled: false,
+    promise,
+    cancel: () => {
+      if (cancellation.cancelled) return;
+      cancellation.cancelled = true;
+      resolveCancel();
+    },
+  };
+  return cancellation;
+}
+
+let activeNavigationCancellation: NavigationCancellation | null = null;
+
+async function navigationDelay(
+  wait: () => Promise<void>,
+  cancellation?: NavigationCancellation,
+): Promise<boolean> {
+  if (cancellation?.cancelled) return false;
+  if (!cancellation) {
+    await wait();
+    return true;
+  }
+  return await Promise.race([
+    wait().then(() => true),
+    cancellation.promise.then(() => false),
+  ]);
+}
+
 export function cancelChatNavigation(): void {
+  activeNavigationCancellation?.cancel();
   navigationVersion++;
   clearChatHighlight();
 }
@@ -904,6 +943,7 @@ type NavigationOptions = {
   turnExpanded?: boolean;
   accentColor?: string;
   isDark?: boolean;
+  cancellation?: NavigationCancellation;
 };
 
 function chatScroller(root: any): any {
@@ -1222,6 +1262,9 @@ export async function scrollToMessageInChat(
   rows: Row[],
   options: NavigationOptions = {},
 ): Promise<boolean> {
+  activeNavigationCancellation?.cancel();
+  const cancellation = createNavigationCancellation();
+  activeNavigationCancellation = cancellation;
   const version = ++navigationVersion;
   let found = false;
   const restoreRef: { fn?: () => void } = {};
@@ -1230,10 +1273,12 @@ export async function scrollToMessageInChat(
     deepSeek: false,
     paginationObserved: false,
   };
+  let navigationPromise: Promise<boolean> | undefined;
   try {
     options.onStart?.();
+    navigationPromise = navigate(row, rows, version, { ...options, cancellation }, restoreRef, failure);
     found = await withTimeout(
-      navigate(row, rows, version, options, restoreRef, failure),
+      navigationPromise,
       options.timeoutMs ?? CHAT_NAVIGATION_TIMEOUT_MS,
     );
     return found;
@@ -1243,6 +1288,15 @@ export async function scrollToMessageInChat(
     }
     return false;
   } finally {
+    cancellation.cancel();
+    // Do not consider timeout/cancellation complete until the underlying
+    // navigation has observed the cancellation and run its listener cleanup.
+    // The cancellation races below make this settlement bounded even when the
+    // host-supplied load/expand callback never resolves.
+    if (navigationPromise) {
+      try { await navigationPromise; } catch { /* The outer race already owns error reporting. */ }
+    }
+    if (activeNavigationCancellation === cancellation) activeNavigationCancellation = null;
     if (!found && version === navigationVersion) {
       restoreRef.fn?.();
       navigationVersion++;
@@ -1284,7 +1338,10 @@ async function navigate(
       const tab = focusedSessionTab(doc);
       if (tab?.kind === "agent" && tab.agentId === options.openAgent.agentId &&
         (Array.from(doc?.querySelectorAll?.('[data-testid="agent-chat-scroll"]') ?? []) as any[]).some(visible)) break;
-      await (options.afterLoad ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 100))))();
+      if (!(await navigationDelay(
+        options.afterLoad ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 100))),
+        options.cancellation,
+      ))) return false;
     }
   }
   const root = pickChatRoot(doc, rows.length > 0 ? rows : [row], row, options.visibleOnly);
@@ -1332,11 +1389,14 @@ async function navigate(
           typeof currentScroller?.scrollTop === "number" &&
           currentScroller.scrollTop !== initialScrollTop
         ) {
+          const deltaY = initialScrollTop < currentScroller.scrollTop ? -1 : 1;
+          emitScroll(currentScroller, doc, "wheel", deltaY);
           if (typeof currentScroller.scrollTo === "function") {
             currentScroller.scrollTo({ top: initialScrollTop, behavior: "instant" });
           } else {
             currentScroller.scrollTop = initialScrollTop;
           }
+          emitScroll(currentScroller, doc, "scroll", deltaY);
         }
       }
     };
@@ -1698,7 +1758,7 @@ async function navigate(
         failureCutoff = paginationCutoffActive ? "pagination_stall" : "no_progress";
         break;
       }
-      await wait();
+      if (!(await navigationDelay(wait, options.cancellation))) return false;
     }
     if (version === navigationVersion && failureCutoff !== null) {
       if (failure) {
@@ -1885,7 +1945,7 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
           try { button.click(); } catch { return highlightAndScroll(summary, hlOpts); }
           const wait = options.afterExpand ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
           for (let attempt = 0; attempt < 4; attempt++) {
-            await wait();
+            if (!(await navigationDelay(wait, options.cancellation))) return false;
             if (version !== navigationVersion) return false;
             if (!turnCollapsed(root, turn)) break;
           }
@@ -1991,7 +2051,7 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
         try { button.click(); } catch { return highlightAndScroll(summary, groupHlOpts); }
         const wait = options.afterExpand ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
         for (let attempt = 0; attempt < 4; attempt++) {
-          await wait();
+          if (!(await navigationDelay(wait, options.cancellation))) return false;
           if (version !== navigationVersion) return false;
           if (!turnCollapsed(root, turn)) break;
         }
@@ -2030,7 +2090,7 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
   }
   const afterExpand = options.afterExpand ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
   for (let attempt = 0; attempt < (collapsed ? 4 : 1); attempt++) {
-    if (collapsed) await afterExpand();
+    if (collapsed && !(await navigationDelay(afterExpand, options.cancellation))) return false;
     if (version !== navigationVersion) return false;
     const target = findIdentity(root, row);
     if (target && !target.querySelector?.(GROUP)) {

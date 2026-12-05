@@ -218,14 +218,57 @@ test("history errors and unexpected DOM errors report failure once", async () =>
   }
 });
 
-test("overall timeout covers a stalled load callback", async () => {
+test("overall timeout covers a stalled load callback and still cleans listeners", async () => {
   const f = fixture();
   let notices = 0;
-  expect(await scrollToMessageInChat(row("absent", "user"), f.rows, {
+  const pending = scrollToMessageInChat(row("absent", "user"), f.rows, {
     document: f.doc, timeoutMs: 5, afterLoad: () => new Promise(() => {}),
     onNotFound: () => { notices++; },
-  })).toBe(false);
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(f.root.listenerCount()).toBeGreaterThan(0);
+  expect(f.doc.listenerCount()).toBeGreaterThan(0);
+  expect(await pending).toBe(false);
   expect(notices).toBe(1);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(f.root.listenerCount()).toBe(0);
+  expect(f.doc.listenerCount()).toBe(0);
+  expect(f.root.listenerRemovals).toBe(f.root.listenerAdds);
+  expect(f.doc.listenerRemovals).toBe(f.doc.listenerAdds);
+});
+
+test("overall timeout covers a stalled expansion callback and still cleans listeners", async () => {
+  const f = fixture();
+  const pending = scrollToMessageInChat(f.first, f.rows, {
+    document: f.doc,
+    timeoutMs: 5,
+    afterExpand: () => new Promise(() => {}),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(f.clicks()).toBe(1);
+  expect(f.root.listenerCount()).toBeGreaterThan(0);
+  expect(await pending).toBe(false);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(f.root.listenerCount()).toBe(0);
+  expect(f.doc.listenerCount()).toBe(0);
+  expect(f.root.listenerRemovals).toBe(f.root.listenerAdds);
+  expect(f.doc.listenerRemovals).toBe(f.doc.listenerAdds);
+});
+
+test("explicit cancellation unblocks a permanently stalled load callback", async () => {
+  const f = fixture();
+  const pending = scrollToMessageInChat(row("absent", "user"), f.rows, {
+    document: f.doc, afterLoad: () => new Promise(() => {}),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(f.root.listenerCount()).toBeGreaterThan(0);
+  cancelChatNavigation();
+  expect(await pending).toBe(false);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(f.root.listenerCount()).toBe(0);
+  expect(f.doc.listenerCount()).toBe(0);
+  expect(f.root.listenerRemovals).toBe(f.root.listenerAdds);
+  expect(f.doc.listenerRemovals).toBe(f.doc.listenerAdds);
 });
 
 test("a superseded history request cannot overwrite a later successful navigation", async () => {
@@ -1373,6 +1416,15 @@ test("Scenario 1 (A-1 & A-3): 0ms immediate jump to overscan row without getHist
   root.scrollTop = 18_240;
   (root as any).getBoundingClientRect = () => ({ top: 500, bottom: 1000 });
   const doc = new Element().add(root);
+  class FakeNavigationEvent {
+    type: string;
+    deltaY?: number;
+    constructor(type: string, init?: { deltaY?: number }) {
+      this.type = type;
+      this.deltaY = init?.deltaY;
+    }
+  }
+  (doc as any).defaultView = { WheelEvent: FakeNavigationEvent, Event: FakeNavigationEvent };
 
   const rows: Row[] = Array.from({ length: 1850 }, (_, idx) => ({
     ...row(`msg-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
@@ -1415,6 +1467,8 @@ test("Scenario 1 (A-1 & A-3): 0ms immediate jump to overscan row without getHist
     summary_line: "Archived prompt 5",
     message_text: "Archived prompt 5",
   };
+  const wheelDeltas: Array<number | undefined> = [];
+  root.addEventListener("wheel", (event) => { wheelDeltas.push(event?.deltaY); });
   const foundMissing = await scrollToMessageInChat(missingTarget, [missingTarget, ...rows], {
     document: doc,
     now: () => clock,
@@ -1429,6 +1483,9 @@ test("Scenario 1 (A-1 & A-3): 0ms immediate jump to overscan row without getHist
   expect(notFound).toBe(1);
   expect(clock).toBeLessThan(10_000);
   expect(root.scrollTop).toBe(18_240);
+  // Restoration moves downward back to the original position, so it must first
+  // dispatch downward wheel intent just like writeScrollPosition does.
+  expect(wheelDeltas[wheelDeltas.length - 1]).toBeGreaterThan(0);
 });
 
 test("Scenario 2 (A-2): <paseo-system> message-id matches paseo-agent-message badge inside collapsed group and findTurn skips unmounted <paseo-system> for following Agent reply", async () => {
