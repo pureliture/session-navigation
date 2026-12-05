@@ -68,6 +68,9 @@ describe("fallbackTimeline", () => {
 
     const rows = buildFallbackTimelineRows(entries);
     expect(rows).toHaveLength(9);
+    // Rows remain visible in the outline when the host item has no stable id, but
+    // the fallback must not fabricate a jumpable identity for them.
+    expect(rows.slice(5).map((row) => row.item_id)).toEqual([null, null, null, null]);
 
     expect(rows[0]).toMatchObject({
       item_id: "m-user-1",

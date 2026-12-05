@@ -646,8 +646,8 @@ function findRowMessageNode(
   targetIdx: number,
   row: Row,
   mountedIndices?: number[],
-  edges?: { atOlderEdge: boolean; atNewerEdge: boolean },
 ): any {
+  if (rowIdentityIds(row).length === 0) return null;
   const needles = rowNeedles(row);
   if (needles.length === 0) return null;
   const targetIsToolLike = isToolLikeRow(row);
@@ -665,10 +665,7 @@ function findRowMessageNode(
     const mountedOrders = mountedIndices.map((idx) => rowOrder(rows, idx));
     const minOrder = Math.min(...mountedOrders);
     const maxOrder = Math.max(...mountedOrders);
-    if (
-      (targetOrder < minOrder - 3 && !edges?.atOlderEdge) ||
-      (targetOrder > maxOrder + 3 && !edges?.atNewerEdge)
-    ) {
+    if (targetOrder < minOrder - 3 || targetOrder > maxOrder + 3) {
       return null;
     }
   }
@@ -947,10 +944,6 @@ const HOST_HISTORY_START_THRESHOLD_PX = 96;
 type MountedRowScan = {
   indices: number[];
   virtual: any[];
-  // Per scanned node: the single outline row it is anchored to, or null when the
-  // node was scanned but stays unidentified (no unique id/strong-text match, or
-  // an ambiguous multi-row id match). Presence of the key means "scanned".
-  assignments: Map<any, number | null>;
 };
 
 // Identify the outline rows a single mounted node anchors to. Identity attributes
@@ -1015,18 +1008,10 @@ function scanMountedRowNode(node: any, rows: Row[]): { idRows: number[]; textRow
   return { idRows, textRow: matched.length === 1 ? matched[0] : null };
 }
 
-function scanAssignment(scan: { idRows: number[]; textRow: number | null }): number | null {
-  if (scan.idRows.length === 1) return scan.idRows[0];
-  if (scan.idRows.length === 0) return scan.textRow;
-  // Several distinct rows claim this node: ambiguous, never a positional anchor.
-  return null;
-}
-
 function mountedRowIndices(root: any, rows: Row[]): MountedRowScan {
   const virtual = Array.from(root.querySelectorAll("[data-history-row-id][data-index]")) as any[];
   const nodes = virtual.length ? virtual : (Array.from(root.querySelectorAll(ROW)) as any[]);
   const collected = new Set<number>();
-  const assignments = new Map<any, number | null>();
 
   const collectStandaloneIdMatch = (value: string): void => {
     let hit = -1;
@@ -1045,7 +1030,6 @@ function mountedRowIndices(root: any, rows: Row[]): MountedRowScan {
     const scan = scanMountedRowNode(node, rows);
     for (const rowIdx of scan.idRows) collected.add(rowIdx);
     if (scan.textRow !== null) collected.add(scan.textRow);
-    assignments.set(node, scanAssignment(scan));
   }
 
   if (virtual.length === 0 && typeof root.querySelectorAll === "function") {
@@ -1055,166 +1039,9 @@ function mountedRowIndices(root: any, rows: Row[]): MountedRowScan {
     }
   }
 
-  return { indices: [...collected], virtual, assignments };
+  return { indices: [...collected], virtual };
 }
 
-function rowNodeParent(node: any): any {
-  return node?.parent ?? node?.parentElement ?? node?.parentNode ?? null;
-}
-
-// Outermost ROW nodes in document order. Rendered chats nest ROW elements
-// (beautiful-chat wraps an inner data-history-row-id node in an outer
-// data-message-id node for one logical row); counting both would double-count
-// a single stream item, so only the outermost shell of each logical row is a
-// positional unit.
-function outermostRowNodes(root: any): any[] {
-  const all = Array.from(root.querySelectorAll(ROW)) as any[];
-  return all.filter((node) => {
-    let parent = rowNodeParent(node);
-    while (parent && parent !== root) {
-      if (typeof parent.matches === "function" && parent.matches(ROW)) return false;
-      parent = rowNodeParent(parent);
-    }
-    return true;
-  });
-}
-
-// Positional triangulation.
-//
-// Identity matching is impossible by construction for rows whose host stream id
-// is synthesized from mount state (e.g. the first user message `:initial-message`
-// renders as `user_<ts>_<hash>_<streamlen>`), and text needles fail whenever the
-// rendered text diverges from the outline text. When the target's order lies
-// inside the mounted window, its node must be among the mounted ROW nodes, so we
-// instead count nodes in DOM order from the nearest identified anchor.
-//
-// Acceptance rules (deliberately conservative; any failure rejects the match):
-//  1. At least one anchor: a sequence node assigned to exactly one outline row by
-//     the same unique-identity/strong-text machinery that builds mountedRowIndices.
-//  2. Window coverage: the target order must satisfy the same ±3 slack / edge
-//     gate navigateLoaded already applies — outside the spanned orders positional
-//     evidence is meaningless because the target may not be mounted at all.
-//  3. The candidate sits at `anchorPosition + (targetIdx - anchorRowIdx)`. If that
-//     node is itself assigned to the target row, the match is accepted directly
-//     (the position independently confirms the identity/text assignment). If it
-//     is assigned to a DIFFERENT row, the position is owned and the match dies.
-//  4. Otherwise the candidate must be unidentified AND the cardinality must be
-//     exact, because rows and host nodes are not guaranteed 1:1 (tool groups
-//     collapse several rows into one stream item, thoughts add extra items):
-//     - bracketed run: the maximal run of consecutive unidentified nodes around
-//       the candidate is bounded by two anchors, and the number of nodes in the
-//       run must equal the number of outline rows strictly between the anchor
-//       rows. Any surplus/deficit (collapsed groups, thoughts, segmented
-//       messages) breaks equality and the match is rejected as ambiguous.
-//     - timeline-edge run: the run touches the first sequence node with no lower
-//       anchor. It is only usable when the host cannot page older history
-//       (atOlderEdge), because only then is the first mounted node the first
-//       timeline item; the node count before the upper anchor must equal the
-//       number of outline rows before the upper anchor row. The newer edge is
-//       symmetric.
-//  5. The candidate must pass the existing eligibility gates (thought/tool
-//     filtering, role markers, not owned by another row's identity).
-// When every rule holds the positional evidence is unambiguous and the match is
-// preferred even over text-needle matches: a needle can false-positive on quoted
-// or duplicated text, while exact-count bracketing cannot fire on the wrong node
-// without the counts themselves lining up.
-function findPositionalRowNode(
-  root: any,
-  rows: Row[],
-  targetIdx: number,
-  row: Row,
-  scan: MountedRowScan,
-  edges?: { atOlderEdge: boolean; atNewerEdge: boolean },
-): any {
-  if (targetIdx < 0 || rows.length === 0) return null;
-  const targetOrder = rowOrder(rows, targetIdx);
-  const seq = outermostRowNodes(root);
-  if (seq.length === 0) return null;
-
-  const assignmentFor = (node: any): number | null => {
-    let result: number | null = null;
-    let conflict = false;
-    const consider = (value: number | null | undefined): void => {
-      if (value === null || value === undefined) return;
-      if (result === null) result = value;
-      else if (result !== value) conflict = true;
-    };
-    if (scan.assignments.has(node)) {
-      consider(scan.assignments.get(node));
-    } else {
-      consider(scanAssignment(scanMountedRowNode(node, rows)));
-    }
-    // Nested inner ROW shells can carry the identity the outer shell lacks
-    // (beautiful-chat nesting); fold descendant assignments into the logical row.
-    if (typeof node.querySelectorAll === "function") {
-      for (const desc of Array.from(node.querySelectorAll(ROW)) as any[]) {
-        if (scan.assignments.has(desc)) consider(scan.assignments.get(desc));
-        else consider(scanAssignment(scanMountedRowNode(desc, rows)));
-      }
-    }
-    return conflict ? null : result;
-  };
-
-  const assigned: (number | null)[] = seq.map((node) => assignmentFor(node));
-  const anchors: { p: number; rowIdx: number; order: number }[] = [];
-  assigned.forEach((rowIdx, p) => {
-    if (typeof rowIdx === "number" && rowIdx >= 0 && rowIdx < rows.length) {
-      anchors.push({ p, rowIdx, order: rowOrder(rows, rowIdx) });
-    }
-  });
-  if (anchors.length === 0) return null;
-  const orders = anchors.map((anchor) => anchor.order);
-  const minOrder = Math.min(...orders);
-  const maxOrder = Math.max(...orders);
-  if (
-    (targetOrder < minOrder - 3 && !edges?.atOlderEdge) ||
-    (targetOrder > maxOrder + 3 && !edges?.atNewerEdge)
-  ) {
-    return null;
-  }
-
-  let nearest = anchors[0];
-  for (const anchor of anchors) {
-    const distance = Math.abs(anchor.rowIdx - targetIdx);
-    const best = Math.abs(nearest.rowIdx - targetIdx);
-    if (distance < best || (distance === best && anchor.rowIdx < nearest.rowIdx)) {
-      nearest = anchor;
-    }
-  }
-  const offset = targetIdx - nearest.rowIdx;
-  const position = nearest.p + offset;
-  if (position < 0 || position >= seq.length) return null;
-  const candidate = seq[position];
-  const candidateRow = assigned[position];
-  if (candidateRow !== null && candidateRow !== targetIdx) return null;
-
-  if (candidateRow !== targetIdx) {
-    // Unidentified candidate: require exact cardinality (rule 4).
-    let runStart = position;
-    while (runStart - 1 >= 0 && assigned[runStart - 1] === null) runStart--;
-    let runEnd = position;
-    while (runEnd + 1 < seq.length && assigned[runEnd + 1] === null) runEnd++;
-    const runLength = runEnd - runStart + 1;
-    const leftRow = runStart > 0 ? assigned[runStart - 1] : null;
-    const rightRow = runEnd < seq.length - 1 ? assigned[runEnd + 1] : null;
-    let cardinalityOk = false;
-    if (leftRow !== null && rightRow !== null) {
-      const rowGap = rightRow - leftRow - 1;
-      cardinalityOk = rowGap === runLength && targetIdx > leftRow && targetIdx < rightRow;
-    } else if (leftRow === null && rightRow !== null) {
-      // Timeline start edge: only trust the count when older pagination is
-      // exhausted, so the first mounted node really is the first stream item.
-      cardinalityOk = Boolean(edges?.atOlderEdge) && runLength === rightRow && targetIdx < rightRow;
-    } else if (leftRow !== null && rightRow === null) {
-      const rowsAfter = rows.length - 1 - leftRow;
-      cardinalityOk = Boolean(edges?.atNewerEdge) && runLength === rowsAfter && targetIdx > leftRow;
-    }
-    if (!cardinalityOk) return null;
-  }
-
-  if (!isEligibleMessageDomNode(candidate, row, rows, targetIdx)) return null;
-  return candidate;
-}
 
 function scrollPositionMetrics(scrollable: any, doc: any): {
   extent: number;
@@ -1244,22 +1071,6 @@ function scrollTravelCoordinate(scrollable: any, doc: any): number | null {
   if (typeof top !== "number") return null;
   const { inverted } = scrollPositionMetrics(scrollable, doc);
   return inverted ? -top : top;
-}
-
-function computeScrollEdges(
-  root: any,
-  scrollable: any,
-  doc: any,
-  virtual: any[],
-): { atOlderEdge: boolean; atNewerEdge: boolean } {
-  const { extent, position } = scrollPositionMetrics(scrollable, doc);
-  const virtualAtTop =
-    virtual.length === 0 || virtual.some((node) => node.getAttribute?.("data-index") === "0");
-  const spinnerActive = Boolean(root?.querySelector?.('[data-testid="load-older-history-spinner"]'));
-  return {
-    atOlderEdge: !spinnerActive && virtualAtTop && position <= 2,
-    atNewerEdge: extent <= 0 || position >= extent - 2,
-  };
 }
 
 function seekMountedWindow(
@@ -1548,22 +1359,12 @@ async function navigate(
     } else if (paseoSystemMessageId(row)) {
       if (await navigateLoaded(row, rows, root, version, options)) return true;
     } else {
-      const scan = mountedRowIndices(root, rows);
-      const { indices: mounted, virtual } = scan;
-      const edges = computeScrollEdges(root, initialScroller, doc, virtual);
+      const { indices: mounted } = mountedRowIndices(root, rows);
       if (
-        findRowMessageNode(root, rows, targetIdx, row, mounted, edges) ||
-        findPositionalRowNode(root, rows, targetIdx, row, scan, edges)
+        findRowMessageNode(root, rows, targetIdx, row, mounted) &&
+        (await navigateLoaded(row, rows, root, version, options))
       ) {
-        const mountedOrders = mounted.map((idx) => rowOrder(rows, idx));
-        const windowCoversTarget =
-          mountedOrders.length === 0 ||
-          targetIdx < 0 ||
-          (targetOrder >= Math.min(...mountedOrders) - 3 &&
-            targetOrder <= Math.max(...mountedOrders) + 3) ||
-          (edges.atOlderEdge && targetOrder < Math.min(...mountedOrders)) ||
-          (edges.atNewerEdge && targetOrder > Math.max(...mountedOrders));
-        if (windowCoversTarget && (await navigateLoaded(row, rows, root, version, options))) return true;
+        return true;
       }
     }
     const history = options.getHistory
@@ -1990,27 +1791,17 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
   const isToolTarget = row.kind === "tool" || Boolean(sysMsgId);
   if (!isToolTarget) {
     if (direct) return highlightAndScroll(direct, hlOpts);
-    const scan = mountedRowIndices(root, rows);
-    const { indices: mounted, virtual } = scan;
-    const scrollable = chatScroller(root);
-    const edges = computeScrollEdges(root, scrollable, doc, virtual);
+    const { indices: mounted } = mountedRowIndices(root, rows);
     const targetOrder = targetIdx >= 0 ? rowOrder(rows, targetIdx) : -1;
     const mountedOrders = mounted.map((idx) => rowOrder(rows, idx));
-    if (
+    const outsideMountedWindow =
       mountedOrders.length > 0 &&
       targetIdx >= 0 &&
-      ((targetOrder < Math.min(...mountedOrders) - 3 && !edges.atOlderEdge) ||
-        (targetOrder > Math.max(...mountedOrders) + 3 && !edges.atNewerEdge))
-    ) {
-      return false;
-    }
-    // Unambiguous positional evidence (exact-count bracketing between anchors)
-    // outranks text needles: needles false-positive on quoted/duplicated text,
-    // while synthesized-id rows (e.g. `:initial-message`) cannot needle-match at
-    // all. A positional hit is treated exactly like a needle hit from here on.
-    const positionalNode = findPositionalRowNode(root, rows, targetIdx, row, scan, edges);
-    if (positionalNode) return highlightAndScroll(positionalNode, hlOpts);
-    const matchedNode = findRowMessageNode(root, rows, targetIdx, row, mounted, edges);
+      (targetOrder < Math.min(...mountedOrders) - 3 ||
+        targetOrder > Math.max(...mountedOrders) + 3);
+    const matchedNode = outsideMountedWindow
+      ? null
+      : findRowMessageNode(root, rows, targetIdx, row, mounted);
     if (matchedNode) return highlightAndScroll(matchedNode, hlOpts);
     if ((row.kind === "assistant" || row.kind === "agent") && targetIdx >= 0 && !options.turnExpanded) {
       const turn = findTurn(root, rows, targetIdx, targetIdx + 1);
@@ -2148,11 +1939,9 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
   }
   if (!group) {
     if (sysMsgId) return highlightAndScroll(direct, groupHlOpts);
-    const { indices: mounted, virtual } = mountedRowIndices(root, rows);
-    const scrollable = chatScroller(root);
-    const edges = computeScrollEdges(root, scrollable, doc, virtual);
+    const { indices: mounted } = mountedRowIndices(root, rows);
     return highlightAndScroll(
-      direct ?? findRowMessageNode(root, rows, targetIdx, row, mounted, edges),
+      direct ?? findRowMessageNode(root, rows, targetIdx, row, mounted),
       groupHlOpts,
     );
   }

@@ -34,7 +34,7 @@ Install from a source checkout. This does not imply that a release is available 
 
 | Problem | How Session Navigation helps |
 | --- | --- |
-| Finding a message in a long session | Browse messages and tool results in an outline, preview them, and jump to items in the loaded chat range |
+| Finding a message in a long session | Browse messages and tool results in an outline, preview them, and jump to identifiable items in the loaded chat range |
 | Completed tool results occupy context in the next request | Hide or summarize supported results and inspect the estimated change |
 | Hidden details are needed again | Preview the original and replacement, then restore the original |
 
@@ -44,7 +44,7 @@ A synthetic Paseo session showing matching chat messages and tool groups beside 
 
 ![Session navigator outline beside the chat](docs/media/01-outline-hero.png)
 
-**Jump through the loaded conversation:** select an outline row to return to its message when the row is mounted or reachable in the currently loaded chat range. Deep older-history jumps are best-effort and time-limited; see the [jump-to-chat contract](#jump-to-chat-contract). [Watch MP4](docs/media/outline-jump.mp4).
+**Jump through the loaded conversation:** select an outline row with a usable ID/identity to return to its message when the row is mounted or reachable in the currently loaded chat range. Deep older-history jumps are best-effort and time-limited; see the [jump-to-chat contract](#jump-to-chat-contract). [Watch MP4](docs/media/outline-jump.mp4).
 
 https://github.com/user-attachments/assets/c62c89f8-5fa4-42bb-9558-c8e1d401f289
 
@@ -130,9 +130,9 @@ Choose **+ → Session navigation** in Explorer to follow the visible chat sessi
 
 Jump-to-chat is a best-effort enhancement, not a guaranteed navigation API. Paseo 0.15.3 exposes no public plugin API for revealing a timeline item, so the plugin uses undocumented renderer internals: virtualized DOM scanning plus synthetic scroll and wheel events. Any Paseo update can break that path.
 
-- **Expected to work:** outline browsing and read-only Preview, plus jumps to rows already mounted or reachable in the currently loaded/scrollable chat range. Those jumps are normally fast, though they remain host-dependent.
+- **Expected to work:** outline browsing and read-only Preview, plus jumps to rows that carry a usable ID/identity and are already mounted or reachable in the currently loaded/scrollable chat range. Those jumps are normally fast, though they remain host-dependent.
 - **Expected to be slow:** jumps that need older-history pagination in a long session. The host loads older pages one relay at a time, so deep targets can take tens of seconds or never arrive. The **Deep jump time limit** setting offers 5, 10, 20, or 30 seconds; the default is 10 seconds.
-- **Impossible today:** rows hidden inside Paseo collapsed turn-summaries when the host exposes no separate row identity or position anchor for them. The plugin cannot jump to a row the host does not represent as an addressable chat row.
+- **Impossible today:** rows without a usable ID/identity — for example a first user message rendered under a synthesized host id — cannot be jumped to even when they are already mounted. Rows hidden inside Paseo collapsed turn-summaries are likewise unreachable when the host exposes no separate row identity for them. The plugin cannot infer a row from DOM position because the host virtualizes slices and adds or collapses stream items.
 - **Fallback:** use the outline and Preview even when chat jump fails. Jump failure notices distinguish a stopped older-history load or deep-jump time limit from a target not found in the loaded range.
 
 The durable fix requires host support. See the draft upstream API proposal at `docs/proposals/paseo-chat-navigation-api.md`.

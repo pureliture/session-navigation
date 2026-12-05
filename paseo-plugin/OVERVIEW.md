@@ -48,15 +48,17 @@ Jump-to-chat is best-effort. Paseo 0.15.3 has no public plugin API for revealing
 timeline item, so the plugin uses undocumented renderer internals: virtualized DOM
 scanning plus synthetic scroll and wheel events. Any Paseo update can break that path.
 
-- Outline browsing, read-only Preview, and jumps to rows already mounted or reachable
-  in the currently loaded/scrollable chat range are the supported surface. Near jumps
-  are normally fast, though still host-dependent.
+- Outline browsing, read-only Preview, and jumps to rows with a usable ID/identity
+  that are already mounted or reachable in the currently loaded/scrollable chat range
+  are the supported surface. Near jumps are normally fast, though still host-dependent.
 - Jumps needing older-history pagination are structurally slow in long sessions: pages
   arrive one relay at a time and deep targets can take tens of seconds or never arrive.
   The **Deep jump time limit** setting offers 5, 10, 20, or 30 seconds
   (default: 10 seconds).
-- Rows hidden inside Paseo collapsed turn-summaries are unreachable when the host does
-  not expose a separate row identity or position anchor for them.
+- Rows without a usable ID/identity — for example a first user message rendered under
+  a synthesized host id — cannot be jumped to even when already mounted. Rows hidden
+  inside Paseo collapsed turn-summaries are likewise unreachable when the host does
+  not expose a separate row identity for them; DOM position is not a reliable substitute.
 - Failure notices distinguish a stopped older-history load or deep-jump time limit
   from a target not found in the loaded range. Preview is the dependable fallback.
 

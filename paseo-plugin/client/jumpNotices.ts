@@ -14,8 +14,9 @@ export const JUMP_FAILURE_LOADED_RANGE = "로드된 채팅 범위에서 찾지 �
 export const JUMP_FAILURE_GENERIC = "채팅에서 해당 항목을 찾지 못했습니다";
 
 const COLLAPSED_OR_STALLED_DETAIL =
-  "이전 기록 불러오기가 멈췄거나 항목이 접힌 요약 안에 있을 수 있습니다.";
-const COLLAPSED_DETAIL = "항목이 호스트의 접힌 요약 안에 있다면 jump로 찾을 수 없습니다.";
+  "이전 기록 불러오기가 멈췄거나, 항목이 접힌 요약 안에 있거나, jump 가능한 식별자가 없을 수 있습니다.";
+const COLLAPSED_DETAIL =
+  "식별자가 없는 행이나 호스트의 접힌 요약 안에 있는 항목은 jump로 찾을 수 없습니다.";
 
 export type JumpFailureNotice = {
   message: string;

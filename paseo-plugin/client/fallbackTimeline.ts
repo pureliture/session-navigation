@@ -21,7 +21,7 @@ function resolveRawMessageId(item: Record<string, any>): string | null {
   return null;
 }
 
-function buildToolCallFallbackRow(entry: any, item: Record<string, any>, index: number): Row {
+function buildToolCallFallbackRow(entry: any, item: Record<string, any>): Row {
   const detail =
     typeof item.detail === "object" && item.detail !== null
       ? (item.detail as Record<string, unknown>)
@@ -173,12 +173,12 @@ function buildToolCallFallbackRow(entry: any, item: Record<string, any>, index: 
       ? item.callId
       : typeof detail.call_id === "string"
         ? detail.call_id
-        : `tool-${entry?.seqStart ?? index}`;
+        : null;
 
   const timelineIndex = entryTimelineIndex(entry);
   return {
     item_id: callId,
-    tool_call_id: callId,
+    tool_call_id: callId ?? "",
     kind: "tool",
     tool_name: toolName,
     status: "visible",
@@ -196,7 +196,6 @@ function buildAgentEventFallbackRow(
   item: Record<string, any>,
   itemType: string,
   rawMsgId: string | null,
-  index: number,
 ): Row | null {
   const timelineIndex = entryTimelineIndex(entry);
   if (itemType === "todo") {
@@ -232,7 +231,7 @@ function buildAgentEventFallbackRow(
         ? `[Todo ${doneCount}/${todoItems.length}] ${itemLines[0] ?? ""}`.trim()
         : `[Todo] ${messageSummarySnippet(fullText)}`;
     return {
-      item_id: rawMsgId ?? `todo-${entry?.seqStart ?? index}`,
+      item_id: rawMsgId,
       tool_call_id: rawMsgId ?? "",
       kind: "agent",
       tool_name: "todo",
@@ -263,7 +262,7 @@ function buildAgentEventFallbackRow(
               ? detailObj.message
               : "Unknown error";
     return {
-      item_id: rawMsgId ?? `error-${entry?.seqStart ?? index}`,
+      item_id: rawMsgId,
       tool_call_id: rawMsgId ?? "",
       kind: "agent",
       tool_name: "error",
@@ -290,7 +289,7 @@ function buildAgentEventFallbackRow(
               ? item.reason
               : "Context compacted";
     return {
-      item_id: rawMsgId ?? `compaction-${entry?.seqStart ?? index}`,
+      item_id: rawMsgId,
       tool_call_id: rawMsgId ?? "",
       kind: "agent",
       tool_name: "compaction",
@@ -340,7 +339,7 @@ function buildAgentEventFallbackRow(
           ? `[Plugin] ${pluginTitle}`
           : `[Plugin] ${pluginBody || "event"}`;
     return {
-      item_id: rawMsgId ?? `plugin-${entry?.seqStart ?? index}`,
+      item_id: rawMsgId,
       tool_call_id: rawMsgId ?? "",
       kind: "agent",
       tool_name: "plugin",
@@ -372,7 +371,7 @@ export function buildFallbackTimelineRows(entries: readonly any[]): Row[] {
       const text = typeof item.text === "string" ? item.text : "";
       const timelineIndex = entryTimelineIndex(entry);
       result.push({
-        item_id: rawMsgId ?? `${isUser ? "user" : "ast"}-${entry?.seqStart ?? i}`,
+        item_id: rawMsgId,
         tool_call_id: rawMsgId ?? "",
         kind: isUser ? "user" : "assistant",
         tool_name: isUser ? "user" : "assistant",
@@ -391,9 +390,9 @@ export function buildFallbackTimelineRows(entries: readonly any[]): Row[] {
       itemType === "bash" ||
       itemType === "shell"
     ) {
-      result.push(buildToolCallFallbackRow(entry, item, i));
+      result.push(buildToolCallFallbackRow(entry, item));
     } else {
-      const eventRow = buildAgentEventFallbackRow(entry, item, itemType, rawMsgId, i);
+      const eventRow = buildAgentEventFallbackRow(entry, item, itemType, rawMsgId);
       if (eventRow) result.push(eventRow);
     }
   }

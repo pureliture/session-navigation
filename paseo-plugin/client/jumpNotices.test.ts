@@ -31,7 +31,7 @@ test("jump progress and failure copy distinguishes the deep-jump cap, pagination
     paginationObserved: true,
   })).toEqual({
     message: JUMP_FAILURE_PAGINATION_STALL,
-    detail: "이전 기록 불러오기가 멈췄거나 항목이 접힌 요약 안에 있을 수 있습니다.",
+    detail: "이전 기록 불러오기가 멈췄거나, 항목이 접힌 요약 안에 있거나, jump 가능한 식별자가 없을 수 있습니다.",
   });
 
   expect(jumpFailureNotice({
@@ -41,7 +41,7 @@ test("jump progress and failure copy distinguishes the deep-jump cap, pagination
     paginationObserved: false,
   })).toEqual({
     message: JUMP_FAILURE_LOADED_RANGE,
-    detail: "항목이 호스트의 접힌 요약 안에 있다면 jump로 찾을 수 없습니다.",
+    detail: "식별자가 없는 행이나 호스트의 접힌 요약 안에 있는 항목은 jump로 찾을 수 없습니다.",
   });
 
   expect(jumpFailureNotice({
