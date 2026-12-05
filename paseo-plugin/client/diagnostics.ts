@@ -19,6 +19,11 @@ export interface ClientSeekDiag {
   mounted_min_order?: number;
   mounted_max_order?: number;
   best_gap?: number;
+  scroll_position?: number;
+  scroll_extent?: number;
+  older_edge_reached?: boolean;
+  virtual_index_zero_mounted?: boolean;
+  pagination_slot_mounted?: boolean;
   older_requests?: number;
   pagination_pending?: boolean;
   pagination_observed?: boolean;
@@ -170,6 +175,8 @@ export function recordClientPerf(input: ClientPerfDiagInput): ClientPerfDiagEntr
       "mounted_min_order",
       "mounted_max_order",
       "best_gap",
+      "scroll_position",
+      "scroll_extent",
       "older_requests",
     ] as const;
     for (const key of numericKeys) {
@@ -178,6 +185,9 @@ export function recordClientPerf(input: ClientPerfDiagInput): ClientPerfDiagEntr
     }
     for (const key of [
       "needle_outside_rows",
+      "older_edge_reached",
+      "virtual_index_zero_mounted",
+      "pagination_slot_mounted",
       "pagination_pending",
       "pagination_observed",
       "spinner_mounted",

@@ -519,6 +519,132 @@ test("pages rearm only after leaving the start and returning with scroll and whe
   expect(clock).toBeGreaterThanOrEqual(12000);
 });
 
+test("loaded-window edge prods older pagination inside the host 96px threshold despite anchor settling", async () => {
+  class FakeEvent {
+    deltaY?: number;
+    constructor(public type: string, init?: { deltaY?: number }) { this.deltaY = init?.deltaY; }
+  }
+  const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+    ...row(`edge-row-${idx}`, "user"),
+    timeline_index: idx,
+    summary_line: `Edge row ${idx} unique long text`,
+    message_text: `Edge row ${idx} unique long text`,
+  }));
+  const target = rows[0];
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 2000;
+  root.clientHeight = 500;
+  root.scrollTop = 1500;
+  const doc = new Element().add(root);
+  (doc as any).defaultView = { Event: FakeEvent, WheelEvent: FakeEvent };
+  const slot = new Element({ "data-testid": "older-history-slot" });
+  const targetNode = new Element(
+    { "data-history-row-id": "edge-row-0" },
+    "Edge row 0 unique long text",
+  );
+  let prods = 0;
+  let firstProdAt = 0;
+  let clock = 0;
+  slot.scrollIntoView = () => {
+    if (prods === 0) firstProdAt = clock;
+    prods++;
+    root.scrollTop = 0;
+  };
+  const render = () => {
+    const firstLoaded = 80;
+    const first = Math.min(99, firstLoaded + Math.max(0, Math.floor(root.scrollTop / 100)));
+    root.children = [];
+    root.add(slot);
+    for (let i = first; i <= Math.min(99, first + 4); i++) {
+      root.add(new Element(
+        { "data-history-row-id": `edge-row-${i}`, "data-index": String(i - firstLoaded) },
+        `Edge row ${i} unique long text`,
+      ));
+    }
+  };
+  render();
+  const found = await scrollToMessageInChat(target, rows, {
+    document: doc,
+    now: () => clock,
+    noProgressTimeoutMs: 1200,
+    afterLoad: async () => {
+      clock += 100;
+      if (prods > 0 && clock - firstProdAt >= 300) {
+        if (!root.children.includes(targetNode)) {
+          root.children = [];
+          root.add(slot, targetNode);
+        }
+        return;
+      }
+      // Measurement correction near the virtualized top restores the reading
+      // anchor inside Paseo's 96px history-start threshold, but above the
+      // plugin's former exact 1px edge test.
+      if (root.scrollTop < 96) root.scrollTop = 48;
+      render();
+    },
+  });
+  expect(found).toBe(true);
+  expect(prods).toBeGreaterThan(0);
+  expect(targetNode.scrolled).toBe(true);
+});
+
+test("virtual edge without data-index zero still prods older pagination instead of freezing", async () => {
+  class FakeEvent {
+    deltaY?: number;
+    constructor(public type: string, init?: { deltaY?: number }) { this.deltaY = init?.deltaY; }
+  }
+  const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+    ...row(`stale-row-${idx}`, "user"),
+    timeline_index: idx,
+    summary_line: `Stale row ${idx} unique long text`,
+    message_text: `Stale row ${idx} unique long text`,
+  }));
+  const target = rows[0];
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 5000;
+  root.clientHeight = 500;
+  root.scrollTop = 0;
+  const doc = new Element().add(root);
+  (doc as any).defaultView = { Event: FakeEvent, WheelEvent: FakeEvent };
+  const slot = new Element({ "data-testid": "older-history-slot" });
+  const targetNode = new Element(
+    { "data-history-row-id": "stale-row-0" },
+    "Stale row 0 unique long text",
+  );
+  root.add(slot);
+  // Rows 81..85 are visible at the top while the virtualizer has not remounted
+  // data-index=0 (row 80). Waiting for that stale measurement forever never
+  // starts pagination for a target still older than the loaded window.
+  for (let i = 81; i <= 85; i++) {
+    root.add(new Element(
+      { "data-history-row-id": `stale-row-${i}`, "data-index": String(i - 80) },
+      `Stale row ${i} unique long text`,
+    ));
+  }
+  let prods = 0;
+  let firstProdAt = 0;
+  let clock = 0;
+  slot.scrollIntoView = () => {
+    if (prods === 0) firstProdAt = clock;
+    prods++;
+    root.scrollTop = 0;
+  };
+  const found = await scrollToMessageInChat(target, rows, {
+    document: doc,
+    now: () => clock,
+    noProgressTimeoutMs: 1200,
+    afterLoad: async () => {
+      clock += 100;
+      if (prods > 0 && clock - firstProdAt >= 300 && !root.children.includes(targetNode)) {
+        root.add(targetNode);
+      }
+    },
+  });
+  expect(found).toBe(true);
+  expect(prods).toBeGreaterThan(0);
+  expect(targetNode.scrolled).toBe(true);
+});
+
 test("next navigation clears the old failure notice even when the recent target is already loaded", async () => {
   const f = fixture();
   let notice: string | null = null;
@@ -1439,6 +1565,7 @@ test("pagination pending without a spinner survives a slow first older page", as
   root.scrollHeight = 10000;
   root.clientHeight = 500;
   root.scrollTop = 0;
+  root.add(new Element({ "data-testid": "older-history-slot" }));
   for (let i = 80; i <= 89; i++) {
     root.add(new Element(
       { "data-history-row-id": `pending-row-${i}` },
@@ -1482,6 +1609,7 @@ test("stalled pending older pagination without a spinner fails at the pagination
   root.scrollHeight = 10000;
   root.clientHeight = 500;
   root.scrollTop = 0;
+  root.add(new Element({ "data-testid": "older-history-slot" }));
   for (let i = 80; i <= 89; i++) {
     root.add(new Element(
       { "data-history-row-id": `stalled-row-${i}` },
@@ -2420,6 +2548,11 @@ test("a failed seek emits one structural diagnostic entry without message text",
     expect(persistentEntries[0].seek.cutoff).toBe("no_progress");
     expect(persistentEntries[0].seek.target_order).toBe(10);
     expect(persistentEntries[0].seek.older_requests).toBe(0);
+    expect(persistentEntries[0].seek.scroll_position).toBe(6000);
+    expect(persistentEntries[0].seek.scroll_extent).toBe(19500);
+    expect(persistentEntries[0].seek.older_edge_reached).toBe(false);
+    expect(persistentEntries[0].seek.virtual_index_zero_mounted).toBe(true);
+    expect(persistentEntries[0].seek.pagination_slot_mounted).toBe(false);
     expect(persistentEntries[0].seek.pagination_pending).toBe(false);
     expect(persistentEntries[0].seek.spinner_mounted).toBe(false);
     expect(JSON.stringify(persistentEntries[0])).not.toContain("Diagnostic row");

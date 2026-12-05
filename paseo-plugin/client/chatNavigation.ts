@@ -928,9 +928,12 @@ type SearchBounds = {
   // mixed old/new text). Force upward sweep for a few calls so a spurious
   // freshly-mounted text match cannot flip direction downward.
   forceUpCalls?: number;
+  olderEdgeReached?: boolean;
 };
 
 type SeekOutcome = "moved" | "needOlder" | "atNewerEdge" | "unknown";
+
+const HOST_HISTORY_START_THRESHOLD_PX = 96;
 
 type MountedRowScan = {
   indices: number[];
@@ -1248,7 +1251,7 @@ function seekMountedWindow(
   const targetIndex = rowPositionIndex(rows, target);
   if (targetIndex < 0) return "needOlder";
   const targetOrder = rowOrder(rows, targetIndex);
-  const { indices: mounted, virtual } = mountedRowIndices(root, rows);
+  const { indices: mounted } = mountedRowIndices(root, rows);
   const scrollable = chatScroller(root);
   const { extent, position, negative, inverted } = scrollPositionMetrics(scrollable, doc);
   if (!(extent > 0)) return targetIndex < rows.length / 2 ? "needOlder" : "unknown";
@@ -1313,10 +1316,8 @@ function seekMountedWindow(
     older = bounds.sweepDirection !== "down";
   }
 
-  if (older && position <= 1) {
-    if (virtual.length > 0 && !virtual.some((node) => node.getAttribute("data-index") === "0")) {
-      return "moved";
-    }
+  if (older && position <= HOST_HISTORY_START_THRESHOLD_PX) {
+    bounds.olderEdgeReached = true;
     if (!bounds.triedUpEdge) {
       bounds.triedUpEdge = true;
     }
@@ -1377,13 +1378,9 @@ function loadOlder(root: any, doc: any): void {
   // Paseo latches pagination at the edge. Leave its 96px threshold before re-entering.
   scroll(top + Math.min(extent, 192));
   emit("wheel");
-  const edge = root.querySelector('[data-testid="older-history-slot"]') ?? root.querySelector(ROW);
-  edge?.scrollIntoView?.({ behavior: "instant", block: "start" });
-  if (!root.querySelector('[data-testid="older-history-slot"]')) {
-    scroll(top);
-  } else {
-    emit("scroll");
-  }
+  const slot = root.querySelector('[data-testid="older-history-slot"]');
+  slot?.scrollIntoView?.({ behavior: "instant", block: "start" });
+  scroll(top);
   // Upward wheel intent also rearms a latched/dormant paginator already at scrollTop=0.
   emit("wheel");
 }
@@ -1653,9 +1650,11 @@ async function navigate(
           olderRequests++;
           const scrollable = chatScroller(root);
           const scrollExtent = Math.max(0, (scrollable?.scrollHeight ?? 0) - (scrollable?.clientHeight ?? 0));
-          // A non-scrollable chat cannot relay older pages; do not turn its
-          // synthetic needOlder fallback into a fifteen-second pagination wait.
-          if (scrollExtent > 0) paginationPending = true;
+          // A non-scrollable chat cannot relay older pages. The long silent-page
+          // grace belongs to Paseo's real pagination surface; without its slot the
+          // prod is only a fallback and must not turn a missing row into a long wait.
+          const paginationSlotMounted = Boolean(root.querySelector('[data-testid="older-history-slot"]'));
+          if (scrollExtent > 0 && paginationSlotMounted) paginationPending = true;
           lastAttempt = now();
         }
       } else if (!knownOrderWindow) {
@@ -1680,12 +1679,14 @@ async function navigate(
     if (version === navigationVersion && failureCutoff !== null) {
       emitSeekFailureDiagnostic({
         root,
+        doc,
         row,
         rows,
         targetOrder,
         bestGap: seekGap.best,
         elapsedMs: now() - seekStartedAt,
         cutoff: failureCutoff,
+        olderEdgeReached: Boolean(bounds.olderEdgeReached),
         olderRequests,
         paginationPending,
         paginationObserved,
@@ -1706,12 +1707,14 @@ async function navigate(
 // the entry is safe to keep in the client perf ring and stderr mirror.
 function emitSeekFailureDiagnostic(input: {
   root: any;
+  doc: any;
   row: Row;
   rows: Row[];
   targetOrder: number;
   bestGap: number;
   elapsedMs: number;
   cutoff: string;
+  olderEdgeReached: boolean;
   olderRequests: number;
   paginationPending: boolean;
   paginationObserved: boolean;
@@ -1759,6 +1762,11 @@ function emitSeekFailureDiagnostic(input: {
     }
     const scanNow = mountedRowIndices(input.root, input.rows);
     const ordersNow = scanNow.indices.map((idx) => rowOrder(input.rows, idx));
+    const scrollable = chatScroller(input.root);
+    const scrollMetrics = scrollPositionMetrics(scrollable, input.doc);
+    const virtualIndexZeroMounted = scanNow.virtual.length > 0
+      ? scanNow.virtual.some((node) => node.getAttribute?.("data-index") === "0")
+      : undefined;
     const entry = recordClientPerf({
       op: "chatJump.seek",
       duration_ms: Math.max(0, input.elapsedMs),
@@ -1780,6 +1788,11 @@ function emitSeekFailureDiagnostic(input: {
         mounted_min_order: ordersNow.length > 0 ? Math.min(...ordersNow) : undefined,
         mounted_max_order: ordersNow.length > 0 ? Math.max(...ordersNow) : undefined,
         best_gap: Number.isFinite(input.bestGap) ? input.bestGap : undefined,
+        scroll_position: scrollMetrics.position,
+        scroll_extent: scrollMetrics.extent,
+        older_edge_reached: input.olderEdgeReached,
+        virtual_index_zero_mounted: virtualIndexZeroMounted,
+        pagination_slot_mounted: Boolean(input.root.querySelector('[data-testid="older-history-slot"]')),
         older_requests: input.olderRequests,
         pagination_pending: input.paginationPending,
         pagination_observed: input.paginationObserved,
