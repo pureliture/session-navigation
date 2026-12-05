@@ -645,6 +645,62 @@ test("virtual edge without data-index zero still prods older pagination instead 
   expect(targetNode.scrolled).toBe(true);
 });
 
+test("travel through identity-sparse collapsed rows counts commanded upward movement as progress", async () => {
+  class FakeEvent {
+    type: string;
+    deltaY?: number;
+    constructor(type: string, init?: { deltaY?: number }) {
+      this.type = type;
+      this.deltaY = init?.deltaY;
+    }
+  }
+  const rows: Row[] = Array.from({ length: 200 }, (_, i) =>
+    row(`row-${i}`, i % 9 === 0 ? "user" : "tool"));
+  const target = rows[40];
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 10000;
+  root.clientHeight = 100;
+  root.scrollTop = 8100;
+  const doc = new Element().add(root);
+  (doc as any).defaultView = { Event: FakeEvent, WheelEvent: FakeEvent };
+  let targetMounted = false;
+  const render = () => {
+    const first = Math.max(0, Math.floor(root.scrollTop / 50));
+    root.children = [];
+    // Most collapsed historical rows expose only turn-summary identities that do
+    // not correspond to outline rows. One sparse identified anchor is enough
+    // to make the window "known-order" without providing any new anchors while
+    // the seek travels through the collapsed region.
+    root.add(new Element(
+      { "data-history-row-id": "row-160" },
+      "Row 160 unique long text",
+    ));
+    for (let i = first; i <= Math.min(199, first + 4); i++) {
+      const isTarget = i === 40;
+      targetMounted ||= isTarget;
+      root.add(new Element(
+        { "data-history-row-id": isTarget ? "row-40" : `turn-summary:hidden-${i}` },
+        `Row ${i} unique long text`,
+      ));
+    }
+  };
+  root.scrollTo = ({ top }: { top: number }) => {
+    const delta = top - root.scrollTop;
+    root.scrollTop += Math.sign(delta) * Math.min(Math.abs(delta), 150);
+    render();
+  };
+  render();
+  let clock = 0;
+  const found = await scrollToMessageInChat(target, rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => { clock += 100; },
+  });
+  expect(found).toBe(true);
+  expect(clock).toBeGreaterThan(2500);
+  expect(targetMounted).toBe(true);
+});
+
 test("next navigation clears the old failure notice even when the recent target is already loaded", async () => {
   const f = fixture();
   let notice: string | null = null;

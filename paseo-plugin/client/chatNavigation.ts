@@ -1225,6 +1225,18 @@ function scrollPositionMetrics(scrollable: any, doc: any): {
   return { extent, position, negative, inverted };
 }
 
+// Monotonic travel coordinate for commanded movement. Unlike the normalized
+// edge distance, this excludes scrollExtent so streaming growth cannot create
+// phantom movement in negative/inverted scrollers. Larger means newer; smaller
+// means older. The inverted-transform axis is the one host layout whose raw
+// coordinate runs the other way.
+function scrollTravelCoordinate(scrollable: any, doc: any): number | null {
+  const top = scrollable?.scrollTop;
+  if (typeof top !== "number") return null;
+  const { inverted } = scrollPositionMetrics(scrollable, doc);
+  return inverted ? -top : top;
+}
+
 function computeScrollEdges(
   root: any,
   scrollable: any,
@@ -1566,6 +1578,8 @@ async function navigate(
     let lastMovedTop: number | null = null;
     let movedStreakDir = 0;
     let movedStreakCount = 0;
+    let travelReference: number | null = null;
+    let travelDirection: "up" | "down" | null = null;
     let failureCutoff: string | null = null;
     const seekStartedAt = now();
     while (version === navigationVersion) {
@@ -1590,7 +1604,76 @@ async function navigate(
           pagingInFlight = true;
           gapImproved = true;
         }
+        // Travel phase: while the target is outside the recognized window, net
+        // displacement in the commanded direction is itself progress. This is a
+        // high-watermark comparison, not a count of arbitrary scroll deltas:
+        // reverse follow-output snaps do not refresh the clock, direction changes
+        // reset the reference, and unchanged writes still fail as stuck. Once the
+        // target enters the window this signal is disabled and arrival remains
+        // identity/position based.
+        if (targetOrder < minMounted || targetOrder > maxMounted) {
+          const direction = targetOrder < minMounted ? "up" : "down";
+          if (lastOutcome === "moved") {
+            const coordinate = scrollTravelCoordinate(chatScroller(root), doc);
+            if (coordinate !== null) {
+              if (travelReference === null || travelDirection !== direction) {
+                travelReference = coordinate;
+                travelDirection = direction;
+              } else {
+                const advance = direction === "up"
+                  ? travelReference - coordinate
+                  : coordinate - travelReference;
+                if (advance >= 2) {
+                  travelReference = coordinate;
+                  lastProgress = now();
+                }
+              }
+            }
+          }
+          // A page can arrive without exposing any usable identity anchor when
+          // collapseTurns hides most of its rows inside a turn summary. Once an
+          // older-page request is genuinely pending, structural pagination
+          // mutations therefore count as travel progress too. Before that latch
+          // these same signals remain deliberately ignored so streaming-tail
+          // churn cannot keep an older seek alive.
+          if (
+            paginationPending ||
+            Boolean(root.querySelector('[data-testid="load-older-history-spinner"]'))
+          ) {
+            let observed = false;
+            const currentSignature = signature();
+            if (currentSignature !== previousSignature) {
+              previousSignature = currentSignature;
+              observed = true;
+            }
+            const rowCount = Array.from(root.querySelectorAll(ROW)).length;
+            if (rowCount !== lastRowCount) {
+              lastRowCount = rowCount;
+              observed = true;
+            }
+            let scrollHeight = lastScrollHeight;
+            try {
+              scrollHeight = chatScroller(root)?.scrollHeight ?? lastScrollHeight;
+            } catch {
+              scrollHeight = lastScrollHeight;
+            }
+            if (scrollHeight !== lastScrollHeight) {
+              lastScrollHeight = scrollHeight;
+              observed = true;
+            }
+            if (observed) {
+              paginationObserved = true;
+              pagingInFlight = true;
+              lastProgress = now();
+            }
+          }
+        } else {
+          travelReference = null;
+          travelDirection = null;
+        }
       } else {
+        travelReference = null;
+        travelDirection = null;
         const currentSignature = signature();
         if (currentSignature !== previousSignature) { previousSignature = currentSignature; lastProgress = now(); }
         const rowCount = Array.from(root.querySelectorAll(ROW)).length;
@@ -1654,7 +1737,18 @@ async function navigate(
           // grace belongs to Paseo's real pagination surface; without its slot the
           // prod is only a fallback and must not turn a missing row into a long wait.
           const paginationSlotMounted = Boolean(root.querySelector('[data-testid="older-history-slot"]'));
-          if (scrollExtent > 0 && paginationSlotMounted) paginationPending = true;
+          if (scrollExtent > 0 && paginationSlotMounted) {
+            paginationPending = true;
+            // Start the mutation baseline at the request, not at seek start:
+            // otherwise ordinary travel churn is misreported as a page arrival.
+            previousSignature = signature();
+            lastRowCount = Array.from(root.querySelectorAll(ROW)).length;
+            try {
+              lastScrollHeight = scrollable?.scrollHeight ?? lastScrollHeight;
+            } catch {
+              // Keep the previous baseline when the scroller is detached.
+            }
+          }
           lastAttempt = now();
         }
       } else if (!knownOrderWindow) {
