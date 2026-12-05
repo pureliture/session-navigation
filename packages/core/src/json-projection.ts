@@ -598,7 +598,6 @@ function suffixLines(suffixes: string[], maxLine: number): string[] | undefined 
 function projectFiles(
   members: Map<string, ParsedValue>,
   original: string,
-  config: Config,
   digest: string,
 ): ProjectionDecision {
   if (
@@ -707,7 +706,7 @@ export function projectJsonToolResult(
   if (matches.projection !== undefined || matches.refusal !== undefined) {
     return matches;
   }
-  return projectFiles(parsed.members, content, config, digest);
+  return projectFiles(parsed.members, content, digest);
 }
 
 function sameLines(left: string[], right: string[]): boolean {
