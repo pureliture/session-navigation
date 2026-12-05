@@ -114,10 +114,6 @@ export class OutlineAutoScroller {
     return this.stickToBottom;
   }
 
-  getLastScrollTop(): number {
-    return this.lastScrollTop;
-  }
-
   consumePendingRestoreScrollTop(): number | null {
     const val = this.pendingRestoreScrollTop;
     this.pendingRestoreScrollTop = null;
