@@ -45,15 +45,22 @@ truncation marker. IDs and metadata remain selectable.
 ## Jump-to-chat contract
 
 Jump-to-chat is best-effort. Paseo 0.15.3 has no public plugin API for revealing a
-timeline item, so the plugin uses undocumented renderer internals: virtualized DOM
-scanning plus synthetic scroll and wheel events. Any Paseo update can break that path.
+timeline item. When the desktop host renders its Chat Outline Rail, the plugin first
+uses that host UI: it chooses the nearest prompt tick at or before the target timeline
+sequence, clicks it, and lets the host perform its centered-window fetch and reveal.
+If the rail or a daemon-timeline sequence is unavailable, or the target does not mount
+after the click, the plugin falls back to undocumented renderer internals: virtualized
+DOM scanning plus synthetic scroll and wheel events that prod older-history pagination.
+Any Paseo update can break either host-internal path.
 
 - Outline browsing, read-only Preview, and jumps to rows with a usable ID/identity
   that are already mounted or reachable in the currently loaded/scrollable chat range
   are the supported surface. Near jumps are normally fast, though still host-dependent.
-- Jumps needing older-history pagination are structurally slow in long sessions: pages
-  arrive one relay at a time and deep targets can take tens of seconds or never arrive.
-  The **Deep jump time limit** setting offers 5, 10, 20, or 30 seconds
+  When the Chat Outline Rail is available, deep prompt rows and rows after a nearby
+  prompt can use the host's centered-window jump instead of walking older pages.
+- Fallback jumps needing older-history pagination are structurally slow in long
+  sessions: pages arrive one relay at a time and deep targets can take tens of seconds
+  or never arrive. The **Deep jump time limit** setting offers 5, 10, 20, or 30 seconds
   (default: 10 seconds).
 - Rows without a usable ID/identity — for example a first user message rendered under
   a synthesized host id — cannot be jumped to even when already mounted. Rows hidden

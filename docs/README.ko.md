@@ -140,15 +140,21 @@ Explorer의 **+ → Session navigation**을 선택하면 데스크톱, 모바일
 ### Jump-to-chat 계약
 
 Jump-to-chat은 보장된 탐색 API가 아니라 best-effort 기능입니다. Paseo 0.15.3에는
-timeline 항목을 드러내는 공개 플러그인 API가 없으므로, 플러그인은 문서화되지 않은
-renderer internals(가상화 DOM 스캔과 synthetic scroll/wheel 이벤트)를 사용합니다.
-따라서 Paseo 업데이트로 이 경로는 언제든 깨질 수 있습니다.
+timeline 항목을 드러내는 공개 플러그인 API가 없습니다. 데스크톱 호스트가 Chat Outline
+Rail을 렌더링하면 플러그인은 먼저 그 호스트 UI를 사용합니다. 대상 timeline sequence와
+같거나 그보다 앞선 가장 가까운 prompt tick을 선택해 클릭하고, 호스트가 centered-window
+fetch와 reveal을 수행하게 맡깁니다. rail 또는 daemon-timeline sequence가 없거나 클릭
+후에도 대상이 마운트되지 않으면, 문서화되지 않은 renderer internals(가상화 DOM 스캔과
+synthetic scroll/wheel 이벤트)로 older-history pagination을 유도하는 기존 경로로
+후퇴합니다. Paseo 업데이트로 두 호스트 내부 경로는 언제든 깨질 수 있습니다.
 
 - **기대할 수 있는 동작:** outline 탐색, 읽기 전용 Preview, 사용 가능한 ID/identity를
   가지고 이미 마운트됐거나 현재 로드/스크롤 가능한 채팅 범위 안에 있는 행으로의 jump입니다.
-  근처 jump는 보통 빠르지만 여전히 호스트 구현에 의존합니다.
-- **느린 동작:** 긴 세션에서 older-history pagination이 필요한 jump입니다. 호스트가
-  이전 페이지를 한 번에 한 relay씩 불러오므로 깊은 대상은 수십 초가 걸리거나 도달하지
+  근처 jump는 보통 빠르지만 여전히 호스트 구현에 의존합니다. Chat Outline Rail을 사용할
+  수 있으면 깊은 prompt 행과 가까운 prompt 뒤의 행은 이전 페이지를 하나씩 따라가는 대신
+  호스트의 centered-window jump를 사용할 수 있습니다.
+- **느린 동작:** 긴 세션에서 후퇴 경로가 older-history pagination을 필요로 하는 jump입니다.
+  호스트가 이전 페이지를 한 번에 한 relay씩 불러오므로 깊은 대상은 수십 초가 걸리거나 도달하지
   못할 수 있습니다. **Deep jump time limit** 설정은 5/10/20/30초 선택지를 제공하며
   기본값은 10초입니다.
 - **현재 불가능한 동작:** 사용 가능한 ID/identity가 없는 행, 예컨대 호스트가 합성한 id로

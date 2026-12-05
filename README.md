@@ -128,12 +128,12 @@ Choose **+ → Session navigation** in Explorer to follow the visible chat sessi
 
 ### Jump-to-chat contract
 
-Jump-to-chat is a best-effort enhancement, not a guaranteed navigation API. Paseo 0.15.3 exposes no public plugin API for revealing a timeline item, so the plugin uses undocumented renderer internals: virtualized DOM scanning plus synthetic scroll and wheel events. Any Paseo update can break that path.
+Jump-to-chat is a best-effort enhancement, not a guaranteed navigation API. Paseo 0.15.3 exposes no public plugin API for revealing a timeline item. When the desktop host renders its Chat Outline Rail, the plugin first uses that host UI: it chooses the nearest prompt tick at or before the target timeline sequence, clicks it, and lets the host perform its centered-window fetch and reveal. If the rail or a daemon-timeline sequence is unavailable, or the target does not mount after the click, the plugin falls back to undocumented renderer internals: virtualized DOM scanning plus synthetic scroll and wheel events that prod older-history pagination. Any Paseo update can break either host-internal path.
 
-- **Expected to work:** outline browsing and read-only Preview, plus jumps to rows that carry a usable ID/identity and are already mounted or reachable in the currently loaded/scrollable chat range. Those jumps are normally fast, though they remain host-dependent.
-- **Expected to be slow:** jumps that need older-history pagination in a long session. The host loads older pages one relay at a time, so deep targets can take tens of seconds or never arrive. The **Deep jump time limit** setting offers 5, 10, 20, or 30 seconds; the default is 10 seconds.
+- **Expected to work:** outline browsing and read-only Preview, plus jumps to rows that carry a usable ID/identity and are already mounted or reachable in the currently loaded/scrollable chat range. When the Chat Outline Rail is available, deep prompt rows and rows after a nearby prompt can use the host's centered-window jump instead of walking older pages one at a time. Those jumps remain host-dependent.
+- **Expected to be slow:** fallback jumps that need older-history pagination in a long session. The host loads older pages one relay at a time, so deep targets can take tens of seconds or never arrive. The **Deep jump time limit** setting offers 5, 10, 20, or 30 seconds; the default is 10 seconds.
 - **Impossible today:** rows without a usable ID/identity — for example a first user message rendered under a synthesized host id — cannot be jumped to even when they are already mounted. Rows hidden inside Paseo collapsed turn-summaries are likewise unreachable when the host exposes no separate row identity for them. The plugin cannot infer a row from DOM position because the host virtualizes slices and adds or collapses stream items.
-- **Fallback:** use the outline and Preview even when chat jump fails. Jump failure notices distinguish a stopped older-history load or deep-jump time limit from a target not found in the loaded range.
+- **Degradation:** use the outline and Preview even when chat jump fails. Jump failure notices distinguish a stopped older-history load or deep-jump time limit from a target not found in the loaded range.
 
 The durable fix requires host support. See the draft upstream API proposal at `docs/proposals/paseo-chat-navigation-api.md`.
 
