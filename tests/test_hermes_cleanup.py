@@ -1,4 +1,5 @@
 import json
+import time
 
 from _adapter_loader import hermes_adapter
 from test_hermes_nav import FakeCtx
@@ -214,3 +215,163 @@ def test_manage_verification_and_unknown_external_failure_metadata(monkeypatch):
         assert row["cause"] == expected
         assert row["retryable"] is retryable
         assert result["status"] == "failed"
+
+
+def test_auto_terminal_failures_are_not_readvertised(tmp_path, monkeypatch):
+    monkeypatch.setenv("SESSION_NAVIGATION_STATE_PATH", str(tmp_path / "state.sqlite3"))
+    ctx = FakeCtx(config={"enabled": True})
+    state = adapter.plugin.register(ctx)
+    session = "cleanup-recurrence"
+    bad_body = json.dumps({"exit_code": 0, "output": "x" * 4096})
+    protected_body = json.dumps({
+        "matches_format": "plaintext",
+        "matches_text": "api_key = synthetic-test-placeholder\n" + ("padding row\n" * 90),
+        "total_count": 1,
+        "total_count_is_lower_bound": False,
+        "truncated": False,
+    })
+    good_body = "\n".join(f"useful row {i:03d} retains a fact" for i in range(100))
+    messages = [{"role": "user", "content": "inspect the outputs"}]
+
+    def add(call_id, body, name="read_file", args=None):
+        messages.extend([
+            {"role": "assistant", "content": None, "tool_calls": [{"id": call_id, "type": "function", "function": {
+                "name": name, "arguments": json.dumps(args or {"path": f"{call_id}.txt"})}}]},
+            {"role": "tool", "tool_call_id": call_id, "content": body},
+        ])
+
+    add("uncompactable", bad_body, name="terminal", args={"command": "print_large_output"})
+    add("projection_protected", protected_body, name="search_files", args={"pattern": "synthetic-test-placeholder"})
+    add("successful", good_body)
+    add("useful", good_body)
+    middleware = ctx.middlewares["llm_request"][0]
+    advertised = []
+    original_note_with_reason = state.reminders.note_with_reason
+
+    def spy_note_with_reason(session_key, turn, tokens, window, candidates, **kwargs):
+        advertised.append({item["tool_call_id"] for item in candidates})
+        return original_note_with_reason(session_key, turn, tokens, window, candidates, **kwargs)
+
+    monkeypatch.setattr(state.reminders, "note_with_reason", spy_note_with_reason)
+    middleware(request={"messages": messages}, session_id=session, api_mode="chat_completions")
+    assert "uncompactable" in advertised[-1]
+    assert "projection_protected" not in advertised[-1]
+    assert "useful" in advertised[-1]
+    initial_listed = {item["tool_call_id"] for item in json.loads(ctx.tools["list_context_items"]["handler"](
+        {"view": "candidates", "limit": 20}, session_id=session))["items"]}
+    assert "uncompactable" in initial_listed
+    assert "projection_protected" not in initial_listed
+
+    result = json.loads(ctx.tools["manage_context"]["handler"](
+        {"tool_call_ids": ["uncompactable", "projection_protected", "successful"], "action": "auto"},
+        session_id=session))
+    assert result["ok"] is False
+    assert result["applied"] == 1
+    assert result["failed"] == 2
+    errors = {item["tool_call_id"]: item.get("error") for item in result["items"] if not item["ok"]}
+    assert errors == {"uncompactable": "verification_failed", "projection_protected": "protected_error"}
+
+    remaining = {item["tool_call_id"] for item in json.loads(ctx.tools["list_context_items"]["handler"](
+        {"view": "candidates", "limit": 20}, session_id=session))["items"]}
+    assert "uncompactable" not in remaining
+    assert "projection_protected" not in remaining
+    assert "useful" in remaining
+
+    middleware(request={"messages": [*messages, {"role": "user", "content": "continue"}]},
+               session_id=session, api_mode="chat_completions")
+    assert "uncompactable" not in advertised[-1]
+    assert "projection_protected" not in advertised[-1]
+    assert "useful" in advertised[-1]
+
+    retry = json.loads(ctx.tools["manage_context"]["handler"](
+        {"tool_call_ids": ["uncompactable", "projection_protected"], "action": "auto"}, session_id=session))
+    retry_errors = {item["tool_call_id"]: item.get("error") for item in retry["items"]}
+    assert retry_errors == {"uncompactable": "verification_failed", "projection_protected": "protected_error"}
+
+
+def test_projection_protected_not_published_and_standalone_summarize_refuses(tmp_path, monkeypatch):
+    monkeypatch.setenv("SESSION_NAVIGATION_STATE_PATH", str(tmp_path / "state.sqlite3"))
+    ctx = FakeCtx(config={"enabled": True})
+    state = adapter.plugin.register(ctx)
+    session = "protected-publish"
+    protected_body = json.dumps({
+        "matches_format": "plaintext",
+        "matches_text": "api_key = synthetic-test-placeholder\n" + ("padding row\n" * 90),
+        "total_count": 1,
+        "total_count_is_lower_bound": False,
+        "truncated": False,
+    })
+    good_body = "\n".join(f"useful row {i:03d} retains a fact" for i in range(100))
+    messages = [{"role": "user", "content": "inspect the outputs"}]
+
+    def add(call_id, body, name, args):
+        messages.extend([
+            {"role": "assistant", "content": None, "tool_calls": [{"id": call_id, "type": "function", "function": {
+                "name": name, "arguments": json.dumps(args)}}]},
+            {"role": "tool", "tool_call_id": call_id, "content": body},
+        ])
+
+    add("projection_protected", protected_body, "search_files", {"pattern": "synthetic-test-placeholder"})
+    add("useful", good_body, "read_file", {"path": "useful.txt"})
+    middleware = ctx.middlewares["llm_request"][0]
+    middleware(request={"messages": messages}, session_id=session, api_mode="chat_completions")
+    middleware(request={"messages": [*messages, {"role": "user", "content": "continue"}]},
+               session_id=session, api_mode="chat_completions")
+
+    published = {row[0] for row in state.engine.store.connection.execute(
+        "SELECT DISTINCT tool_call_id FROM adapter_targets").fetchall()}
+    assert "projection_protected" not in published
+    assert "useful" in published
+
+    state.summarizer = object()
+    out = json.loads(ctx.tools["summarize_context"]["handler"](
+        {"tool_call_id": "projection_protected"}, session_id=session))
+    assert out["ok"] is False
+    assert out["error"] == "protected_error"
+
+
+def test_verification_rejection_expires_and_retry_recovers(tmp_path, monkeypatch):
+    monkeypatch.setenv("SESSION_NAVIGATION_STATE_PATH", str(tmp_path / "state.sqlite3"))
+    ctx = FakeCtx(config={"enabled": True})
+    state = adapter.plugin.register(ctx)
+    session = "verify-ttl"
+    bad_body = json.dumps({"exit_code": 0, "output": "x" * 4096})
+    messages = [
+        {"role": "user", "content": "inspect the output"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "uncompactable", "type": "function", "function": {
+            "name": "terminal", "arguments": json.dumps({"command": "print_large_output"})}}]},
+        {"role": "tool", "tool_call_id": "uncompactable", "content": bad_body},
+    ]
+    middleware = ctx.middlewares["llm_request"][0]
+    middleware(request={"messages": messages}, session_id=session, api_mode="chat_completions")
+
+    def manage(ids):
+        return json.loads(ctx.tools["manage_context"]["handler"](
+            {"tool_call_ids": ids, "action": "auto"}, session_id=session))
+
+    def candidates():
+        return {item["tool_call_id"] for item in json.loads(ctx.tools["list_context_items"]["handler"](
+            {"view": "candidates", "limit": 20}, session_id=session))["items"]}
+
+    first = manage(["uncompactable"])
+    assert first["items"][0]["error"] == "verification_failed"
+    assert "uncompactable" not in candidates()
+
+    retry = manage(["uncompactable"])
+    assert retry["items"][0]["error"] == "verification_failed"
+
+    real_now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic",
+                        lambda: real_now + adapter.factories.VERIFICATION_REJECTION_TTL_SECONDS + 1)
+    assert "uncompactable" in candidates()
+
+    class FakeSequenceSummarizer:
+        accepts_budget = True
+
+        def summarize_sequence(self, steps, *, action="auto", scope_key=None, **_budget_kwargs):
+            return ({step["call_id"]: "Condensed filler output." for step in steps}), None
+
+    state.summarizer = FakeSequenceSummarizer()
+    recovered = manage(["uncompactable"])
+    assert recovered["ok"] is True
+    assert recovered["applied"] == 1

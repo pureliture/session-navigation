@@ -149,6 +149,9 @@ def _default_count_llm_middlewares() -> int | None:
     return None
 
 
+VERIFICATION_REJECTION_TTL_SECONDS = 1800.0
+
+
 @dataclass
 class PluginState:
     """Live per-registration plugin state (one per Hermes process load)."""
@@ -171,6 +174,7 @@ class PluginState:
     child_links: dict[str, dict[str, str | None]] = field(default_factory=dict)
     prefix_marks: dict[str, list[str]] = field(default_factory=dict)
     prefix_lock: threading.Lock = field(default_factory=threading.Lock)
+    cleanup_rejections: dict[str, dict[str, tuple[str, float]]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.engine.store.scope_aliases[ADAPTER_ID] = (BRANCH_SCOPE, "default")
@@ -363,7 +367,7 @@ def make_list_handler(state: PluginState) -> Callable[..., str]:
                 return _dump({"ok": True, "items": []})
             candidates = []
             for entry in reversed(state.store.entries(scope.scope_key())):
-                if _cleanup_error(state, scope, entry) is not None:
+                if _candidate_cleanup_error(state, scope, entry) is not None:
                     continue
                 hints = entry.raw_arguments
                 candidates.append({"tool_call_id": entry.call_id, "tool_name": entry.tool_name,
@@ -656,16 +660,22 @@ def _cleanup_error(state: PluginState, scope: Scope, entry: Any) -> str | None:
     return refusal_reason_for_record(record, state.engine.config)
 
 
-def _select_summary_targets(action: str, entries: list[Any], summary_gate: str | None = None) -> tuple[set[str], dict[str, str]]:
+def _select_summary_targets(
+    action: str,
+    entries: list[Any],
+    summary_gate: str | None = None,
+    gate_exempt_ids: set[str] | None = None,
+) -> tuple[set[str], dict[str, str]]:
     if action == "summarize":
         return {entry.call_id for entry in entries}, {}
     candidates: list[tuple[int, Any, int]] = []
     reasons: dict[str, str] = {}
+    exempt_ids = gate_exempt_ids or set()
     for index, entry in enumerate(entries):
         size = len(entry.content.encode("utf-8"))
         if size < AUTO_SUMMARY_MIN_BYTES:
             reasons[entry.call_id] = "small_result"
-        elif summary_gate is not None:
+        elif summary_gate is not None and entry.call_id not in exempt_ids:
             reasons[entry.call_id] = summary_gate
         else:
             candidates.append((index, entry, size))
@@ -699,6 +709,22 @@ def _compact_code_counts(rows: list[dict[str, Any]], key: str) -> str | None:
     if not counts:
         return None
     return ",".join(f"{code}:{counts[code]}" for code in sorted(counts))
+
+
+def _candidate_cleanup_error(state: PluginState, scope: Scope, entry: Any) -> str | None:
+    error = _cleanup_error(state, scope, entry)
+    if error is not None:
+        return error
+    rejections = state.cleanup_rejections.get(scope.scope_key())
+    if not rejections:
+        return None
+    rejection = rejections.get(entry.call_id)
+    if rejection is None:
+        return None
+    error, expires_at = rejection
+    if expires_at <= time.monotonic():
+        return None
+    return error
 
 
 def make_manage_handler(state: PluginState) -> Callable[..., str]:
@@ -764,6 +790,14 @@ def make_manage_handler(state: PluginState) -> Callable[..., str]:
                 for entry in entries
                 if entry.call_id in eligible_by_id
             ]
+            recovery_ids: set[str] = set()
+            if action == "auto" and use_sequence and getattr(state.summarizer, "accepts_budget", False):
+                now = time.monotonic()
+                recovery_ids = {
+                    call_id
+                    for call_id, (error, expires_at) in state.cleanup_rejections.get(scope.scope_key(), {}).items()
+                    if error == "verification_failed" and expires_at <= now and call_id in eligible_by_id
+                }
             summary_gate = None
             if action == "auto":
                 if state.summarizer is None:
@@ -777,7 +811,9 @@ def make_manage_handler(state: PluginState) -> Callable[..., str]:
                     and getattr(state.summarizer, "accepts_budget", False)
                 ):
                     summary_gate = "summary_unavailable"
-            selected_ids, selection_reasons = _select_summary_targets(action, ordered_entries, summary_gate)
+            selected_ids, selection_reasons = _select_summary_targets(
+                action, ordered_entries, summary_gate, gate_exempt_ids=recovery_ids,
+            )
         if use_sequence:
             from .allowlist import AdapterRejected, filter_invocation
 
@@ -963,6 +999,22 @@ def make_manage_handler(state: PluginState) -> Callable[..., str]:
                 row["error"] = error
             row["retryable"] = error in _RETRYABLE_CLEANUP_ERRORS
             row["cause"] = "unknown_id" if error == "not_found" else error
+        scope_rejections = state.cleanup_rejections.get(scope.scope_key())
+        if scope_rejections:
+            for row in results:
+                if row.get("ok"):
+                    scope_rejections.pop(row["tool_call_id"], None)
+        if action == "auto":
+            for row in results:
+                error = row.get("error")
+                if row.get("ok") or error not in ("verification_failed", "protected_error"):
+                    continue
+                expires_at = (
+                    time.monotonic() + VERIFICATION_REJECTION_TTL_SECONDS
+                    if error == "verification_failed"
+                    else float("inf")
+                )
+                state.cleanup_rejections.setdefault(scope.scope_key(), {})[row["tool_call_id"]] = (error, expires_at)
         applied_rows = [r for r in results if r["ok"]]
         applied = len(applied_rows)
         if applied > 0:
@@ -1780,7 +1832,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                         entries = []
                     candidates = []
                     for entry in reversed(entries):
-                        if _cleanup_error(state, scope, entry) is not None:
+                        if _candidate_cleanup_error(state, scope, entry) is not None:
                             continue
                         index = entry.host_handle.get("index", -1)
                         candidates.append({"tool_call_id": entry.call_id, "tool_name": entry.tool_name,
