@@ -75,4 +75,12 @@ def refusal_reason_for_record(
     record: ToolResultRecord, config: EngineConfig | None = None
 ) -> str | None:
     """Single decision used by every compaction path in both runtimes."""
-    return refusal_reason(record, config) or json_protection_refusal(record.content)
+    reason = refusal_reason(record, config) or json_protection_refusal(record.content)
+    if reason is not None:
+        return reason
+    from session_navigation.json_projection import project_json_tool_result
+    tool_name = record.invocation.get("tool_name") if isinstance(record.invocation, dict) else None
+    projection = project_json_tool_result(record.content, tool_name, config)
+    if projection.refusal == "protected_error":
+        return "protected_error"
+    return None

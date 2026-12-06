@@ -55,6 +55,7 @@ import copy
 import hashlib
 import json
 import logging
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -119,6 +120,9 @@ def _default_count_llm_middlewares() -> int | None:
     return None
 
 
+VERIFICATION_REJECTION_TTL_SECONDS = 1800.0
+
+
 @dataclass
 class PluginState:
     """Live per-registration plugin state (one per Hermes process load)."""
@@ -139,6 +143,7 @@ class PluginState:
     instance_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     delegation_call: ContextVar = field(default_factory=lambda: ContextVar("session_navigation_delegate", default=None))
     child_links: dict[str, dict[str, str | None]] = field(default_factory=dict)
+    cleanup_rejections: dict[str, dict[str, tuple[str, float]]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.engine.store.scope_aliases[ADAPTER_ID] = (BRANCH_SCOPE, "default")
@@ -331,7 +336,7 @@ def make_list_handler(state: PluginState) -> Callable[..., str]:
                 return _dump({"ok": True, "items": []})
             candidates = []
             for entry in reversed(state.store.entries(scope.scope_key())):
-                if _cleanup_error(state, scope, entry) is not None:
+                if _candidate_cleanup_error(state, scope, entry) is not None:
                     continue
                 hints = entry.raw_arguments
                 candidates.append({"tool_call_id": entry.call_id, "tool_name": entry.tool_name,
@@ -624,6 +629,23 @@ def _cleanup_error(state: PluginState, scope: Scope, entry: Any) -> str | None:
     return refusal_reason_for_record(record, state.engine.config)
 
 
+def _candidate_cleanup_error(state: PluginState, scope: Scope, entry: Any) -> str | None:
+    error = _cleanup_error(state, scope, entry)
+    if error is not None:
+        return error
+    rejections = state.cleanup_rejections.get(scope.scope_key())
+    if not rejections:
+        return None
+    rejection = rejections.get(entry.call_id)
+    if rejection is None:
+        return None
+    error, expires_at = rejection
+    if expires_at <= time.monotonic():
+        rejections.pop(entry.call_id, None)
+        return None
+    return error
+
+
 def make_manage_handler(state: PluginState) -> Callable[..., str]:
     """Build the `manage_context` orchestrator tool handler."""
 
@@ -793,6 +815,22 @@ def make_manage_handler(state: PluginState) -> Callable[..., str]:
             else:
                 row["error"] = error or "not_found"
             results.append(row)
+        scope_rejections = state.cleanup_rejections.get(scope.scope_key())
+        if scope_rejections:
+            for row in results:
+                if row.get("ok"):
+                    scope_rejections.pop(row["tool_call_id"], None)
+        if action == "auto":
+            for row in results:
+                error = row.get("error")
+                if row.get("ok") or error not in ("verification_failed", "protected_error"):
+                    continue
+                expires_at = (
+                    time.monotonic() + VERIFICATION_REJECTION_TTL_SECONDS
+                    if error == "verification_failed"
+                    else float("inf")
+                )
+                state.cleanup_rejections.setdefault(scope.scope_key(), {})[row["tool_call_id"]] = (error, expires_at)
         applied_rows = [r for r in results if r["ok"]]
         applied = len(applied_rows)
         if applied > 0:
@@ -1471,7 +1509,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                         entries = []
                     candidates = []
                     for entry in reversed(entries):
-                        if _cleanup_error(state, scope, entry) is not None:
+                        if _candidate_cleanup_error(state, scope, entry) is not None:
                             continue
                         index = entry.host_handle.get("index", -1)
                         candidates.append({"tool_call_id": entry.call_id, "tool_name": entry.tool_name,
