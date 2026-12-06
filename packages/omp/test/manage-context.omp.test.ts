@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 // runs after a plain `bun install` (e.g. in CI, where omp is not on PATH).
 const localOmpBin = resolve(import.meta.dir, "../node_modules/.bin/omp");
 const omp = Bun.which("omp") ?? (existsSync(localOmpBin) ? localOmpBin : null);
-test("packed OMP package projects original, hidden and restored outgoing requests", async () => {
+test("packed OMP package projects original, hidden, restored and summarized outgoing requests", async () => {
   const dir = mkdtempSync(join(tmpdir(), "session-nav-e2e-"));
   const fixture = join(dir, "fixture.txt");
   const provider = join(dir, "provider.ts");
@@ -43,75 +43,107 @@ test("packed OMP package projects original, hidden and restored outgoing request
     return stdout;
   }
   await command([process.execPath, "pm", "pack", "--destination", dir], packageDirectory);
-  const tarball = join(dir, "pureliture-manage-context-omp-0.1.1.tgz");
+  const tarball = join(dir, "tkdgur1756-manage-context-omp-0.1.1.tgz");
   expect(existsSync(tarball)).toBe(true);
   await command([process.execPath, "add", "--ignore-scripts", tarball], pluginsDirectory);
-  const installed = join(pluginsDirectory, "node_modules/@pureliture/manage-context-omp");
+  const installed = join(pluginsDirectory, "node_modules/@tkdgur1756/manage-context-omp");
   expect(existsSync(join(installed, "dist/worker.js"))).toBe(true);
   expect(existsSync(join(installed, "src"))).toBe(false);
   const registered = await command([omp!, "plugin", "list", "--json"], dir);
-  expect(registered).toContain("@pureliture/manage-context-omp");
+  expect(registered).toContain("@tkdgur1756/manage-context-omp");
+  const summaryText = "Rows 0 through 99 contain output details.";
   const requests: any[] = [];
+  const requestPaths: string[] = [];
+  const summaryRequestIndexes: number[] = [];
+  let mainRequestCount = 0;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
       const body: any = await req.json();
+      const requestIndex = requests.length;
       requests.push(body);
-      const n = requests.length - 1;
+      requestPaths.push(new URL(req.url).pathname);
+      const messagesJson = JSON.stringify(body.messages);
+      const isSummaryRequest = messagesJson.includes("Summarize this tool result in one paragraph.");
       let delta: any;
       let finish = "tool_calls";
-      if (n === 0)
-        delta = {
-          tool_calls: [
-            {
-              index: 0,
-              id: "read1",
-              type: "function",
-              function: { name: "read", arguments: JSON.stringify({ path: fixture }) },
-            },
-          ],
-        };
-      else if (n === 1)
-        delta = {
-          tool_calls: [
-            {
-              index: 0,
-              id: "compact1",
-              type: "function",
-              function: {
-                name: "eval",
-                arguments: JSON.stringify({
-                  language: "js",
-                  code: 'console.log(await tool.hide_context({tool_call_id:"read1"}))',
-                  title: "compact",
-                }),
-              },
-            },
-          ],
-        };
-      else if (n === 2) {
-        const id = JSON.stringify(body.messages).match(/item_[0-9a-f]+/)?.[0];
-        delta = {
-          tool_calls: [
-            {
-              index: 0,
-              id: "restore1",
-              type: "function",
-              function: {
-                name: "eval",
-                arguments: JSON.stringify({
-                  language: "js",
-                  code: `console.log(await tool.unhide_context({item_id:"${id}"}))`,
-                  title: "restore",
-                }),
-              },
-            },
-          ],
-        };
-      } else {
-        delta = { content: "done" };
+      if (isSummaryRequest) {
+        summaryRequestIndexes.push(requestIndex);
+        delta = { content: summaryText };
         finish = "stop";
+      } else {
+        const n = mainRequestCount++;
+        if (n === 0)
+          delta = {
+            tool_calls: [
+              {
+                index: 0,
+                id: "read1",
+                type: "function",
+                function: { name: "read", arguments: JSON.stringify({ path: fixture }) },
+              },
+            ],
+          };
+        else if (n === 1)
+          delta = {
+            tool_calls: [
+              {
+                index: 0,
+                id: "compact1",
+                type: "function",
+                function: {
+                  name: "eval",
+                  arguments: JSON.stringify({
+                    language: "js",
+                    code: 'console.log(await tool.hide_context({tool_call_id:"read1"}))',
+                    title: "compact",
+                  }),
+                },
+              },
+            ],
+          };
+        else if (n === 2) {
+          const id = messagesJson.match(/item_[0-9a-f]+/)?.[0];
+          delta = {
+            tool_calls: [
+              {
+                index: 0,
+                id: "restore1",
+                type: "function",
+                function: {
+                  name: "eval",
+                  arguments: JSON.stringify({
+                    language: "js",
+                    code: `console.log(await tool.unhide_context({item_id:"${id}"}))`,
+                    title: "restore",
+                  }),
+                },
+              },
+            ],
+          };
+        } else if (n === 3)
+          delta = {
+            tool_calls: [
+              {
+                index: 0,
+                id: "summarize1",
+                type: "function",
+                function: {
+                  name: "eval",
+                  arguments: JSON.stringify({
+                    language: "js",
+                    code: 'console.log(await tool.summarize_context({tool_call_id:"read1"}))',
+                    title: "summarize",
+                  }),
+                },
+              },
+            ],
+          };
+        else {
+          delta = { content: "done" };
+          finish = "stop";
+        }
       }
       const chunk = (data: any) =>
         `data: ${JSON.stringify({ id: "test", object: "chat.completion.chunk", created: 1, model: "test", choices: [{ index: 0, ...data }] })}\n\n`;
@@ -148,7 +180,7 @@ test("packed OMP package projects original, hidden and restored outgoing request
         "yolo",
         "--max-time",
         "30",
-        "Inspect the fixture, hide its result, restore it, then answer done.",
+        "Inspect the fixture, hide its result, restore it, summarize it, then answer done.",
       ],
       {
         cwd: dir,
@@ -163,16 +195,25 @@ test("packed OMP package projects original, hidden and restored outgoing request
       proc.exited,
     ]);
     expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
-    expect(requests.length).toBe(4);
+    expect(requests.length).toBe(6);
+    expect(summaryRequestIndexes).toEqual([4]);
+    const summaryRequestIndex = summaryRequestIndexes[0]!;
+    expect(requestPaths[summaryRequestIndex]).toBe("/v1/chat/completions");
+    const summaryMessages = JSON.stringify(requests[summaryRequestIndex].messages);
+    expect(summaryMessages).toContain("Summarize this tool result in one paragraph.");
+    expect(summaryMessages).toContain("Output row 0 details");
     const readResult = (request: any) =>
       request.messages.find((m: any) => m.role === "tool" && m.tool_call_id === "read1")?.content;
     const original = readResult(requests[1]);
     const compacted = readResult(requests[2]);
     const restored = readResult(requests[3]);
+    const summarized = readResult(requests[5]);
     expect(typeof original).toBe("string");
     expect(compacted).toContain("Original excerpt");
     expect(compacted.length).toBeLessThan(original.length);
     expect(restored).toBe(original);
+    expect(summarized).toContain(summaryText);
+    expect(summarized.length).toBeLessThan(original.length);
     const { Database } = await import("bun:sqlite");
     const database = new Database(join(dir, "state.sqlite3"), { readonly: true });
     const registration = database.query("SELECT adapter_id,enabled FROM adapter_sessions").get();

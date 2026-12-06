@@ -3,7 +3,7 @@
 ## Unreleased — manage-context rename (OMP/Hermes)
 
 - OMP npm package renamed `@tkdgur1756/session-navigation-omp` →
-  `@pureliture/manage-context-omp`; OMP overlay command renamed
+  `@tkdgur1756/manage-context-omp`; OMP overlay command renamed
   `/session-navigation` → `/manage-context`.
 - Hermes plugin renamed `session-navigation` → `manage-context`
   (`plugin.yaml`, catalog draft, install commands). Paseo keeps managing

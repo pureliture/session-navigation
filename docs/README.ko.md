@@ -143,13 +143,13 @@ Explorer의 **+ → Session navigation**을 선택하면 데스크톱, 모바일
 Bun 최소 요구 버전은 검증된 최저 버전인 **1.4.4**입니다. npm 게시 후:
 
 ```bash
-omp plugin install @pureliture/manage-context-omp@0.1.0
+omp plugin install @tkdgur1756/manage-context-omp@0.1.1
 ```
 
 게시 전 개발 설치는 `bun run packages/omp/build.ts` 후
 `omp plugin install "$PWD/packages/omp"`로 합니다. OMP 18.18.3은 로컬 tarball을
-직접 받지 않습니다. 패킹한 `pureliture-manage-context-omp-0.1.0.tgz`는
-해당 프로필의 `~/.omp/plugins`에서 `bun add /absolute/path/to/pureliture-manage-context-omp-0.1.0.tgz`로
+직접 받지 않습니다. 패킹한 `tkdgur1756-manage-context-omp-0.1.1.tgz`는
+해당 프로필의 `~/.omp/plugins`에서 `bun add /absolute/path/to/tkdgur1756-manage-context-omp-0.1.1.tgz`로
 설치하고 OMP를 재시작하세요. Python과 별도 core 게시물은 필요하지 않습니다.
 
 이전 Python-spawning 사본인 **`~/.omp/agent/extensions/session-navigation.ts`를 모든 해당
@@ -306,9 +306,10 @@ Python 패키지는 wheel/sdist가 빌드되지만 PyPI 게시 자동화는 아�
 
 ## 배포 / 게시 계획
 
-세 호스트의 준비 버전은 **0.1.0**입니다. 아래 경로는 게시·승인 완료를 주장하지 않습니다.
+프로젝트 릴리스, Paseo npm 패키지, Hermes 카탈로그 항목은 **0.1.0**을 대상으로 하고,
+OMP npm 패키지는 **0.1.1**을 대상으로 합니다. 아래 경로는 게시·승인 완료를 주장하지 않습니다.
 
-- **OMP:** npm `@pureliture/manage-context-omp@0.1.0`.
+- **OMP:** npm `@tkdgur1756/manage-context-omp@0.1.1`.
 - **Paseo:** npm `@tkdgur1756/session-navigation-paseo@0.1.0` 게시 후 검토 레지스트리
   `pureliture/session-navigation`으로 제출합니다. MIT LICENSE와 내장 Worker가 tarball에 포함됩니다.
 - **Hermes:** 공식 카탈로그에서 `subdir: hermes-plugin`과 **40자리 SHA**를 고정합니다.
