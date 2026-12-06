@@ -2,6 +2,7 @@ import type { Row } from "../shared/sessionNav";
 import { messageSummarySnippet, truncateString, utf8ByteLength } from "./outlineGrouping";
 import { childrenForCall, type ChildScope } from "./subagents";
 import { fallbackToolPreview } from "./toolPreview";
+import { attachFallbackRowIdentity } from "./fallbackRowIdentity";
 
 function entryTimelineIndex(entry: any): number | undefined {
   const seq = entry?.seqStart;
@@ -380,7 +381,7 @@ export function buildFallbackTimelineRows(entries: readonly any[]): Row[] {
       const isUser = itemType === "user_message";
       const text = typeof item.text === "string" ? item.text : "";
       const timelineIndex = entryTimelineIndex(entry);
-      result.push({
+      result.push(attachFallbackRowIdentity({
         item_id: rawMsgId,
         tool_call_id: rawMsgId ?? "",
         kind: isUser ? "user" : "assistant",
@@ -394,7 +395,7 @@ export function buildFallbackTimelineRows(entries: readonly any[]): Row[] {
         ...(timelineIndex !== undefined
       ? { timeline_index: timelineIndex, daemon_timeline_seq: timelineIndex }
       : {}),
-      });
+      }, entry));
     } else if (
       itemType === "tool_call" ||
       itemType === "command" ||
@@ -402,10 +403,10 @@ export function buildFallbackTimelineRows(entries: readonly any[]): Row[] {
       itemType === "bash" ||
       itemType === "shell"
     ) {
-      result.push(buildToolCallFallbackRow(entry, item));
+      result.push(attachFallbackRowIdentity(buildToolCallFallbackRow(entry, item), entry));
     } else {
       const eventRow = buildAgentEventFallbackRow(entry, item, itemType, rawMsgId);
-      if (eventRow) result.push(eventRow);
+      if (eventRow) result.push(attachFallbackRowIdentity(eventRow, entry));
     }
   }
   return result;
@@ -431,6 +432,17 @@ export function mergeLinkedParentRows(
       tool_name: parentScope.startsWith("hermes:") ? "delegate_task" : row.tool_name,
     })),
   ];
+}
+
+function withTimelinePosition(row: Row, timelineRow: Row): Row {
+  if (typeof timelineRow.timeline_index !== "number") return row;
+  const next = { ...row, timeline_index: timelineRow.timeline_index };
+  if (typeof timelineRow.daemon_timeline_seq === "number") {
+    next.daemon_timeline_seq = timelineRow.daemon_timeline_seq;
+  } else {
+    delete next.daemon_timeline_seq;
+  }
+  return next;
 }
 
 export function mergeHermesTimelineRows(
@@ -480,15 +492,7 @@ export function mergeHermesTimelineRows(
     if (tRow.kind === "user" || tRow.kind === "assistant" || tRow.kind === "agent") {
       const managed = consumeManagedMessage(messageDedupeKey(tRow));
       if (managed) {
-        merged.push(
-          typeof tRow.timeline_index === "number"
-            ? {
-              ...managed.row,
-              timeline_index: tRow.timeline_index,
-              daemon_timeline_seq: tRow.timeline_index,
-            }
-            : managed.row,
-        );
+        merged.push(withTimelinePosition(managed.row, tRow));
         continue;
       }
       merged.push({ ...tRow, item_id: null, manageable: false });
@@ -496,15 +500,7 @@ export function mergeHermesTimelineRows(
     }
     const managed = tRow.tool_call_id ? managedByCallId.get(tRow.tool_call_id) : undefined;
     if (managed) {
-      merged.push(
-        typeof tRow.timeline_index === "number"
-          ? {
-              ...managed,
-              timeline_index: tRow.timeline_index,
-              daemon_timeline_seq: tRow.timeline_index,
-            }
-          : managed,
-      );
+      merged.push(withTimelinePosition(managed, tRow));
       consumed.add(tRow.tool_call_id);
     } else {
       const hasChild =

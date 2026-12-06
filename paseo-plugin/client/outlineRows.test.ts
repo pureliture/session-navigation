@@ -124,4 +124,9 @@ describe("OutlineEmptyState", () => {
     expect(refresh[0].props.disabled).toBe(true);
     expect(collectText(refresh[0]).join("")).toContain("…");
   });
+
+  test("empty fallback history still distinguishes older-history loading state", () => {
+    const tree = render({ statusMessage: "Loading older activity…" });
+    expect(collectText(tree).join("\n")).toContain("Loading older activity…");
+  });
 });

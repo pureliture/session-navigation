@@ -44,14 +44,30 @@ truncation marker. IDs and metadata remain selectable.
 
 ## Jump-to-chat contract
 
-Jump-to-chat is best-effort. Paseo 0.15.3 has no public plugin API for revealing a
-timeline item. When the desktop host renders its Chat Outline Rail, the plugin first
-uses that host UI: it chooses the nearest prompt tick at or before the target timeline
-sequence, clicks it, and lets the host perform its centered-window fetch and reveal.
-If the rail or a daemon-timeline sequence is unavailable, or the target does not mount
-after the click, the plugin falls back to undocumented renderer internals: virtualized
-DOM scanning plus synthetic scroll and wheel events that prod older-history pagination.
-Any Paseo update can break either host-internal path.
+Jump-to-chat은 best-effort다. Paseo 0.15.3에는 timeline item을 reveal하는 공개
+plugin API가 없다. desktop host가 Chat Outline Rail을 렌더링하면 플러그인은 먼저
+그 host UI를 사용한다. target daemon-timeline sequence에서 양방향으로 가장 가까운
+prompt tick을 고르되 exact tie에서는 앞쪽 tick을 고르고 클릭한 뒤, host의
+centered-window fetch와 reveal을 이용한다. 정확한 target tick이 없어도 가장 가까운
+tick 클릭은 유지한다. 이 클릭이 가져오는 prefetch 이득을 버리지 않기 위해서다.
+
+host의 active-tick 상태는 loading/reading-position signal일 뿐이다. exact
+user-prompt target이어도 성공에는 target row 또는 명확히 식별된 group이 있고
+플러그인의 row navigation이 성공했다는 evidence가 필요하다. target evidence는
+bounded rail wait마다 다시 확인하므로 active-tick signal이 없거나 늦어도 row가
+mount되면 전체 rail timeout을 기다리지 않고 완료할 수 있다. 클릭 전에 이미 active였던
+tick은 target 도착의 증거가 아니다.
+
+rail 대기의 hard cap은 4초다. 그 안에서도 클릭 후 관찰 가능한 진행이 800ms 동안
+없으면 target mount를 성공으로 추정하지 않고 즉시 기존 fallback seek로 전환한다.
+진행은 실제 DOM/상태 변화만 인정한다. 로드된 row 수나 identity 값 집합의 증가,
+scroll position 변화, target을 포함할 수 있는 row/group/message 구조 노드 추가,
+exact prompt tick의 새 active transition이 해당한다. 진행이 계속 관찰되면 hard cap까지
+기다려 느린 host fetch와 prefetch 이득을 보존하지만, hard cap은 연장하지 않는다.
+조기 전환은 성공이 아니라 fallback 시작이다. rail이나 daemon-timeline sequence가 없거나
+유효한 arrival signal이 클릭 후 나타나지 않으면 undocumented renderer internals로
+fallback한다. virtualized DOM scanning과 synthetic scroll/wheel events로 older-history
+pagination을 유도하는 이 경로와 rail 경로는 Paseo update로 깨질 수 있다.
 
 - Outline browsing, read-only Preview, and jumps to rows with a usable ID/identity
   that are already mounted or reachable in the currently loaded/scrollable chat range
@@ -76,9 +92,12 @@ The long-term fix requires host support; see the draft upstream API proposal at
 
 Outline row jump이 rail fast path를 시도하면 플러그인은 perf-diag 모드와 무관하게
 성공·fallback·취소를 `chatJump.outlineRail` 진단 한 건으로 서버에 보고한다.
-여기에는 target/tick seq, tick 수와 발견 여부, click·mount·timeout 시각(rail
-시작 기준 ms), settle/`navigateLoaded` 소요, rail 단계 `result`, 전체 jump
-`final_result`, `rail_phase_ms`·`fallback_ms`·`total_ms`만 포함된다.
+여기에는 target/tick seq, tick 수와 발견 여부, exact tick 여부와 클릭 전 active
+여부, click·mount·timeout 시각(rail 시작 기준 ms), idle fallback 임계값과 발생
+여부·시각, 관찰된 진행 횟수, 도착 대기 방식(`arrival_mode`:
+`active-tick` 또는 `row-mount`)과 도착/timeout 시각, settle/`navigateLoaded`
+소요, rail 단계 `result`, 전체 jump `final_result`,
+`rail_phase_ms`·`fallback_ms`·`total_ms`만 포함된다.
 `total_ms`는 rail 시작부터 전체 jump 종료까지이고, `fallback_ms`는 rail 단계
 이후 fallback seek에 소요된 시간이다. 최상위 `ok`는 전체 jump 성공 여부다.
 seek fallback이 실패 cutoff까지 가면 기존처럼 `chatJump.seek` 실패 진단도 한
@@ -133,6 +152,54 @@ legacy `default` discovery). Local Hermes timelines and mutable tool records are
 directly from `~/.hermes/.../state.db` in read-only mode (`adapter_targets` and the ACP
 timeline back up remote or unmapped sessions).
 Manage requires explicit tool-call IDs; it never chooses cleanup targets automatically.
+
+For display-only fallback timelines, the panel publishes the newest canonical timeline
+page as soon as it arrives, then accumulates older pages in the background and replaces
+the rows once atomically when that read finishes. The outline therefore appears quickly
+without rebuilding the whole list for every page; the final successful read is still the
+same full chronological session history. Pagination is chained only through continuous,
+strictly decreasing cursors in the same epoch. Reset, stale-cursor, gap, rewind,
+replacement, epoch mismatch, cursor regression, or a retirement range overlapping rows
+already loaded in the same chain stops older-page merging instead of combining
+incompatible snapshots; historical retirements outside those loaded ranges remain valid
+page metadata. Cancellation stops further page requests; the host RPC itself cannot
+cancel an already-started page fetch, but post-cancellation row-cache writes are
+suppressed. Each visible panel registers as an independent timeline consumer, so React
+Query dedupe cannot drop one panel's scroll callback and hiding or unmounting one panel
+does not cancel another panel's scan. A reference-counted per-agent timeline observation
+follows the public subscribe/ready/refetch ordering when observation is available. If
+subscribe is missing, throws synchronously, or fails readiness, the history scan still
+loads rows but publishes them only as incomplete data; that scan is not reused as
+complete cache evidence. Rewind, replacement, subscription restore, and
+observation-error events are read from the public `{ agentId, event }` envelope because
+installed SDK type unions can lag the host runtime. Those events downgrade visible rows
+to incomplete while preserving an explicit error state, invalidate both the rows cache
+and cached complete history, block the invalidated scan generation's partial and final
+writes, and trigger a fresh scan; ordinary stream items do not restart history
+pagination. Losing the last observation lease also invalidates cached complete evidence
+because a rewind could otherwise occur while no subscription is active. Manual refresh cancels and discards an
+in-flight scan generation before invalidation so a late stale result cannot overwrite the
+new scan. When completion is proven to be a pure prepend in the same scan or epoch, each
+active panel captures scroll position before the atomic row replacement; append-only updates and
+epoch replacements are not treated as prepends. A banner distinguishes older-history
+loading, partial failure, incomplete cursor states, and refresh failure with preserved
+rows. Empty-state copy is computed from React Query `fetchStatus` rather than the
+permanent pending state of a disabled scoped list query. Zero filter matches and footer
+counts are labeled as partial while older history is not complete rather than presented
+as final session totals. A previously complete list is not collapsed back to a partial
+tail while a refresh is in flight. Rows are never marked complete after an older-page
+failure or cancellation; rows preserved after a failed refresh are tracked separately
+from the freshness/completeness of the current timeline read. The plugin's minimum
+supported host remains 0.15.3. Official 0.15.3 rewind (non-files) rehydrates the
+timeline and publishes a replacement with a new epoch to the subscriber, and a 0.19.1
+daemon sends the same folded replacement to legacy clients without
+`timelineRewindOperations`; rewind-capable modern clients receive rewind instead. The
+plugin therefore treats both replacement and rewind as invalidation evidence rather
+than using a host-version gate. A provider-native rewind can commit and then fail to
+rehydrate, ending with an observation error and no replacement. The plugin surfaces
+that observation error as incomplete/error history; if neither replacement nor an
+observation error is delivered, the host does not provide enough evidence for the
+plugin to detect the rewind.
 
 The plugin ships its embedded Node worker with the shared engine and YAML parser
 bundled inside `server/worker-source.ts`, so no preparation command, runtime

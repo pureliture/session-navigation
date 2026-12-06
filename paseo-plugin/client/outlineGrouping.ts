@@ -1,4 +1,5 @@
 import type { Row } from "../shared/sessionNav";
+import { fallbackRowIdentity } from "./fallbackRowIdentity";
 
 export function fmtBytes(n: number | undefined): string {
   if (n == null) return "0 B";
@@ -74,6 +75,8 @@ export function outlineRowKey(row: Row, index: number): string {
   if (row.item_id) return row.item_id;
   if (row.tool_call_id) return row.tool_call_id;
   if (typeof row.timeline_index === "number") return `timeline:${row.timeline_index}`;
+  const fallbackIdentity = fallbackRowIdentity(row);
+  if (fallbackIdentity !== undefined) return `fallback-entry:${fallbackIdentity}`;
   return `row:${index}`;
 }
 

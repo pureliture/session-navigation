@@ -39,12 +39,26 @@ export interface ClientRailDiag {
   tick_count?: number;
   tick_found?: boolean;
   tick_seq?: number;
+  target_exact_tick?: boolean;
+  tick_active_initially?: boolean;
+  active_tick_observed?: boolean;
+  active_tick_observed_at_ms?: number;
   click_at_ms?: number;
   mount_detected?: boolean;
   mount_detected_at_ms?: number;
   mount_timed_out?: boolean;
   mount_timeout_at_ms?: number;
   mount_timeout_ms?: number;
+  idle_timeout_ms?: number;
+  idle_fallback?: boolean;
+  idle_fallback_at_ms?: number;
+  progress_events?: number;
+  arrival_mode?: string;
+  arrival_detected?: boolean;
+  arrival_detected_at_ms?: number;
+  arrival_timed_out?: boolean;
+  arrival_timeout_at_ms?: number;
+  arrival_timeout_ms?: number;
   settle_ms?: number;
   navigate_ms?: number;
   rail_phase_ms?: number;
@@ -234,6 +248,9 @@ export function recordClientPerf(input: ClientPerfDiagInput): ClientPerfDiagEntr
       "tick_count",
       "tick_seq",
       "mount_timeout_ms",
+      "idle_timeout_ms",
+      "progress_events",
+      "arrival_timeout_ms",
     ] as const) {
       const value = finiteNonNeg(input.rail[key]);
       if (value !== undefined) rail[key] = value;
@@ -242,6 +259,10 @@ export function recordClientPerf(input: ClientPerfDiagInput): ClientPerfDiagEntr
       "click_at_ms",
       "mount_detected_at_ms",
       "mount_timeout_at_ms",
+      "idle_fallback_at_ms",
+      "active_tick_observed_at_ms",
+      "arrival_detected_at_ms",
+      "arrival_timeout_at_ms",
       "settle_ms",
       "navigate_ms",
       "rail_phase_ms",
@@ -255,10 +276,16 @@ export function recordClientPerf(input: ClientPerfDiagInput): ClientPerfDiagEntr
       "tick_found",
       "mount_detected",
       "mount_timed_out",
+      "idle_fallback",
+      "target_exact_tick",
+      "tick_active_initially",
+      "active_tick_observed",
+      "arrival_detected",
+      "arrival_timed_out",
     ] as const) {
       if (typeof input.rail[key] === "boolean") rail[key] = input.rail[key];
     }
-    for (const key of ["result", "final_result"] as const) {
+    for (const key of ["arrival_mode", "result", "final_result"] as const) {
       const value = input.rail[key];
       if (typeof value === "string" && SAFE_CODE_RE.test(value.trim())) {
         rail[key] = value.trim().toLowerCase();

@@ -598,6 +598,7 @@ export function OutlineEmptyState({
   styles,
   agentLabel,
   error,
+  statusMessage = null,
   isRefreshing,
   onRefresh,
   settingsButton,
@@ -606,6 +607,7 @@ export function OutlineEmptyState({
   styles: OutlineEmptyStateStyles;
   agentLabel: string;
   error: string | null;
+  statusMessage?: string | null;
   isRefreshing: boolean;
   onRefresh: () => void;
   settingsButton: ReactNode;
@@ -640,6 +642,7 @@ export function OutlineEmptyState({
         >
           This agent has not started a session or has no recorded activity yet.
         </Text>
+        {statusMessage ? <Text style={styles.errorText}>{statusMessage}</Text> : null}
         {error ? <Text style={styles.errorText}>{error}</Text> : null}
       </View>
     </View>

@@ -413,7 +413,7 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     expect(resetCalls).toBe(1);
   });
 
-  test("SettingsScreen exposes recent structural seek diagnostics", async () => {
+  test("SettingsScreen exposes recent structural jump diagnostics including rail arrival timeouts", async () => {
     const { SettingsScreen } = await import("./settingsScreen");
     setUseOutlineSettingsOverride(() => ({
       status: "ready",
@@ -476,6 +476,65 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
           final_result: "jump-success",
           total_ms: 37.5,
         },
+      }, {
+        plugin: "paseo-client",
+        op: "chatJump.outlineRail",
+        ts: 1700000001500,
+        duration_ms: 25,
+        ok: true,
+        row_count: 1,
+        rail: {
+          target_seq: 20,
+          tick_count: 3,
+          tick_found: true,
+          tick_seq: 20,
+          click_at_ms: 0,
+          mount_detected: false,
+          mount_timed_out: false,
+          mount_timeout_ms: 4000,
+          target_exact_tick: true,
+          tick_active_initially: false,
+          arrival_mode: "active-tick",
+          arrival_detected: true,
+          arrival_detected_at_ms: 0,
+          arrival_timed_out: false,
+          arrival_timeout_ms: 4000,
+          settle_ms: 25,
+          rail_phase_ms: 25,
+          result: "rail-success",
+          final_result: "jump-success",
+          total_ms: 25,
+        },
+      }, {
+        plugin: "paseo-client",
+        op: "chatJump.outlineRail",
+        ts: 1700000002000,
+        duration_ms: 4300,
+        ok: false,
+        error_code: "rail-timeout-fallback",
+        row_count: 3,
+        rail: {
+          target_seq: 20,
+          tick_count: 2,
+          tick_found: true,
+          tick_seq: 10,
+          click_at_ms: 0,
+          mount_detected: false,
+          mount_timed_out: true,
+          mount_timeout_at_ms: 4000,
+          mount_timeout_ms: 4000,
+          target_exact_tick: false,
+          arrival_mode: "row-mount",
+          arrival_detected: false,
+          arrival_timed_out: true,
+          arrival_timeout_at_ms: 4000,
+          arrival_timeout_ms: 4000,
+          rail_phase_ms: 4000,
+          fallback_ms: 300,
+          result: "rail-timeout-fallback",
+          final_result: "jump-failure",
+          total_ms: 4300,
+        },
       }],
     };
 
@@ -489,6 +548,22 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     expect(joined).toContain('"result":"rail-success"');
     expect(joined).toContain('"final_result":"jump-success"');
     expect(joined).toContain('"mount_detected_at_ms":20');
+    expect(joined).toContain('"target_exact_tick":true');
+    expect(joined).toContain('"tick_active_initially":false');
+    expect(joined).toContain('"arrival_mode":"active-tick"');
+    expect(joined).toContain('"arrival_detected":true');
+    expect(joined).toContain('"arrival_timed_out":false');
+    expect(joined).toContain('"target_exact_tick":false');
+    expect(joined).toContain('"arrival_mode":"row-mount"');
+    expect(joined).toContain('"mount_timed_out":true');
+    expect(joined).toContain('"mount_timeout_at_ms":4000');
+    expect(joined).toContain('"arrival_detected":false');
+    expect(joined).toContain('"arrival_timed_out":true');
+    expect(joined).toContain('"arrival_timeout_at_ms":4000');
+    expect(joined).toContain('"arrival_timeout_ms":4000');
+    expect(joined).toContain('"result":"rail-timeout-fallback"');
+    expect(joined).toContain('"final_result":"jump-failure"');
+    expect(joined).not.toContain("message_text");
     expect(joined).not.toContain("secret user prompt");
   });
 

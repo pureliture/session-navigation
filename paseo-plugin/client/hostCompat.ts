@@ -19,11 +19,15 @@ function parseSemver(version?: string | null): [number, number, number] | null {
   return [major, minor, patch];
 }
 
-function meetsMinimumHostVersion(version: [number, number, number]): boolean {
-  const [minMajor, minMinor, minPatch] = MIN_PASEO_VERSION;
+function meetsVersion(version: [number, number, number], minimum: readonly [number, number, number]): boolean {
+  const [minMajor, minMinor, minPatch] = minimum;
   if (version[0] !== minMajor) return version[0] > minMajor;
   if (version[1] !== minMinor) return version[1] > minMinor;
   return version[2] >= minPatch;
+}
+
+function meetsMinimumHostVersion(version: [number, number, number]): boolean {
+  return meetsVersion(version, MIN_PASEO_VERSION);
 }
 
 export function supportedHostVersion(version?: string | null): boolean {

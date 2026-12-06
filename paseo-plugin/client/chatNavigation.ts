@@ -16,6 +16,7 @@ const TURN_SUMMARY = '[data-testid="turn-summary"]';
 const OUTLINE_RAIL = '[data-testid="chat-outline-rail"]';
 const OUTLINE_TICK_PREFIX = "chat-outline-tick-";
 const OUTLINE_RAIL_MOUNT_TIMEOUT_MS = 4000;
+export const OUTLINE_RAIL_IDLE_FALLBACK_MS = 800;
 const FOLLOWING = 4;
 
 const SYSTEM_BLOCK_RE =
@@ -888,8 +889,7 @@ function scopedOutlineRail(root: any): any {
     const rails = Array.from(scope.querySelectorAll?.(OUTLINE_RAIL) ?? []) as any[];
     if (rails.length > 0) {
       const visibleRails = rails.filter(visible);
-      const candidates = visibleRails.length > 0 ? visibleRails : rails;
-      return candidates.length === 1 ? candidates[0] : null;
+      return visibleRails.length === 1 ? visibleRails[0] : null;
     }
     scope = parentDomNode(scope);
   }
@@ -918,25 +918,51 @@ function outlineRailTicks(rail: any): OutlineTick[] {
 }
 
 function pickOutlineTick(ticks: OutlineTick[], targetSeq: number): OutlineTick | null {
-  let preceding: OutlineTick | null = null;
+  let nearest: OutlineTick | null = null;
+  let nearestDistance = Infinity;
   for (const tick of ticks) {
-    if (tick.seq > targetSeq) break;
-    preceding = tick;
+    const distance = Math.abs(tick.seq - targetSeq);
+    if (
+      distance < nearestDistance ||
+      (distance === nearestDistance && nearest !== null && tick.seq < nearest.seq)
+    ) {
+      nearest = tick;
+      nearestDistance = distance;
+    }
   }
-  return preceding ?? ticks[0] ?? null;
+  return nearest;
 }
 
-function waitForAnimationFrames(doc: any, count: number): Promise<void> {
+function outlineTickNodeIsActive(node: any): boolean {
+  return node?.getAttribute?.("aria-selected") === "true";
+}
+
+function outlineRailTickIsActive(rail: any, seq: number): boolean {
+  const tick = outlineRailTicks(rail).find((candidate) => candidate.seq === seq);
+  return Boolean(tick && outlineTickNodeIsActive(tick.node));
+}
+
+function waitForAnimationFrames(doc: any, count: number, timeoutMs = count * 50): Promise<void> {
   const view = doc?.defaultView;
+  const setTimer = typeof view?.setTimeout === "function" ? view.setTimeout.bind(view) : setTimeout;
+  const clearTimer = typeof view?.clearTimeout === "function" ? view.clearTimeout.bind(view) : clearTimeout;
   const raf = typeof view?.requestAnimationFrame === "function"
     ? view.requestAnimationFrame.bind(view)
     : null;
-  if (!raf) return new Promise<void>((resolve) => setTimeout(resolve, 50));
+  if (!raf) return new Promise<void>((resolve) => setTimer(resolve, 50));
   return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimer(timer);
+      resolve();
+    };
+    const timer = setTimer(finish, Math.max(0, timeoutMs));
     let remaining = count;
     const step = () => {
       remaining -= 1;
-      if (remaining <= 0) resolve();
+      if (remaining <= 0) finish();
       else raf(step);
     };
     raf(step);
@@ -972,9 +998,93 @@ function waitForMutationOrFrame(doc: any, root: any): Promise<void> {
 
 function railTargetMounted(root: any, rows: Row[], row: Row, targetIdx: number): boolean {
   if (findIdentity(root, row)) return true;
-  if (paseoSystemMessageId(row)) return true;
+  if (paseoSystemMessageId(row)) return false;
   const { indices: mounted } = mountedRowIndices(root, rows);
   return Boolean(findRowMessageNode(root, rows, targetIdx, row, mounted));
+}
+
+function finiteDomNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function railProgressSnapshot(root: any): {
+  identityNodeCount: number;
+  identityValues: string[];
+  positionValues: string[];
+  structuralNodeCount: number;
+  scrollTop: number;
+  scrollHeight: number;
+} {
+  const identitySelector = IDENTITY_ATTRIBUTES.map((attr) => `[${attr}]`).join(", ");
+  const nodes = Array.from(root?.querySelectorAll?.(identitySelector) ?? []) as any[];
+  const identityValues: string[] = [];
+  for (const node of nodes) {
+    for (const attr of IDENTITY_ATTRIBUTES) {
+      const value = node?.getAttribute?.(attr);
+      if (typeof value === "string" && value) identityValues.push(value);
+    }
+  }
+  const structuralSelector = [
+    ROW,
+    TURN_SUMMARY,
+    GROUP,
+    BADGE,
+    '[data-testid="user-message"]',
+    '[data-testid="assistant-message"]',
+  ].join(", ");
+  const structuralNodes = new Set(Array.from(root?.querySelectorAll?.(structuralSelector) ?? []) as any[]);
+  const positionValues = (Array.from(root?.querySelectorAll?.("[data-index]") ?? []) as any[])
+    .map((node) => node?.getAttribute?.("data-index"))
+    .filter((value): value is string => typeof value === "string" && value.length > 0);
+  return {
+    identityNodeCount: nodes.length,
+    identityValues,
+    positionValues,
+    structuralNodeCount: structuralNodes.size,
+    scrollTop: finiteDomNumber(root?.scrollTop),
+    scrollHeight: finiteDomNumber(root?.scrollHeight),
+  };
+}
+
+function createRailProgressObserver(root: any): () => boolean {
+  const initial = railProgressSnapshot(root);
+  let maxIdentityNodeCount = initial.identityNodeCount;
+  let maxStructuralNodeCount = initial.structuralNodeCount;
+  let maxScrollHeight = initial.scrollHeight;
+  let lastScrollTop = initial.scrollTop;
+  const seenIdentityValues = new Set(initial.identityValues);
+  const seenPositionValues = new Set(initial.positionValues);
+  return () => {
+    const next = railProgressSnapshot(root);
+    let progressed = false;
+    if (next.identityNodeCount > maxIdentityNodeCount) {
+      maxIdentityNodeCount = next.identityNodeCount;
+      progressed = true;
+    }
+    for (const value of next.identityValues) {
+      if (seenIdentityValues.has(value)) continue;
+      seenIdentityValues.add(value);
+      progressed = true;
+    }
+    for (const value of next.positionValues) {
+      if (seenPositionValues.has(value)) continue;
+      seenPositionValues.add(value);
+      progressed = true;
+    }
+    if (next.structuralNodeCount > maxStructuralNodeCount) {
+      maxStructuralNodeCount = next.structuralNodeCount;
+      progressed = true;
+    }
+    if (next.scrollHeight > maxScrollHeight) {
+      maxScrollHeight = next.scrollHeight;
+      progressed = true;
+    }
+    if (next.scrollTop !== lastScrollTop) {
+      lastScrollTop = next.scrollTop;
+      progressed = true;
+    }
+    return progressed;
+  };
 }
 
 type OutlineRailTrace = {
@@ -1044,6 +1154,11 @@ async function tryOutlineRailJump(
     mount_detected: false,
     mount_timed_out: false,
     mount_timeout_ms: OUTLINE_RAIL_MOUNT_TIMEOUT_MS,
+    idle_timeout_ms: OUTLINE_RAIL_IDLE_FALLBACK_MS,
+    progress_events: 0,
+    arrival_detected: false,
+    arrival_timed_out: false,
+    arrival_timeout_ms: OUTLINE_RAIL_MOUNT_TIMEOUT_MS,
   };
   const finish = (
     result: ClientRailJumpResult,
@@ -1069,25 +1184,69 @@ async function tryOutlineRailJump(
   railDiag.tick_found = Boolean(tick);
   if (!tick) return finish("rail-no-tick-fallback", "fallback");
   railDiag.tick_seq = tick.seq;
-  railDiag.click_at_ms = elapsedSince(startedAt);
-  try { tick.node.click(); } catch { return finish("rail-click-error-fallback", "fallback"); }
-
+  const exactPromptTick = row.kind === "user" && tick.seq === targetSeq;
+  const tickActiveInitially = exactPromptTick && outlineTickNodeIsActive(tick.node);
+  const useActiveTickArrival = exactPromptTick && !tickActiveInitially;
+  railDiag.target_exact_tick = exactPromptTick;
+  if (exactPromptTick) railDiag.tick_active_initially = tickActiveInitially;
+  railDiag.arrival_mode = useActiveTickArrival ? "active-tick" : "row-mount";
   const doc = options.document ?? (globalThis as unknown as { document?: any }).document;
-  const deadline = now() + OUTLINE_RAIL_MOUNT_TIMEOUT_MS;
+  const deadline = startedAt + OUTLINE_RAIL_MOUNT_TIMEOUT_MS;
   const wait = options.afterLoad ?? (() => waitForMutationOrFrame(doc, root));
+  railDiag.click_at_ms = elapsedSince(startedAt);
+  const observeRailProgress = createRailProgressObserver(root);
+  try { tick.node.click(); } catch { return finish("rail-click-error-fallback", "fallback"); }
+  let lastProgressAt = now();
+  let activeTickSettled = false;
   for (;;) {
     if (version !== navigationVersion) return finish("rail-cancelled", "cancelled");
-    if (railTargetMounted(root, rows, row, targetIdx)) {
+
+    const targetMounted = railTargetMounted(root, rows, row, targetIdx);
+    if (useActiveTickArrival && !targetMounted && !activeTickSettled) {
+      if (outlineRailTickIsActive(rail, targetSeq)) {
+        const detectedAtMs = elapsedSince(startedAt);
+        lastProgressAt = now();
+        railDiag.progress_events = (railDiag.progress_events ?? 0) + 1;
+        const settleStartedAt = now();
+        const settle = options.afterLoad ?? (() => waitForAnimationFrames(doc, 3, Math.min(150, deadline - now())));
+        if (!(await navigationDelay(settle, options.cancellation))) {
+          railDiag.settle_ms = elapsedSince(settleStartedAt);
+          return finish("rail-cancelled", "cancelled");
+        }
+        railDiag.settle_ms = elapsedSince(settleStartedAt);
+        if (version !== navigationVersion) return finish("rail-cancelled", "cancelled");
+        if (now() >= deadline) {
+          railDiag.arrival_timed_out = true;
+          railDiag.arrival_timeout_at_ms = elapsedSince(startedAt);
+          return finish("rail-timeout-fallback", "fallback");
+        }
+        if (!outlineRailTickIsActive(rail, targetSeq)) continue;
+        activeTickSettled = true;
+        railDiag.active_tick_observed = true;
+        railDiag.active_tick_observed_at_ms = detectedAtMs;
+      }
+    } else if (targetMounted) {
+      const detectedAtMs = elapsedSince(startedAt);
       railDiag.mount_detected = true;
-      railDiag.mount_detected_at_ms = elapsedSince(startedAt);
+      railDiag.mount_detected_at_ms = detectedAtMs;
+      railDiag.arrival_detected = true;
+      railDiag.arrival_detected_at_ms = detectedAtMs;
       const settleStartedAt = now();
-      const settle = options.afterLoad ?? (() => waitForAnimationFrames(doc, 3));
+      const settle = options.afterLoad ?? (() => waitForAnimationFrames(doc, 3, Math.min(150, deadline - now())));
       if (!(await navigationDelay(settle, options.cancellation))) {
         railDiag.settle_ms = elapsedSince(settleStartedAt);
         return finish("rail-cancelled", "cancelled");
       }
       railDiag.settle_ms = elapsedSince(settleStartedAt);
       if (version !== navigationVersion) return finish("rail-cancelled", "cancelled");
+      if (now() >= deadline) {
+        const timeoutAtMs = elapsedSince(startedAt);
+        railDiag.mount_timed_out = true;
+        railDiag.mount_timeout_at_ms = timeoutAtMs;
+        railDiag.arrival_timed_out = true;
+        railDiag.arrival_timeout_at_ms = timeoutAtMs;
+        return finish("rail-timeout-fallback", "fallback");
+      }
       const navigateStartedAt = now();
       const navigated = await navigateLoaded(row, rows, root, version, options);
       railDiag.navigate_ms = elapsedSince(navigateStartedAt);
@@ -1095,10 +1254,25 @@ async function tryOutlineRailJump(
         ? finish("rail-success", "success")
         : finish("rail-navigate-fallback", "fallback");
     }
+
     if (now() >= deadline) {
-      railDiag.mount_timed_out = true;
-      railDiag.mount_timeout_at_ms = elapsedSince(startedAt);
+      const timeoutAtMs = elapsedSince(startedAt);
+      if (!useActiveTickArrival) {
+        railDiag.mount_timed_out = true;
+        railDiag.mount_timeout_at_ms = timeoutAtMs;
+      }
+      railDiag.arrival_timed_out = true;
+      railDiag.arrival_timeout_at_ms = timeoutAtMs;
       return finish("rail-timeout-fallback", "fallback");
+    }
+    if (observeRailProgress()) {
+      lastProgressAt = now();
+      railDiag.progress_events = (railDiag.progress_events ?? 0) + 1;
+    }
+    if (elapsedSince(lastProgressAt) >= OUTLINE_RAIL_IDLE_FALLBACK_MS) {
+      railDiag.idle_fallback = true;
+      railDiag.idle_fallback_at_ms = elapsedSince(startedAt);
+      return finish("rail-idle-fallback", "fallback");
     }
     if (!(await navigationDelay(wait, options.cancellation))) return finish("rail-cancelled", "cancelled");
   }
@@ -1613,7 +1787,7 @@ async function navigate(
     }
   }
   const root = pickChatRoot(doc, rows.length > 0 ? rows : [row], row, options.visibleOnly);
-  if (!root) {
+  if (!root || !visible(root)) {
     if (failure) failure.kind = "unavailable";
     return false;
   }
@@ -2310,7 +2484,14 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
         return preferLast ? matchingBadges[matchingBadges.length - 1] : matchingBadges[0];
       }
     }
-    if (badges.length === members.length) return badges[members.indexOf(row)] ?? null;
+    if (badges.length === members.length) {
+      const corroborated = members.some((member, index) => {
+        const needles = textNeedles([toolHint(member), member.summary_line, ...messageHints(member)]);
+        const raw = badges[index]?.textContent ?? "";
+        return needles.some((needle) => matchesNeedle(raw, needle));
+      });
+      if (corroborated) return badges[members.indexOf(row)] ?? null;
+    }
     return null;
   };
   if (!group && !direct && !options.turnExpanded) {
@@ -2319,7 +2500,7 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
       const { summary } = turn;
       if (turnCollapsed(root, turn)) {
         const button = summary.querySelector?.('button, [role="button"]') ?? summary;
-        try { button.click(); } catch { return highlightAndScroll(summary, groupHlOpts); }
+        try { button.click(); } catch { return false; }
         const wait = options.afterExpand ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
         for (let attempt = 0; attempt < 4; attempt++) {
           if (!(await navigationDelay(wait, options.cancellation))) return false;
@@ -2338,7 +2519,7 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
       const badges = turnNodes(root, turn, BADGE);
       const matched = pickMemberBadge(badges);
       if (matched) return highlightAndScroll(matched, groupHlOpts);
-      return highlightAndScroll(summary, groupHlOpts);
+      return false;
     }
   }
   if (!group) {
@@ -2353,11 +2534,9 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
   const toggle = group.querySelector('[role="button"][aria-expanded]');
   const collapsed = toggle?.getAttribute("aria-expanded") === "false";
   const viewportWidth = doc?.defaultView?.innerWidth;
-  if (collapsed && typeof viewportWidth === "number" && viewportWidth < 600) {
-    return highlightAndScroll(group, groupHlOpts);
-  }
+  if (collapsed && typeof viewportWidth === "number" && viewportWidth < 600) return false;
   if (collapsed) {
-    try { toggle.click(); } catch { return highlightAndScroll(group, groupHlOpts); }
+    try { toggle.click(); } catch { return false; }
   }
   const afterExpand = options.afterExpand ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
   for (let attempt = 0; attempt < (collapsed ? 4 : 1); attempt++) {
@@ -2379,5 +2558,5 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
     const matched = pickMemberBadge(badges);
     if (matched) return highlightAndScroll(matched, groupHlOpts);
   }
-  return highlightAndScroll(group, groupHlOpts);
+  return false;
 }

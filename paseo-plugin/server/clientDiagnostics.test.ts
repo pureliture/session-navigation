@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -77,6 +77,73 @@ function railDiagnostic(ts: number): ClientRailJumpDiagnostic {
   };
 }
 
+function legacyActiveTickRailDiagnostic(ts: number): ClientRailJumpDiagnostic {
+  return {
+    plugin: "paseo-client",
+    op: "chatJump.outlineRail",
+    ts,
+    duration_ms: 25,
+    ok: true,
+    row_count: 1,
+    rail: {
+      target_seq: 20,
+      tick_count: 3,
+      tick_found: true,
+      tick_seq: 20,
+      click_at_ms: 0,
+      mount_detected: false,
+      mount_timed_out: false,
+      mount_timeout_ms: 4000,
+      target_exact_tick: true,
+      tick_active_initially: false,
+      arrival_mode: "active-tick",
+      arrival_detected: true,
+      arrival_detected_at_ms: 0,
+      arrival_timed_out: false,
+      arrival_timeout_ms: 4000,
+      settle_ms: 25,
+      rail_phase_ms: 25,
+      result: "rail-success",
+      final_result: "jump-success",
+      total_ms: 25,
+    },
+  };
+}
+
+function railTimeoutDiagnostic(ts: number): ClientRailJumpDiagnostic {
+  return {
+    plugin: "paseo-client",
+    op: "chatJump.outlineRail",
+    ts,
+    duration_ms: 4300,
+    ok: false,
+    error_code: "rail-timeout-fallback",
+    row_count: 3,
+    rail: {
+      target_seq: 20,
+      tick_count: 2,
+      tick_found: true,
+      tick_seq: 10,
+      click_at_ms: 0,
+      mount_detected: false,
+      mount_timed_out: true,
+      mount_timeout_at_ms: 4000,
+      mount_timeout_ms: 4000,
+      target_exact_tick: false,
+      arrival_mode: "row-mount",
+      arrival_detected: false,
+      arrival_timed_out: true,
+      arrival_timeout_at_ms: 4000,
+      arrival_timeout_ms: 4000,
+      rail_phase_ms: 4000,
+      fallback_ms: 300,
+      result: "rail-timeout-fallback",
+      final_result: "jump-failure",
+      total_ms: 4300,
+    },
+  };
+}
+
 function withDiagnosticsFile<T>(fn: (file: string) => T): T {
   const dir = mkdtempSync(join(tmpdir(), "session-nav-diagnostics-"));
   const file = join(dir, "seek-diagnostics.jsonl");
@@ -138,6 +205,58 @@ test("successful rail diagnostics are strict, retrievable, durable, and structur
     const withText = {
       ...input,
       rail: { ...input.rail, tick_label: "secret user prompt" },
+    };
+    expect(ClientRailJumpDiagnosticSchema.safeParse(withText).success).toBe(false);
+    expect(reportClientDiagnostic(withText as unknown as ClientRailJumpDiagnostic)).toEqual({
+      ok: false,
+      error: "invalid_diagnostic",
+    });
+    expect(readFileSync(file, "utf8")).not.toContain("secret user prompt");
+  });
+});
+
+test("row-mount timeout fields survive ring, JSONL, reload, and legacy active-tick records", () => {
+  withDiagnosticsFile((file) => {
+    const legacy = railDiagnostic(1700000000500);
+    const legacyActiveTick = legacyActiveTickRailDiagnostic(1700000000750);
+    expect(ClientRailJumpDiagnosticSchema.safeParse(legacyActiveTick).success).toBe(true);
+    writeFileSync(
+      file,
+      `${JSON.stringify(legacy)}\n${JSON.stringify(legacyActiveTick)}\n`,
+      "utf8",
+    );
+
+    const input = railTimeoutDiagnostic(1700000001000);
+    expect(reportClientDiagnostic(input)).toEqual({ ok: true });
+
+    const inMemory = listClientDiagnostics({ limit: 10 });
+    expect(inMemory.ok).toBe(true);
+    expect(inMemory.entries).toEqual([legacy, legacyActiveTick, input]);
+
+    const persisted = readFileSync(file, "utf8");
+    expect(persisted).toContain('"target_exact_tick":false');
+    expect(persisted).toContain('"arrival_mode":"row-mount"');
+    expect(persisted).toContain('"mount_timed_out":true');
+    expect(persisted).toContain('"mount_timeout_at_ms":4000');
+    expect(persisted).toContain('"arrival_detected":false');
+    expect(persisted).toContain('"arrival_timed_out":true');
+    expect(persisted).toContain('"arrival_timeout_at_ms":4000');
+    expect(persisted).toContain('"arrival_timeout_ms":4000');
+    expect(persisted).toContain('"result":"rail-timeout-fallback"');
+    expect(persisted).toContain('"final_result":"jump-failure"');
+    expect(persisted).toContain('"tick_active_initially":false');
+    expect(persisted).toContain('"arrival_mode":"active-tick"');
+    expect(persisted).toContain('"arrival_detected":true');
+
+    resetClientSeekDiagnosticsForTest();
+    const reloaded = listClientDiagnostics({ limit: 10 });
+    expect(reloaded.ok).toBe(true);
+    expect(reloaded.entries).toEqual([legacy, legacyActiveTick, input]);
+
+    const withText = {
+      ...input,
+      message_text: "secret user prompt",
+      rail: { ...input.rail, message_text: "secret user prompt" },
     };
     expect(ClientRailJumpDiagnosticSchema.safeParse(withText).success).toBe(false);
     expect(reportClientDiagnostic(withText as unknown as ClientRailJumpDiagnostic)).toEqual({

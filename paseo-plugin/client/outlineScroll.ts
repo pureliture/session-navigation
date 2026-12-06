@@ -545,6 +545,11 @@ export class OutlineScrollDriver {
     return m.scrollHeight > 0 && m.clientHeight > 0;
   }
 
+  /** True only after the host has positively reported a collapsed/hidden layout. */
+  isLayoutCollapsed(): boolean {
+    return this.collapsed;
+  }
+
   maybeSync(
     list: OutlineScrollListHandle | null | undefined,
     state: OutlineScrollStateSnapshot,
