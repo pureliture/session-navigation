@@ -35,6 +35,14 @@ def _decode_output(output: Any) -> dict[str, Any] | None:
     return decoded if isinstance(decoded, dict) else None
 
 
+def is_background_review_denial(output: Any) -> bool:
+    decoded = _decode_output(output)
+    if decoded is None or "ok" in decoded:
+        return False
+    error = decoded.get("error")
+    return isinstance(error, str) and error.startswith("Background review denied non-whitelisted tool: ")
+
+
 def is_host_denial(output: Any) -> bool:
     decoded = _decode_output(output)
     if decoded is None or "ok" in decoded:
@@ -43,7 +51,7 @@ def is_host_denial(output: Any) -> bool:
     if not isinstance(error, str):
         return False
     return (
-        error.startswith("Background review denied non-whitelisted tool: ")
+        is_background_review_denial(output)
         or (error.startswith("Tool '") and error.endswith("denied: not in this thread's tool whitelist"))
     )
 
@@ -96,11 +104,11 @@ def _parts_text(value: Any) -> str | None:
     return None
 
 
-def navigation_stop_reason(api_mode: str, request: dict[str, Any], after_index: int, is_navigation_call: Callable[[str, str], bool]) -> str | None:
+def _navigation_outputs(api_mode: str, request: dict[str, Any], after_index: int, is_navigation_call: Callable[[str, str], bool]) -> list[str]:
     ids = navigation_call_ids(api_mode, request, is_navigation_call, after_index)
     if not ids:
-        return None
-    disabled = False
+        return []
+    outputs = []
     for item in _items(api_mode, request)[after_index + 1:]:
         if not isinstance(item, dict):
             continue
@@ -112,13 +120,26 @@ def navigation_stop_reason(api_mode: str, request: dict[str, Any], after_index: 
             if item.get("type") != "function_call_output" or item.get("call_id") not in ids:
                 continue
             output = _parts_text(item.get("output"))
-        if output is None:
-            continue
+        if output is not None:
+            outputs.append(output)
+    return outputs
+
+
+def navigation_stop_reason(api_mode: str, request: dict[str, Any], after_index: int, is_navigation_call: Callable[[str, str], bool]) -> str | None:
+    disabled = False
+    for output in _navigation_outputs(api_mode, request, after_index, is_navigation_call):
         if is_host_denial(output):
             return "denied"
         if _is_plugin_disabled(output):
             disabled = True
     return "disabled" if disabled else None
+
+
+def navigation_has_background_review_denial(api_mode: str, request: dict[str, Any], after_index: int, is_navigation_call: Callable[[str, str], bool]) -> bool:
+    return any(
+        is_background_review_denial(output)
+        for output in _navigation_outputs(api_mode, request, after_index, is_navigation_call)
+    )
 
 
 def turn_denied(api_mode: str, request: dict[str, Any], after_index: int, is_navigation_call: Callable[[str, str], bool]) -> bool:

@@ -1,6 +1,7 @@
 """Restricted Hermes fork isolation contracts."""
 from __future__ import annotations
 
+import copy
 import json
 
 import pytest
@@ -99,6 +100,31 @@ def _conversation(out, mode):
     return out["messages"] if mode == "chat_completions" else out["input"]
 
 
+def _frame(content, section_id):
+    return (f"## Plugin Context: {section_id}\n"
+            f"<!-- hermes-plugin-section-chars:{len(content)} -->\n\n{content}")
+
+
+def _container(*frames):
+    return ("<!-- hermes-plugin-sections:start -->\n"
+            + "\n\n".join(frames)
+            + "\n<!-- hermes-plugin-sections:end -->")
+
+
+def _with_system_text(request, mode, text):
+    if mode == "chat_completions":
+        request["messages"] = [{"role": "system", "content": text}, *request["messages"]]
+    else:
+        request["instructions"] = text
+    return request
+
+
+def _system_text(request, mode):
+    if mode == "chat_completions":
+        return request["messages"][0]["content"]
+    return request["instructions"]
+
+
 def _assert_not_published(state, session, call_id):
     scope = plugin.scope_for(state, session)
     scope_key = scope.scope_key()
@@ -126,6 +152,216 @@ def test_background_review_prompt_shape_is_narrow_compatibility_guard():
     assert isolation.is_background_review(REVIEW_PROMPT) is True
     assert isolation.is_background_review(REVIEW_TRAILER_ONLY) is False
     assert isolation.is_background_review("Review this.\n\n" + REVIEW_TRAILER_ONLY) is False
+
+
+@pytest.mark.parametrize("mode", ["chat_completions", "codex_responses"])
+@pytest.mark.parametrize("form", ["framed", "stale", "dynamic", "none"])
+@pytest.mark.parametrize("restricted_case", ["prompt", "denied"])
+def test_restricted_review_requests_strip_only_manage_context_supervision(mode, form, restricted_case):
+    section = plugin.SUPERVISION_SECTION_TEXT
+    other_frame = _frame("Other plugin guidance.", "other.plugin")
+    supervision_frame = _frame(section, plugin.SUPERVISION_SECTION_ID)
+    stale_frame = _frame("Old cleanup guidance without tool calls.", plugin.SUPERVISION_SECTION_ID)
+    if form == "framed":
+        system_text = "Parent system prefix.\n\n" + _container(supervision_frame, other_frame)
+    elif form == "stale":
+        system_text = "Parent system prefix.\n\n" + _container(stale_frame, other_frame)
+    elif form == "dynamic":
+        system_text = "Parent system prefix.\n\n" + _container(other_frame) + "\n\n" + section
+    else:
+        system_text = "Parent system prefix.\n\n" + _container(other_frame)
+
+    if restricted_case == "prompt":
+        request = _request(mode, user_text=REVIEW_PROMPT, denial_output=None, phantom=False)
+        expected_reason = "restricted_context=background_review"
+    else:
+        request = _request(mode, denial_output=DENIAL, phantom=False)
+        expected_reason = "restricted_context=denied"
+    request = _with_system_text(request, mode, system_text)
+    original = copy.deepcopy(request)
+
+    result = _run(_state(), request, mode, session=f"supervision-{mode}-{form}-{restricted_case}")
+    outgoing = result["request"]
+    outgoing_system = _system_text(outgoing, mode)
+
+    assert result["reason"].endswith(expected_reason)
+    assert section not in outgoing_system
+    assert "Old cleanup guidance without tool calls." not in outgoing_system
+    assert plugin.SUPERVISION_SECTION_ID not in outgoing_system
+    assert "Other plugin guidance." in outgoing_system
+    assert "## Plugin Context: other.plugin" in outgoing_system
+    assert outgoing["tools"] == original["tools"]
+    assert "tool_choice" not in outgoing
+    assert request == original
+    if form == "none":
+        assert outgoing_system == system_text
+
+
+@pytest.mark.parametrize("mode", ["chat_completions", "codex_responses"])
+@pytest.mark.parametrize("flag_case", ["is_auxiliary", "aux_task", "side_question"])
+def test_review_prompt_precedes_auxiliary_flags_for_supervision_strip(mode, flag_case):
+    section = plugin.SUPERVISION_SECTION_TEXT
+    request = _request(mode, user_text=REVIEW_PROMPT, denial_output=None, phantom=False)
+    request = _with_system_text(request, mode, "Parent system prefix.\n\n" + section)
+    original = copy.deepcopy(request)
+    kwargs = {}
+    if flag_case == "is_auxiliary":
+        kwargs["is_auxiliary"] = True
+    elif flag_case == "aux_task":
+        kwargs["aux_task"] = "plugin:background-review"
+    else:
+        kwargs["turn_id"] = "turn-1:side_question"
+
+    result = _run(_state(), request, mode, session=f"review-precedence-{mode}-{flag_case}", **kwargs)
+
+    assert result["reason"].endswith("restricted_context=background_review")
+    assert section not in _system_text(result["request"], mode)
+    assert result["request"]["tools"] == original["tools"]
+    assert request == original
+
+
+def _restricted_flag_kwargs(flag_case):
+    if flag_case == "is_auxiliary":
+        return {"is_auxiliary": True}
+    if flag_case == "aux_task":
+        return {"aux_task": "plugin:background-review"}
+    return {"turn_id": "turn-1:side_question"}
+
+
+@pytest.mark.parametrize("mode", ["chat_completions", "codex_responses"])
+@pytest.mark.parametrize("flag_case", ["is_auxiliary", "aux_task", "side_question"])
+def test_exact_review_denial_precedes_auxiliary_flags(mode, flag_case):
+    section = plugin.SUPERVISION_SECTION_TEXT
+    request = _request(mode, denial_output=DENIAL, phantom=False)
+    request = _with_system_text(request, mode, "Parent system prefix.\n\n" + section)
+    original = copy.deepcopy(request)
+
+    result = _run(
+        _state(), request, mode,
+        session=f"denial-precedence-{mode}-{flag_case}",
+        **_restricted_flag_kwargs(flag_case),
+    )
+
+    assert result["reason"].endswith("restricted_context=denied")
+    assert section not in _system_text(result["request"], mode)
+    assert result["request"]["tools"] == original["tools"]
+    assert request == original
+
+
+@pytest.mark.parametrize("mode", ["chat_completions", "codex_responses"])
+@pytest.mark.parametrize("case", ["past", "generic"])
+def test_past_or_generic_denial_does_not_override_auxiliary(mode, case):
+    output = DENIAL if case == "past" else WHITELIST_DENIAL
+    request = _request(mode, denial_output=output, phantom=False)
+    if case == "past":
+        key = "messages" if mode == "chat_completions" else "input"
+        request[key].append(_user_message(mode, "A newer ordinary user request."))
+    request = _with_system_text(request, mode, "Parent system prefix.")
+    original = copy.deepcopy(request)
+
+    result = _run(
+        _state(), request, mode,
+        session=f"denial-negative-{mode}-{case}",
+        is_auxiliary=True,
+    )
+
+    assert result["reason"].endswith("restricted_context=auxiliary")
+    assert "restricted_context=denied" not in result["reason"]
+    assert plugin.SUPERVISION_SECTION_TEXT in _system_text(result["request"], mode)
+    assert request == original
+
+
+@pytest.mark.parametrize("mode", ["chat_completions", "codex_responses"])
+def test_user_quoted_guidance_is_not_removed_from_review_request(mode):
+    section = plugin.SUPERVISION_SECTION_TEXT
+    request = _request(mode, user_text=REVIEW_PROMPT, denial_output=None, phantom=False)
+    key = "messages" if mode == "chat_completions" else "input"
+    request[key].insert(0, _user_message(mode, "Quoted guidance follows:\n" + section))
+    request = _with_system_text(request, mode, "Parent system prefix.\n\n" + section)
+
+    result = _run(_state(), request, mode, session=f"quoted-review-{mode}")
+    conversation_texts = []
+    for message in _conversation(result["request"], mode):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            conversation_texts.append(content)
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and isinstance(block.get("text"), str):
+                    conversation_texts.append(block["text"])
+
+    assert section not in _system_text(result["request"], mode)
+    assert any("Quoted guidance follows:\n" + section in text for text in conversation_texts)
+
+
+@pytest.mark.parametrize("mode", ["chat_completions", "codex_responses"])
+def test_plain_auxiliary_keeps_existing_dynamic_supervision_contract(mode):
+    request = _request(mode, user_text="Summarize this small detail.", phantom=False)
+    request = _with_system_text(request, mode, "Parent system prefix.")
+    result = _run(_state(), request, mode, session=f"plain-aux-{mode}", is_auxiliary=True)
+    assert result["reason"].endswith("restricted_context=auxiliary")
+    assert plugin.SUPERVISION_SECTION_TEXT in _system_text(result["request"], mode)
+
+
+@pytest.mark.parametrize("mode", ["chat_completions", "codex_responses"])
+def test_review_step_db_error_fail_open_strips_supervision_without_hidden(mode, monkeypatch):
+    section = plugin.SUPERVISION_SECTION_TEXT
+    request = _request(mode, user_text=REVIEW_PROMPT, denial_output=None, phantom=False)
+    request = _with_system_text(request, mode, "Parent system prefix.\n\n" + section)
+    original = copy.deepcopy(request)
+
+    def db_error_step(_engine, _store, _scope, _api_mode, payload, **_kwargs):
+        return {"request": copy.deepcopy(payload), "applied": [], "skipped": [],
+                "trace": {"reason": "db_error", "found": 0, "skipped": 0}}
+
+    monkeypatch.setattr(adapter.factories, "_engine_step", db_error_step)
+    result = _run(_state(), request, mode, session=f"review-db-error-{mode}")
+
+    assert result["reason"] == "db_error_persistence_failed_request_fail_open"
+    assert result["pending"] is True
+    assert section not in _system_text(result["request"], mode)
+    assert request == original
+
+
+@pytest.mark.parametrize("mode", ["chat_completions", "codex_responses"])
+def test_review_step_exception_no_hidden_fallback_strips_supervision(mode, monkeypatch):
+    section = plugin.SUPERVISION_SECTION_TEXT
+    request = _request(mode, user_text=REVIEW_PROMPT, denial_output=None, phantom=False)
+    request = _with_system_text(request, mode, "Parent system prefix.\n\n" + section)
+    original = copy.deepcopy(request)
+
+    def broken_step(*_args, **_kwargs):
+        raise RuntimeError("storage write failed")
+
+    monkeypatch.setattr(adapter.factories, "_engine_step", broken_step)
+    monkeypatch.setattr(
+        adapter.factories,
+        "_load_protection_state",
+        lambda *_args, **_kwargs: (None, [], set(), []),
+    )
+    result = _run(_state(), request, mode, session=f"review-fallback-{mode}")
+
+    assert result["reason"] == "db_error_persistence_failed_request_fail_open"
+    assert result["pending"] is True
+    assert section not in _system_text(result["request"], mode)
+    assert request == original
+
+
+@pytest.mark.parametrize("mode", ["chat_completions", "codex_responses"])
+def test_normal_request_keeps_dynamic_supervision_available(mode):
+    request = _request(mode, user_text="Inspect the seed output.", phantom=False)
+    request = _with_system_text(request, mode, "Parent system prefix.")
+    original = copy.deepcopy(request)
+
+    result = _run(_state(), request, mode, session=f"supervision-normal-{mode}")
+    outgoing_system = _system_text(result["request"], mode)
+
+    assert "restricted_context" not in result["reason"]
+    assert outgoing_system.count(plugin.SUPERVISION_SECTION_TEXT) == 1
+    assert result["request"]["tools"] == original["tools"]
+    assert request == original
 
 
 @pytest.mark.parametrize("mode", ["chat_completions", "codex_responses"])

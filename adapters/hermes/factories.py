@@ -88,7 +88,13 @@ from .allowlist import AdapterRejected, filter_invocation
 from session_navigation.engine import SessionNavigationEngine
 from session_navigation.transport import Summarizer, SummarizerError
 from .llm import CtxLlmSummarizer, complete_with_usage
-from .isolation import NAVIGATION_NAMES, is_background_review, navigation_call_ids, navigation_stop_reason
+from .isolation import (
+    NAVIGATION_NAMES,
+    is_background_review,
+    navigation_call_ids,
+    navigation_has_background_review_denial,
+    navigation_stop_reason,
+)
 from .diagnostics import log_event
 from .schemas import ADAPTER_ID, BRANCH_SCOPE, MANAGE_TOOL, SOURCE, TOOL_SCHEMAS, SUPERVISION_SECTION_ID, SUPERVISION_SECTION_TEXT
 logger = logging.getLogger(__name__)
@@ -1523,17 +1529,20 @@ def _context_decision(
     turn_id = kwargs.get("turn_id")
     context_reason = None
     stop_reason = None
+    after_index = users[-1][0] if users else -1
+    if not child:
+        if users and is_background_review(users[-1][1]):
+            return "background_review", None
+        if navigation_has_background_review_denial(api_mode, request, after_index, _navigation_call):
+            return "denied", "denied"
     if kwargs.get("is_auxiliary") is True or kwargs.get("aux_task"):
         context_reason = "auxiliary"
     elif isinstance(turn_id, str) and turn_id.endswith(":side_question"):
         context_reason = "side_question"
     elif users and not child:
-        if is_background_review(users[-1][1]):
-            context_reason = "background_review"
-        else:
-            stop_reason = navigation_stop_reason(api_mode, request, users[-1][0], _navigation_call)
-            if stop_reason == "denied":
-                context_reason = "denied"
+        stop_reason = navigation_stop_reason(api_mode, request, users[-1][0], _navigation_call)
+        if stop_reason == "denied":
+            context_reason = "denied"
     return context_reason, stop_reason
 
 
@@ -1706,7 +1715,13 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                     type(exc).__name__,
                 )
                 state.db_error_pending = True
-                return _protection_only_fallback(state, scope, api_mode, request)
+                return _protection_only_fallback(
+                    state,
+                    scope,
+                    api_mode,
+                    request,
+                    strip_supervision=restricted in ("background_review", "denied"),
+                )
             if isinstance(step.get("trace"), dict):
                 step["trace"]["other_middlewares"] = other_middlewares
             applied = step["applied"]
@@ -1722,8 +1737,11 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                 # persistence-failure reporting per spec D9.
                 logger.error("manage-context DB error during middleware: persistence failed, request proceeds with originals")
                 state.db_error_pending = True
+                fail_open = copy.deepcopy(request)
+                if restricted in ("background_review", "denied"):
+                    _strip_supervision_text(fail_open)
                 return {
-                    "request": copy.deepcopy(request),
+                    "request": fail_open,
                     "source": SOURCE,
                     "reason": "db_error_persistence_failed_request_fail_open",
                     "pending": True,
@@ -1867,7 +1885,9 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                                         bytes=reminder_bytes, intent=intent, forced=forced,
                                         bridge=bridge, utilization=utilization,
                                     )
-                if not child and _can_add_supervision(request_out, api_mode, kwargs.get("turn_id")):
+                if restricted in ("background_review", "denied"):
+                    _strip_supervision_text(request_out)
+                elif not child and _can_add_supervision(request_out, api_mode, kwargs.get("turn_id")):
                     request_out = _ensure_supervision_text(request_out, api_mode)
                 if restricted is None and not child:
                     _log_prefix_event(state, scope, request_out)
@@ -1959,7 +1979,12 @@ def _load_protection_state(
 
 
 def _protection_only_fallback(
-    state: PluginState, scope: Scope, api_mode: str, request: dict[str, Any]
+    state: PluginState,
+    scope: Scope,
+    api_mode: str,
+    request: dict[str, Any],
+    *,
+    strip_supervision: bool = False,
 ) -> dict[str, Any]:
     """Fail-closed fallback when a registration/step write fails.
 
@@ -1982,8 +2007,11 @@ def _protection_only_fallback(
         )
         rewritten["pending"] = True
         return rewritten
+    fail_open = copy.deepcopy(request)
+    if strip_supervision:
+        _strip_supervision_text(fail_open)
     return {
-        "request": copy.deepcopy(request),
+        "request": fail_open,
         "source": SOURCE,
         "reason": "db_error_persistence_failed_request_fail_open",
         "pending": True,
