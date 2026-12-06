@@ -34,7 +34,7 @@ Install from a source checkout. This does not imply that a release is available 
 
 | Problem | How Session Navigation helps |
 | --- | --- |
-| Finding a message in a long session | Browse messages and tool results in an outline and jump to a selected item |
+| Finding a message in a long session | Browse messages and tool results in an outline, preview them, and jump to identifiable items in the loaded chat range |
 | Completed tool results occupy context in the next request | Hide or summarize supported results and inspect the estimated change |
 | Hidden details are needed again | Preview the original and replacement, then restore the original |
 
@@ -44,7 +44,7 @@ A synthetic Paseo session showing matching chat messages and tool groups beside 
 
 ![Session navigator outline beside the chat](docs/media/01-outline-hero.png)
 
-**Jump through the conversation:** select an outline row to return to its message, including the first prompt. [Watch MP4](docs/media/outline-jump.mp4).
+**Jump through the loaded conversation:** select an outline row with a usable ID/identity to return to its message when the row is mounted or reachable in the currently loaded chat range. Deep older-history jumps are best-effort and time-limited; see the [jump-to-chat contract](#jump-to-chat-contract). [Watch MP4](docs/media/outline-jump.mp4).
 
 https://github.com/user-attachments/assets/c62c89f8-5fa4-42bb-9558-c8e1d401f289
 
@@ -101,22 +101,23 @@ Display works without a host adapter. Hide/Summarize require the OMP extension
 or Hermes plugin in the session host. Set top-level `pluginsEnabled: true` in the
 Paseo daemon configuration and restart the daemon before installing.
 
-After npm publication and registry approval, use the reviewed listing:
+**Outline / Jump / Preview**는 공개 [registry listing](https://paseo.sh/plugins/pureliture/session-navigation)에 올라 있는 Paseo plugin으로 사용할 수 있다:
 
 ```bash
 paseo plugin add pureliture/session-navigation
 ```
 
-Until registry approval, install the published npm version directly:
+현재 registry listing은 이미 게시된 plugin을 가리킨다. 이 working tree의 변경이
+npm에 publish되었거나 registry approval을 새로 받았다는 뜻은 아니다. npm channel
+`@tkdgur1756/session-navigation-paseo@0.1.0`은 게시된 버전용 경로로만 설명한다:
 
 ```bash
 paseo plugin add npm:@tkdgur1756/session-navigation-paseo@0.1.0
 ```
 
-These are release channels, not a claim that publication/approval has happened.
-Before npm publication, install dependencies in a source checkout and install its
-plugin directory. Direct Git-folder installation is not supported because it does
-not install the required `yaml` runtime dependency.
+검토된 source checkout이나 개발 checkout에서는 의존성을 설치한 뒤 plugin directory를
+직접 추가한다. Direct Git-folder installation은 필요한 `yaml` runtime dependency를
+설치하지 않으므로 지원하지 않는다.
 
 ```bash
 (cd paseo-plugin && npm ci)
@@ -126,13 +127,31 @@ paseo plugin ls
 
 Choose **+ → Session navigation** in Explorer to follow the visible chat session across desktop, compact mobile web, and Paseo 0.15.3 mobile clients, or pin an agent with the selector. When no session is focused on native clients (or on untested host versions), the panel presents a bound-session chooser; selecting an outline row on native clients opens **Preview** directly. Empty, unmatched, or non-session web screens show **No session in view**. **Cmd/Ctrl+K → Open session navigation** and **/nav** are also available. Paseo restores open panel layouts; a panel closed by the user is not forcibly reopened. If an old page remains after a plugin reload, refresh the entire page.
 
+| Provider / host | 현재 지원 수준 |
+| --- | --- |
+| Paseo supported session, host adapter 없음 | Outline / Jump / Preview는 display-only다. Hide/Summarize/Restore mutation은 연결된 host adapter가 있어야 한다. |
+| Hermes >=0.20.1 + `hermes-plugin` | 적격 대상에 대해 reversible Hide/Summarize/Restore를 제공한다. |
+| OMP + extension + Bun >=1.4.4 | 적격 대상에 대해 reversible Hide/Summarize/Restore를 제공한다. |
+| Paseo 0.19.1 | 설치된 runtime에서 관찰했지만 별도 compatibility test는 하지 않았다. |
+
+### Jump-to-chat contract
+
+Jump-to-chat is a best-effort enhancement, not a guaranteed navigation API. Paseo 0.15.3 exposes no public plugin API for revealing a timeline item. When the desktop host renders its Chat Outline Rail, the plugin first uses that host UI: it chooses the nearest prompt tick at or before the target timeline sequence, clicks it, and lets the host perform its centered-window fetch and reveal. If the rail or a daemon-timeline sequence is unavailable, or the target does not mount after the click, the plugin falls back to undocumented renderer internals: virtualized DOM scanning plus synthetic scroll and wheel events that prod older-history pagination. Any Paseo update can break either host-internal path.
+
+- **Expected to work:** outline browsing and read-only Preview, plus jumps to rows that carry a usable ID/identity and are already mounted or reachable in the currently loaded/scrollable chat range. When the Chat Outline Rail is available, deep prompt rows and rows after a nearby prompt can use the host's centered-window jump instead of walking older pages one at a time. Those jumps remain host-dependent.
+- **Expected to be slow:** fallback jumps that need older-history pagination in a long session. The host loads older pages one relay at a time, so deep targets can take tens of seconds or never arrive. The **Deep jump time limit** setting offers 5, 10, 20, or 30 seconds; the default is 10 seconds.
+- **Impossible today:** rows without a usable ID/identity — for example a first user message rendered under a synthesized host id — cannot be jumped to even when they are already mounted. Rows hidden inside Paseo collapsed turn-summaries are likewise unreachable when the host exposes no separate row identity for them. The plugin cannot infer a row from DOM position because the host virtualizes slices and adds or collapses stream items.
+- **Degradation:** use the outline and Preview even when chat jump fails. Jump failure notices distinguish a stopped older-history load or deep-jump time limit from a target not found in the loaded range.
+
+The durable fix requires host support. See the draft upstream API proposal at `docs/proposals/paseo-chat-navigation-api.md`.
+
 ### OMP (oh-my-pi) extension
 
 Tested with `@oh-my-pi/pi-coding-agent` **18.18.3** and **Bun 1.4.4**.
 Requires Bun **>=1.4.4**, the oldest verified Bun runtime. After npm publication:
 
 ```bash
-omp plugin install @pureliture/manage-context-omp@0.1.0
+omp plugin install @tkdgur1756/manage-context-omp@0.1.1
 ```
 
 Before publication or for development, build and install the checkout:
@@ -150,7 +169,7 @@ omp --extension "$PWD/packages/omp"
 ```
 
 For a packed local archive, run `bun pm pack` in `packages/omp`, then
-`bun add /absolute/path/to/pureliture-manage-context-omp-0.1.0.tgz` in `~/.omp/plugins` (create
+`bun add /absolute/path/to/tkdgur1756-manage-context-omp-0.1.1.tgz` in `~/.omp/plugins` (create
 that directory first). Restart OMP and check `omp plugin list`. OMP 18.18.3
 does **not** accept local tarballs via `omp plugin install`. No npm publication
 is claimed by these preparation instructions.
@@ -296,13 +315,14 @@ is the single read-only parity check also used by the Python suite. The Python p
 
 ## Distribution and publication
 
-Version **0.1.0** is prepared for these canonical channels; this is not a claim
-that packages are published or catalog entries approved. Release only a reviewed,
-merged commit. There is no automated GitHub Actions publishing workflow.
+The project release, Paseo npm package, and Hermes catalog entry target **0.1.0**;
+the OMP npm package targets **0.1.1**. This is not a claim that packages are
+published or catalog entries approved. Release only a reviewed, merged commit.
+There is no automated GitHub Actions publishing workflow.
 
-| Host | Release channel | Installation after publication/approval |
+| Host | 현재 공개 경로 또는 release candidate channel | 설치 명령 |
 | --- | --- | --- |
-| OMP | Public npm `@pureliture/manage-context-omp@0.1.0` | `omp plugin install @pureliture/manage-context-omp@0.1.0` |
+| OMP | Public npm `@tkdgur1756/manage-context-omp@0.1.1` | `omp plugin install @tkdgur1756/manage-context-omp@0.1.1` |
 | Paseo | Public npm `@tkdgur1756/session-navigation-paseo@0.1.0`, then reviewed registry slug `pureliture/session-navigation` | `paseo plugin add pureliture/session-navigation` |
 | Hermes | Official plugin catalog, `subdir: hermes-plugin` at a full 40-character SHA | `hermes plugins install manage-context` |
 

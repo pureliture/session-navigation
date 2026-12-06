@@ -58,6 +58,7 @@ class SessionUsage:
 class UsageTracker:
     def __init__(self, max_sessions: int = 128):
         self._sessions: OrderedDict[str, SessionUsage] = OrderedDict()
+        self._ignored_requests: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._lock = threading.RLock()
         self._max_sessions = max_sessions
 
@@ -69,6 +70,20 @@ class UsageTracker:
             self._sessions.popitem(last=False)
         return self._sessions[session_id]
 
+    def ignore_request(self, session_id: Any, api_request_id: Any) -> None:
+        if not isinstance(session_id, str) or not session_id:
+            return
+        if not isinstance(api_request_id, str) or not api_request_id:
+            return
+        key = (session_id, api_request_id)
+        with self._lock:
+            if key in self._ignored_requests:
+                self._ignored_requests.move_to_end(key)
+                return
+            self._ignored_requests[key] = None
+            while len(self._ignored_requests) > 256:
+                self._ignored_requests.popitem(last=False)
+
     def observe(self, **context: Any) -> None:
         if context.get("aux_task") or context.get("is_auxiliary"):
             return
@@ -78,7 +93,10 @@ class UsageTracker:
         if not isinstance(session_id, str) or not session_id or type(prompt) is not int or prompt < 0:
             return
         window = context.get("context_length")
+        api_request_id = context.get("api_request_id")
         with self._lock:
+            if isinstance(api_request_id, str) and api_request_id and (session_id, api_request_id) in self._ignored_requests:
+                return
             session = self._session(session_id)
             session.prompt_tokens = prompt
             session.context_length = window if type(window) is int and window > 0 else None
@@ -97,6 +115,15 @@ class UsageTracker:
     def context_window(self, session_id: str) -> int | None:
         with self._lock:
             return self._session(session_id).context_length
+
+    def prompt_tokens(self, session_id: str) -> int | None:
+        with self._lock:
+            return self._session(session_id).prompt_tokens
+
+    def context_usage(self, session_id: str) -> tuple[int | None, int | None]:
+        with self._lock:
+            session = self._session(session_id)
+            return session.prompt_tokens, session.context_length
 
     def adjust(self, session_id: str, removed_tokens: int) -> None:
         with self._lock:

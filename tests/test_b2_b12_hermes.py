@@ -188,7 +188,7 @@ def test_pause_and_adapter_control_off_protect_chat_completions():
     assert json.loads(hide({"tool_call_id": "call_1"}, session_id=sid)) == {"ok": False, "error": "disabled"}
     assert json.loads(summarize({"tool_call_id": "call_1"}, session_id=sid)) == {"ok": False, "error": "disabled"}
     assert json.loads(manage({"tool_call_ids": ["call_1"], "action": "hide"}, session_id=sid)) == {
-        "ok": False, "error": "disabled"}
+        "ok": False, "error": "disabled", "status": "failed", "retryable": False}
     listed = json.loads(list_items({}, session_id=sid))
     assert listed["ok"] is True and listed["compacted_count"] == 1 and listed["paused"] is True
     ctx.config["enabled"] = True

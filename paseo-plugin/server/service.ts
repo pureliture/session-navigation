@@ -64,6 +64,9 @@ import {
   scopeAdapterKind,
 } from "./diagnostics.ts";
 
+const OMP_INSTALL_HINT =
+  "Install and enable @tkdgur1756/manage-context-omp in the session host.";
+
 export interface Capabilities {
   display: boolean;
   hide: boolean;
@@ -201,7 +204,7 @@ export class PaseoService {
         ? {
             hint: scope.startsWith("hermes:")
               ? "Install and enable the Manage Context Hermes adapter."
-              : "Install and enable @pureliture/manage-context-omp in the session host.",
+              : OMP_INSTALL_HINT,
           }
         : state === "adapter_disabled" && scope.startsWith("hermes:")
           ? {
@@ -264,7 +267,7 @@ export class PaseoService {
         ? {
             hint: scope.startsWith("hermes:")
               ? "Install and enable the Manage Context Hermes adapter."
-              : "Install and enable @pureliture/manage-context-omp in the session host.",
+              : OMP_INSTALL_HINT,
           }
         : state === "adapter_disabled" && scope.startsWith("hermes:")
           ? {

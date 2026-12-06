@@ -66,6 +66,29 @@ provider, subject to the 32,768-byte cap. There is no separate summarization
 account or model fallback. Explicit Summarize upgrades a rule Hide, reuses an
 accepted summary without another call, and retries factual validation once.
 A failed upgrade returns an error and preserves the existing Hide replacement.
+`manage_context(action="auto")`는 모든 결과를 모델에 보내지 않는다. 4 KiB 미만
+결과는 `small_result`로 규칙 숨김하고, 그보다 큰 결과도 prompt token 사용량과
+context window가 모두 측정되어 utilization이 50% 이상일 때만 모델 경로의 후보가
+된다. 사용량이 없거나 낮으면 `low_context_pressure`, production sequence
+summarizer가 없거나 custom per-item summarizer가 budget 계약을 받을 수 없으면
+`summary_unavailable`로 규칙 숨김한다. 선택된 결과는 큰 것부터 최대 128 KiB의
+capped source budget 안에서 배치하고 overflow는 `summary_budget`으로 남긴다.
+production sequence 경로는 retry feedback와 출력 예약을 포함하는 estimate 기반
+32,768 token budget도 적용한다. 이것은 provider가 강제하는 billing 한도가 아니라
+실험적 Auto 경로를 제한하는 로컬 추정치다. Auto는 60초, explicit Summarize는
+180초 deadline을 사용하며, Auto에서 deadline에 잘린 행은 `summary_deadline` 규칙
+숨김, explicit Summarize는 같은 error로 실패한다. `manage_context` aggregate
+결과는 기존 `ok`/`error`를 유지하면서 상위 `status`(`success`/`partial_success`/
+`failed`), 실패 행의 `retryable`/`cause`, Auto 규칙 숨김 행의 `hide_reason`, 그리고
+적용 가능한 경우 상위 `summarized`, `hidden`, `hide_reasons`, `llm_calls`,
+`llm_tokens`, `elapsed_ms`를 보고한다. `verification_failed`는 같은 ID를 그대로
+재시도하라는 신호가 아니므로 retryable이 아니다. 요청한 ID가 없더라도 28자 이상의
+prefix가 현재 transcript의 정확히 하나의 ID에만 strict prefix로 맞으면 그 canonical
+ID로 해석하고, 짧거나 모호한 prefix는 `not_found`다. Hermes summary와 cleanup-intent
+모델 호출은 측정된 provider usage가 있을 때만 SQLite `calls` ledger에 token 수와
+cost를 기록한다. cache read/write token과 latency는 ledger schema에 추가하지 않고
+로컬 structured log에만 남기며, 요청/결과 본문이나 raw provider ID는 로그에 쓰지
+않는다.
 
 Originals, replacements and mutation state are stored in the local SQLite state
 file; only outgoing request copies change. When a `[context-navigation]`
@@ -89,10 +112,20 @@ or install software while handling a session.
 Cleanup is deliberately batched, not periodic. A boundary note is considered on
 an outgoing request only after tool results are present, the latest boundary is
 a tool result rather than a cleanup tool, and the eligible results account for
-at least 32 KiB of new or unfired bytes. At most four notes are emitted per
-wave, and repeated requests with the same step are suppressed. Rule-based hides
-therefore appear in uneven batches: a long tool-heavy turn can hide many items
-at once, while a short or cleanup-ended turn hides none.
+at least 32 KiB of new or unfired bytes. When prompt-token usage and the context
+window are both known, notes also defer below 25% window utilization without
+consuming the reminder credit. At most four notes are emitted per wave, and
+repeated requests with the same step are suppressed. Rule-based hides therefore
+appear in uneven batches: a long tool-heavy turn can hide many items at once,
+while a short or cleanup-ended turn hides none. Hermes background review fork는
+호스트가 생성한 최신 user 문장이 검증된 세 가지 prefix 중 하나로 시작하고
+호스트의 tool-policy trailer로 끝날 때만 proactive하게 식별한다. 알 수 없는
+호스트 버전이나 custom prompt는 이 방법으로 인증하지 않으며, 요청 tail에서 확인된
+navigation 도구 거부 출력이 fallback compatibility guard다. 제한된 요청은 transcript
+recording, target publication, parent-session adapter write, reminder, forced
+cleanup, usage tracking을 생략하지만 hidden-item projection과 supervision
+rewriting은 유지한다. 이 판별은 보안 경계가 아니라 비용·상태 오염을 줄이는
+호환성 guard다.
 
 Tool availability is fixed when an ACP session is created. Changing
 `platform_toolsets.acp`, enabling the plugin, or installing an updated plugin

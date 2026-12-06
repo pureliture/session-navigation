@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { Row } from "../shared/sessionNav";
 import { buildFallbackTimelineRows, mergeHermesTimelineRows, mergeLinkedParentRows } from "./fallbackTimeline";
+import { outlineRowKey } from "./outlineGrouping";
 
 describe("fallbackTimeline", () => {
   test("buildFallbackTimelineRows converts user, assistant, tool, todo, error, compaction, and plugin entries", () => {
@@ -68,6 +69,9 @@ describe("fallbackTimeline", () => {
 
     const rows = buildFallbackTimelineRows(entries);
     expect(rows).toHaveLength(9);
+    // Rows remain visible in the outline when the host item has no stable id, but
+    // the fallback must not fabricate a jumpable identity for them.
+    expect(rows.slice(5).map((row) => row.item_id)).toEqual([null, null, null, null]);
 
     expect(rows[0]).toMatchObject({
       item_id: "m-user-1",
@@ -185,6 +189,30 @@ describe("fallbackTimeline", () => {
     const merged = mergeHermesTimelineRows(serverRows, timelineRows, [], parent);
     expect(merged.map((row) => row.item_id)).toEqual(["srv-old", null, "srv-new"]);
     expect(merged[0].timeline_index).toBe(5);
+    expect(merged[0].daemon_timeline_seq).toBeUndefined();
+    expect(merged[2].daemon_timeline_seq).toBeUndefined();
+  });
+
+  test("mergeHermesTimelineRows preserves only explicit daemon sequence provenance", () => {
+    const parent = "hermes:default:parent:unknown";
+    const serverRows: Row[] = [
+      { item_id: "srv-user", tool_call_id: "", kind: "user", tool_name: "user", status: "visible", version: 1, tokens_display: "—", summary_line: "hello" },
+      { item_id: "srv-tool", tool_call_id: "call-read", kind: "tool", tool_name: "read_file", status: "visible", version: 1, tokens_display: "—" },
+    ];
+    const timelineRows: Row[] = [
+      { item_id: "fb-user", tool_call_id: "", kind: "user", tool_name: "user", status: "visible", version: 1, tokens_display: "—", timeline_index: 9000, daemon_timeline_seq: 9100, summary_line: "hello" },
+      { item_id: "fb-tool", tool_call_id: "call-read", kind: "tool", tool_name: "read_file", status: "visible", version: 1, tokens_display: "—", timeline_index: 9001, daemon_timeline_seq: 9101 },
+    ];
+    const merged = mergeHermesTimelineRows(serverRows, timelineRows, [], parent);
+    expect(merged[0]).toMatchObject({ item_id: "srv-user", timeline_index: 9000, daemon_timeline_seq: 9100 });
+    expect(merged[1]).toMatchObject({ item_id: "srv-tool", timeline_index: 9001, daemon_timeline_seq: 9101 });
+
+    const withoutProvenance = timelineRows.map(({ daemon_timeline_seq: _daemonSeq, ...row }) => row);
+    const mergedWithoutProvenance = mergeHermesTimelineRows(serverRows, withoutProvenance, [], parent);
+    expect(mergedWithoutProvenance[0].timeline_index).toBe(9000);
+    expect(mergedWithoutProvenance[0].daemon_timeline_seq).toBeUndefined();
+    expect(mergedWithoutProvenance[1].timeline_index).toBe(9001);
+    expect(mergedWithoutProvenance[1].daemon_timeline_seq).toBeUndefined();
   });
 
   test("mergeHermesTimelineRows keeps unmatched rows ahead of a full fallback", () => {
@@ -237,7 +265,13 @@ describe("fallbackTimeline", () => {
     const merged = mergeHermesTimelineRows(serverRows, timelineRows, [], parent);
     expect(merged).toHaveLength(1);
     // The managed server copy wins so hide/unhide metadata survives the merge.
-    expect(merged[0]).toMatchObject({ item_id: "srv-summary", version: 3, status: "visible" });
+    expect(merged[0]).toMatchObject({
+      item_id: "srv-summary",
+      version: 3,
+      status: "visible",
+      timeline_index: 9000,
+    });
+    expect(merged[0].daemon_timeline_seq).toBeUndefined();
   });
 
   test("mergeHermesTimelineRows dedupes a compaction summary across agent-vs-user kinds (FN)", () => {
@@ -492,6 +526,20 @@ describe("fallbackTimeline", () => {
     expect(merged[1001]).toMatchObject({
       tool_call_id: "call-long", tool_name: "delegate_task", item_id: null, manageable: false,
     });
+  });
+
+  test("identityless fallback row keys survive prepended pages and Hermes merge copies", () => {
+    const newestEntry = { item: { type: "user_message", text: "identityless newest" } };
+    const olderEntry = { item: { type: "user_message", text: "identityless older" } };
+    const partialRows = buildFallbackTimelineRows([newestEntry]);
+    const partialKey = outlineRowKey(partialRows[0], 0);
+    expect(partialKey).toMatch(/^fallback-entry:/);
+
+    const fullRows = buildFallbackTimelineRows([olderEntry, newestEntry]);
+    expect(outlineRowKey(fullRows[1], 1)).toBe(partialKey);
+
+    const merged = mergeHermesTimelineRows([], fullRows, [], "hermes:default:parent", true);
+    expect(outlineRowKey(merged[1], 1)).toBe(partialKey);
   });
 });
 

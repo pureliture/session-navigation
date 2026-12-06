@@ -24,6 +24,7 @@ mock.module("@getpaseo/plugin/client/ui", () => ({
   SettingsAction: undefined,
   SettingsCard: undefined,
   SettingsSection: undefined,
+  SettingsSelect: undefined,
   SettingsSwitch: undefined,
   TextInput: undefined,
 }));
@@ -122,5 +123,10 @@ describe("OutlineEmptyState", () => {
     expect(refresh).toHaveLength(1);
     expect(refresh[0].props.disabled).toBe(true);
     expect(collectText(refresh[0]).join("")).toContain("…");
+  });
+
+  test("empty fallback history still distinguishes older-history loading state", () => {
+    const tree = render({ statusMessage: "Loading older activity…" });
+    expect(collectText(tree).join("\n")).toContain("Loading older activity…");
   });
 });

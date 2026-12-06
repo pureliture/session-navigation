@@ -19,7 +19,7 @@ https://bun.sh/docs/runtime/sqlite 를 참조하세요.
 After npm publication:
 
 ```sh
-omp plugin install @pureliture/manage-context-omp@0.1.1
+omp plugin install @tkdgur1756/manage-context-omp@0.1.1
 ```
 
 This release preparation does not claim npm publication has occurred.
@@ -46,7 +46,7 @@ into OMP's plugin dependency directory, then restart OMP:
 ```sh
 mkdir -p "$HOME/.omp/plugins"
 cd "$HOME/.omp/plugins"
-bun add /absolute/path/to/pureliture-manage-context-omp-0.1.1.tgz
+bun add /absolute/path/to/tkdgur1756-manage-context-omp-0.1.1.tgz
 omp plugin list
 ```
 
@@ -54,18 +54,26 @@ Use the appropriate OMP data/plugin directory for an XDG or named-profile
 installation. OMP 18.18.3's installer accepts package names and linked
 directories, not local tarball specifications directly.
 
-## Migration from the Python daemon extension
+## Migration from older OMP installations
 
 1. Disable/remove the old manually copied
    `~/.omp/agent/extensions/session-navigation.ts` in every affected profile.
-2. Install the package and restart OMP. The Python daemon is not launched;
+2. In the same OMP profile, check `omp plugin list` and the profile's plugin
+   dependency directory for local, linked, or npm-installed copies named
+   `@pureliture/manage-context-omp` or `@tkdgur1756/session-navigation-omp`.
+   Disable/remove those old copies before enabling the new package; the old and
+   new package names must not be enabled together in one profile.
+3. Install the package and restart OMP. The Python daemon is not launched;
    `SESSION_NAVIGATION_DAEMON` is no longer read.
-3. Keep the same `SESSION_NAVIGATION_STATE_PATH` (or XDG/default state path).
-   Never delete the existing database. Python remains necessary only for Hermes;
-   Paseo also uses the bundled TS core. If the standalone tool was installed,
-   remove it with `uv tool uninstall session-navigation` after migration.
-   This removes both the old CLI and `session-navigation-daemon` executable
-   from that uv tool installation; it does not uninstall the Hermes plugin.
+4. After switching, run `omp plugin list` for that profile and verify that
+   `@tkdgur1756/manage-context-omp` is the only enabled Manage Context package.
+5. Keep the same `SESSION_NAVIGATION_STATE_PATH` (or XDG/default state path).
+   Never delete the existing database or host history. Python remains necessary
+   only for Hermes; Paseo also uses the bundled TS core. If the standalone tool
+   was installed, remove it with `uv tool uninstall session-navigation` after
+   migration. This removes both the old CLI and `session-navigation-daemon`
+   executable from that uv tool installation; it does not uninstall the Hermes
+   plugin.
 
 The repository path `extensions/pi/manage-context.ts` remains a thin
 development shim. Build the package first; do not copy that relative-import

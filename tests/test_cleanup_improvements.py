@@ -123,7 +123,7 @@ def test_all_model_facing_text_is_english():
         render_compaction("item_1", ["owner=Orchid"]),
         render_compaction("item_1", ["owner=Orchid"], summary_text={"summary": "text"},
                           facts={"exit_code": 0}, options_omitted=True),
-        BoundaryReminders().note("s", "1", 100, 1000, items),
+        BoundaryReminders().note("s", "1", 300, 1000, items),
         SUPERVISION_SECTION_TEXT,
         json.dumps(hermes_adapter().plugin.TOOL_SCHEMAS, ensure_ascii=False),
     ]
@@ -132,32 +132,32 @@ def test_all_model_facing_text_is_english():
         assert not any("\uac00" <= char <= "\ud7a3" for char in surface), surface
 
 
-def test_reminder_state_machine_silences_small_reads_prevents_oscillation_and_ignores_occupancy():
+def test_reminder_state_machine_silences_small_reads_and_prevents_oscillation():
     reminders = BoundaryReminders()
     assert reminders.note("s", "", 100, 1000, [{"tool_call_id": "x", "bytes_size": 40_000}]) is None
     # Request 1 (after_tool=False) and <32 KiB reads stay silent; 20 KiB carries over from Turn 1 into Turn 2 post-tool!
-    assert reminders.note("s", "1", 1000, 128_000, [], after_tool=False) is None
+    assert reminders.note("s", "1", 40_000, 128_000, [], after_tool=False) is None
     tiny = [{"tool_call_id": "t0", "tool_name": "read", "hint": "a.py", "bytes_size": 4096, "turn": 1}]
-    assert reminders.note("s", "1", 2000, 128_000, tiny, after_tool=True) is None
+    assert reminders.note("s", "1", 40_000, 128_000, tiny, after_tool=True) is None
     u1 = [{"tool_call_id": f"u1-{i}", "tool_name": "read", "hint": "a.txt", "bytes_size": 4000, "turn": 1} for i in range(5)]
-    assert reminders.note("s", "1", 8000, 128_000, u1, after_tool=True) is None
-    assert reminders.note("s", "2", 9000, 128_000, u1, after_tool=False) is None
+    assert reminders.note("s", "1", 40_000, 128_000, u1, after_tool=True) is None
+    assert reminders.note("s", "2", 40_000, 128_000, u1, after_tool=False) is None
 
     items = [
         {"tool_call_id": f"chatcmpl-tool-{i:016x}", "tool_name": "read", "hint": "phase.txt", "bytes_size": 4000, "turn": 2}
         for i in range(14)
     ]
-    note = reminders.note("s", "2", 18_000, 128_000, items, after_tool=True)
+    note = reminders.note("s", "2", 40_000, 128_000, items, after_tool=True)
     assert note is not None and "eligible=14 (54 KiB)" in note and "via list_context_items" not in note
     assert len(note.encode()) <= NOTE_BYTES
     assert len(note.splitlines()) == 15
     assert json.loads(note.splitlines()[1])[0] == items[0]["tool_call_id"]
-    assert reminders.note("s", "2", 19_000, 128_000, items, after_tool=True) is not None
+    assert reminders.note("s", "2", 40_000, 128_000, items, after_tool=True) is not None
 
     # Once Turn 3 starts without cleanup, unfired_credit clears; chat-only turns and a tiny 2 KiB read stay silent!
-    assert reminders.note("s", "3", 19_500, 128_000, items, after_tool=False) is None
+    assert reminders.note("s", "3", 40_000, 128_000, items, after_tool=False) is None
     plus_small = [{"tool_call_id": "tiny-keep", "tool_name": "read", "hint": "c.py", "bytes_size": 2048, "turn": 3}, *items]
-    assert reminders.note("s", "3", 20_000, 128_000, plus_small, after_tool=True) is None
+    assert reminders.note("s", "3", 40_000, 128_000, plus_small, after_tool=True) is None
 
     # Context occupancy % (50%, 75%, 85%, 95%) never triggers a reminder; global window compaction belongs to the host.
     for turn_id, tok in (("5", 64_000), ("6", 96_000), ("7", 110_000), ("8", 122_000)):
@@ -169,12 +169,12 @@ def test_reminder_state_machine_silences_small_reads_prevents_oscillation_and_ig
     c95 = [{"tool_call_id": "o1", "tool_name": "bash", "hint": "logs", "bytes_size": 95 * 1024, "turn": 1}]
     c105 = [{"tool_call_id": "o2", "tool_name": "bash", "hint": "logs", "bytes_size": 10 * 1024, "turn": 1}, *c95]
     c101 = [{"tool_call_id": "o3", "tool_name": "bash", "hint": "logs", "bytes_size": 6 * 1024, "turn": 1}, *c95]
-    assert osc.note("big", "1", 28_000, 1_048_576, c105, after_tool=True) is not None
-    assert osc.note("big", "1", 25_000, 1_048_576, c95, after_tool=False) is None
-    assert osc.note("big", "1", 27_000, 1_048_576, c101, after_tool=True) is None
-    assert osc.note("big", "1", 5_000, 1_048_576, [], after_tool=False) is None
+    assert osc.note("big", "1", 280_000, 1_048_576, c105, after_tool=True) is not None
+    assert osc.note("big", "1", 280_000, 1_048_576, c95, after_tool=False) is None
+    assert osc.note("big", "1", 280_000, 1_048_576, c101, after_tool=True) is None
+    assert osc.note("big", "1", 280_000, 1_048_576, [], after_tool=False) is None
     second_wave = [{"tool_call_id": "w1", "tool_name": "read", "hint": "b.txt", "bytes_size": 120_000, "turn": 1}]
-    assert osc.note("big", "1", 35_000, 1_048_576, second_wave, after_tool=True) is not None
+    assert osc.note("big", "1", 350_000, 1_048_576, second_wave, after_tool=True) is not None
 
     # suppress_unhide absorbs restored byte growth without firing.
     osc.suppress_unhide("big")
@@ -304,7 +304,7 @@ def test_batch_keep_lines_are_resolved_independently_for_each_target():
 def test_hermes_tail_note_is_not_persisted_or_used_to_restrict_ids(mode):
     adapter = hermes_adapter()
     state = adapter.plugin.PluginState(is_enabled=lambda: True, count_middlewares=lambda: 0)
-    state.usage.observe(session_id="s", usage={"prompt_tokens": 20000}, context_length=128000)
+    state.usage.observe(session_id="s", usage={"prompt_tokens": 40000}, context_length=128000)
     middleware = adapter.plugin.make_middleware(state)
     key = "messages" if mode == "chat_completions" else "input"
     messages = [{"role": "user", "content": "Inspect these files"}]

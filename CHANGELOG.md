@@ -2,8 +2,76 @@
 
 ## Unreleased — manage-context rename (OMP/Hermes)
 
+- Hermes background review fork는 검증된 호스트 prefix와 tool-policy trailer가
+  모두 있는 생성 문장에서 proactive하게 격리하고, 알 수 없는/custom prompt에서는
+  확인된 navigation 도구 거부 출력만 fallback으로 사용한다. 제한된 요청은
+  transcript recording, target publication, parent-session adapter write, cleanup
+  reminder, forced tool choice, usage tracking을 생략하지만 hidden-item projection은
+  유지한다. bridge argument-validation error와 plugin disabled 결과는 거부로
+  취급하지 않는다.
+- 측정된 provider usage가 있는 Hermes summary와 cleanup-intent `ctx.llm` 호출만
+  SQLite `calls` ledger에 기록하고, cache read/write token과 latency는 로컬
+  structured log로 제한한다. bounded `manage`, `reminder`, `restricted`, debug
+  `prefix` event는 tool output body나 raw tool-call/provider ID를 포함하지 않는다.
+- `manage_context(action="auto")`는 4 KiB 미만 결과를 모델에 보내지 않고,
+  측정된 prompt utilization이 50% 이상일 때만 큰 결과를 모델 경로로 선택한다.
+  선택은 128 KiB capped source budget과 estimate 기반 32,768 token budget을
+  따르며 auto/summarize deadline을 적용한다. 행별 `hide_reason`과 상위
+  `summarized`, `hidden`, `hide_reasons`, `llm_calls`, `llm_tokens`, `elapsed_ms`를
+  보고한다. cleanup reminder는 measured prompt utilization이 25% 미만이면 credit을
+  소비하지 않고 미룬다.
+- `manage_context` aggregate 결과는 상위 `status`(`success`/`partial_success`/
+  `failed`), 실패 행의 allowlist 기반 `retryable`/`cause`를 추가하고, 현재
+  transcript 안에서 28자 이상의 unique strict prefix만 canonical ID로 해석한다.
+- Paseo Outline jump의 약속 범위를 실제 동작에 맞게 축소했다. 근처/로드된 범위
+  jump와 Preview는 유지하지만, older-history pagination이 필요한 deep jump는
+  **Deep jump time limit** 설정(5/10/20/30초, 기본 10초)에 도달하면
+  `deep_jump_time_limit`으로 중단한다. 진행 중에는 깊은 항목이 수십 초 걸릴
+  수 있음을 한국어 보조 안내로 표시하고, 실패 시 pagination 정지/시간 제한과
+  로드된 범위 미검출을 구분해 안내한다.
+- README와 Paseo OVERVIEW에 jump 계약을 명시했다. collapsed host turn-summary
+  안에 숨은 row는 도달할 수 없고, 긴 세션의 deep jump는 구조적으로 느리며,
+  jump는 undocumented host internals에 의존해 Paseo 업데이트로 깨질 수 있다.
+  장기 수정 방향은 `docs/proposals/paseo-chat-navigation-api.md` 초안에 있다.
+- Paseo Outline의 chat jump 매칭을 위치 기반 삼각측량으로 재설계했다. 가상화된
+  창 안에서 identity/강한 text로 식별된 anchor row들의 DOM 순서를 세어 target
+  row의 예상 위치를 계산하며, 모호성을 배제하는 보수적 수용 규칙(bracketed run의
+  정확한 cardinality, timeline edge에서만 신뢰하는 edge run, 다른 row 소유
+  위치 거부)을 모두 통과할 때만 text needle보다 우선 적용한다. 호스트가
+  mount 상태로 synthesized id를 부여해 identity 매칭이 원천적으로 불가능한
+  첫 user 메시지(`:initial-message`)도 older timeline edge에서 찾을 수 있다.
+- fallback timeline의 message id 해석을 호스트 stream id 우선순위와 동일하게
+  `clientMessageId` → `messageId` 순으로 정렬했다. 두 id를 모두 가진 row에서
+  outline row identity와 chat DOM의 `data-history-row-id`/`data-message-id`가
+  어긋나 identity 매칭이 성립하지 않던 문제를 수정한다.
+- jump 탐색 실패 시 구조적 진단 항목을 client perf ring에 기록한다. target
+  kind/order, row candidate 수, identity attribute 보유 수, role marker의
+  row 내외 분포, mounted order 범위, best gap, cutoff 사유만 담고 message
+  text/needle/id 값은 절대 포함하지 않는다.
+- older-history pagination을 시작한 뒤에는 spinner가 보이지 않는 relay 대기
+  구간에서도 jump를 pagination-pending 상태로 취급한다. 진행이 없는 일반
+  탐색은 기존 2.5초(complete-history는 4초) cutoff를 유지하지만, scrollable
+  chat에서 `loadOlder`가 실제로 발행된 뒤에는 15초 pagination cutoff를
+  적용해 첫 older page가 몇 초 늦게 도착해도 jump가 살아남는다. 진짜로
+  멈춘 pagination은 15초 cutoff 또는 30초 hard ceiling에서 실패하며,
+  streaming tail churn은 여전히 진행으로 세지 않는다.
+- jump 실패 진단을 perf-diag 모드와 무관하게 strict RPC로 plugin server에
+  전달한다. 서버는 최근 64건의 in-memory ring과 최근 128건/64 KiB의 durable
+  `seek-diagnostics.jsonl` backing file에 보관하고, Settings의 Diagnostics
+  섹션에서 최근 5건을 읽을 수 있다. strict schema는 message text, needle,
+  row id, scope key를 원천 차단한다.
+- jump UX를 개선했다. 탐색 중 notice 영역에 "Jumping…" 진행 표시를 보여주고,
+  실패 시 target까지의 order gap이 한 번이라도 줄었다면 사용자를 target에 더
+  가까운 위치에 남기고 초기 스크롤 복원을 생략한다(측정 가능한 진행이 전혀
+  없을 때만 복원). 새 jump이 진행 표시를 덮어쓰는 race도 막는다.
+- Paseo Outline의 오래된 row로 jump하는 동안 streaming tail의 DOM 변화를 진행으로
+  오인하지 않도록 `scrollToMessageInChat`을 수정했다. target order를 아는 경우
+  진행은 target까지의 order gap 감소와 관찰된 older-history pagination으로만
+  판단하고 hard timeout을 30초로 낮췄으며, trusted user
+  wheel/touch/pointer/key scrolling은 즉시 탐색을 취소하고 plugin의 untrusted
+  synthetic scroll event는 무시한다.
 - OMP npm package renamed `@tkdgur1756/session-navigation-omp` →
-  `@pureliture/manage-context-omp`; OMP overlay command renamed
+  `@tkdgur1756/manage-context-omp`; OMP overlay command renamed
   `/session-navigation` → `/manage-context`.
 - Hermes plugin renamed `session-navigation` → `manage-context`
   (`plugin.yaml`, catalog draft, install commands). Paseo keeps managing

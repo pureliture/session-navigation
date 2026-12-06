@@ -23,6 +23,7 @@
         "invocation_conflict",
         "verification_failed",
         "summarizer_unavailable",
+        "summary_deadline",
         "input_too_large",
         "invalid_response",
         "db_error",

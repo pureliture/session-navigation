@@ -38,7 +38,7 @@ Paseo의 우측 Explorer 패널, OMP(oh-my-pi) 확장, Hermes 플러그인에서
 
 | 사용자가 겪는 문제 | Session Navigation의 방식 |
 | --- | --- |
-| 긴 세션에서 필요한 대화를 찾기 어려움 | 대화와 도구 결과를 outline으로 탐색하고 해당 위치로 이동 |
+| 긴 세션에서 필요한 대화를 찾기 어려움 | 대화와 도구 결과를 outline으로 탐색·Preview하고 식별 가능한 항목은 로드된 채팅 범위의 위치로 이동 |
 | 완료한 도구 결과가 다음 요청의 컨텍스트를 차지함 | 지원하는 결과를 숨기거나 요약하고 예상 변화를 표시 |
 | 숨긴 내용을 다시 확인해야 함 | 원본과 대체문을 Preview하고 원본을 복원 |
 
@@ -49,7 +49,7 @@ Paseo의 우측 Explorer 패널, OMP(oh-my-pi) 확장, Hermes 플러그인에서
 
 ![채팅과 도구 그룹 옆에 표시된 Session Navigator 아웃라인](media/01-outline-hero.png)
 
-**대화 위치로 이동:** outline의 행을 선택하면 첫 프롬프트를 포함한 해당 메시지로 이동합니다.
+**로드된 대화 위치로 이동:** 사용 가능한 ID/identity가 있는 outline 행을 선택하면 행이 마운트됐거나 현재 로드된 채팅 범위에서 도달 가능할 때 해당 메시지로 이동합니다. 오래된 기록이 필요한 deep jump는 best-effort이며 시간 제한이 있습니다. [jump 계약](#jump-to-chat-계약)을 참고하세요.
 [MP4 보기](media/outline-jump.mp4).
 
 https://github.com/user-attachments/assets/c62c89f8-5fa4-42bb-9558-c8e1d401f289
@@ -137,19 +137,50 @@ paseo plugin ls
 
 Explorer의 **+ → Session navigation**을 선택하면 데스크톱, 모바일 컴팩트 웹, Paseo 0.15.3 모바일 클라이언트에서 **Follow visible session**으로 현재 워크스페이스의 활성 대화를 따라가거나 선택기로 에이전트를 고정할 수 있습니다. 네이티브 모바일에서 포커스된 세션이 없거나 검증되지 않은 호스트 버전인 경우 바인딩된 세션 선택기를 표시하며, 네이티브에서 행을 탭하면 채팅 스크롤 대신 **Preview**를 바로 엽니다. 웹의 비어 있거나 세션이 아닌 화면에는 **No session in view**를 표시합니다. **Cmd/Ctrl+K → Open session navigation**, **/nav**도 사용할 수 있습니다. 닫은 패널은 강제로 다시 열지 않으며 열려 있던 배치는 Paseo가 복원합니다. 갱신 뒤 이전 화면이 남으면 페이지 전체를 새로고침하세요.
 
+### Jump-to-chat 계약
+
+Jump-to-chat은 보장된 탐색 API가 아니라 best-effort 기능입니다. Paseo 0.15.3에는
+timeline 항목을 드러내는 공개 플러그인 API가 없습니다. 데스크톱 호스트가 Chat Outline
+Rail을 렌더링하면 플러그인은 먼저 그 호스트 UI를 사용합니다. 대상 timeline sequence와
+같거나 그보다 앞선 가장 가까운 prompt tick을 선택해 클릭하고, 호스트가 centered-window
+fetch와 reveal을 수행하게 맡깁니다. rail 또는 daemon-timeline sequence가 없거나 클릭
+후에도 대상이 마운트되지 않으면, 문서화되지 않은 renderer internals(가상화 DOM 스캔과
+synthetic scroll/wheel 이벤트)로 older-history pagination을 유도하는 기존 경로로
+후퇴합니다. Paseo 업데이트로 두 호스트 내부 경로는 언제든 깨질 수 있습니다.
+
+- **기대할 수 있는 동작:** outline 탐색, 읽기 전용 Preview, 사용 가능한 ID/identity를
+  가지고 이미 마운트됐거나 현재 로드/스크롤 가능한 채팅 범위 안에 있는 행으로의 jump입니다.
+  근처 jump는 보통 빠르지만 여전히 호스트 구현에 의존합니다. Chat Outline Rail을 사용할
+  수 있으면 깊은 prompt 행과 가까운 prompt 뒤의 행은 이전 페이지를 하나씩 따라가는 대신
+  호스트의 centered-window jump를 사용할 수 있습니다.
+- **느린 동작:** 긴 세션에서 후퇴 경로가 older-history pagination을 필요로 하는 jump입니다.
+  호스트가 이전 페이지를 한 번에 한 relay씩 불러오므로 깊은 대상은 수십 초가 걸리거나 도달하지
+  못할 수 있습니다. **Deep jump time limit** 설정은 5/10/20/30초 선택지를 제공하며
+  기본값은 10초입니다.
+- **현재 불가능한 동작:** 사용 가능한 ID/identity가 없는 행, 예컨대 호스트가 합성한 id로
+  렌더링되는 첫 user 메시지는 이미 로드돼 있어도 jump할 수 없습니다. Paseo collapsed
+  turn-summary 안에 숨은 행도 호스트가 별도 row identity를 제공하지 않으면 찾을 수 없습니다.
+  호스트는 가상화 slice를 사용하고 stream item을 추가·접으므로 DOM 위치는 행을 추론하는
+  근거가 될 수 없습니다.
+- **대체 경로:** jump가 실패해도 outline과 Preview는 사용할 수 있습니다. 실패 안내는
+  older-history 로딩 중단/시간 제한과 로드된 범위 미검출을 구분합니다.
+
+근본적인 해결은 호스트 지원이 필요합니다. 초안은
+`docs/proposals/paseo-chat-navigation-api.md`를 참고하세요.
+
 ### OMP(oh-my-pi) npm 패키지 확장
 
 `@oh-my-pi/pi-coding-agent` **18.18.3**, Bun **1.4.4**에서 검증했습니다.
 Bun 최소 요구 버전은 검증된 최저 버전인 **1.4.4**입니다. npm 게시 후:
 
 ```bash
-omp plugin install @pureliture/manage-context-omp@0.1.0
+omp plugin install @tkdgur1756/manage-context-omp@0.1.1
 ```
 
 게시 전 개발 설치는 `bun run packages/omp/build.ts` 후
 `omp plugin install "$PWD/packages/omp"`로 합니다. OMP 18.18.3은 로컬 tarball을
-직접 받지 않습니다. 패킹한 `pureliture-manage-context-omp-0.1.0.tgz`는
-해당 프로필의 `~/.omp/plugins`에서 `bun add /absolute/path/to/pureliture-manage-context-omp-0.1.0.tgz`로
+직접 받지 않습니다. 패킹한 `tkdgur1756-manage-context-omp-0.1.1.tgz`는
+해당 프로필의 `~/.omp/plugins`에서 `bun add /absolute/path/to/tkdgur1756-manage-context-omp-0.1.1.tgz`로
 설치하고 OMP를 재시작하세요. Python과 별도 core 게시물은 필요하지 않습니다.
 
 이전 Python-spawning 사본인 **`~/.omp/agent/extensions/session-navigation.ts`를 모든 해당
@@ -306,9 +337,10 @@ Python 패키지는 wheel/sdist가 빌드되지만 PyPI 게시 자동화는 아�
 
 ## 배포 / 게시 계획
 
-세 호스트의 준비 버전은 **0.1.0**입니다. 아래 경로는 게시·승인 완료를 주장하지 않습니다.
+프로젝트 릴리스, Paseo npm 패키지, Hermes 카탈로그 항목은 **0.1.0**을 대상으로 하고,
+OMP npm 패키지는 **0.1.1**을 대상으로 합니다. 아래 경로는 게시·승인 완료를 주장하지 않습니다.
 
-- **OMP:** npm `@pureliture/manage-context-omp@0.1.0`.
+- **OMP:** npm `@tkdgur1756/manage-context-omp@0.1.1`.
 - **Paseo:** npm `@tkdgur1756/session-navigation-paseo@0.1.0` 게시 후 검토 레지스트리
   `pureliture/session-navigation`으로 제출합니다. MIT LICENSE와 내장 Worker가 tarball에 포함됩니다.
 - **Hermes:** 공식 카탈로그에서 `subdir: hermes-plugin`과 **40자리 SHA**를 고정합니다.

@@ -1,6 +1,7 @@
 import type { RpcInput } from "@getpaseo/plugin";
 import { ServiceClient } from "./client";
 import {
+  clientDiagnosticsRpc,
   getAdapterTogglesRpc,
   hideBatchRpc,
   unhideBatchRpc,
@@ -10,10 +11,15 @@ import {
   listItemsRpc,
   listScopesRpc,
   manageItemsRpc,
+  reportClientDiagnosticRpc,
   setAdapterToggleRpc,
   summarizeItemRpc,
   unhideItemRpc,
 } from "../shared/sessionNav";
+import {
+  recordClientSeekDiagnostic,
+  recentClientSeekDiagnostics,
+} from "./clientDiagnostics.ts";
 
 let client: ServiceClient | undefined;
 function request(method: string, input: object = {}) {
@@ -22,6 +28,13 @@ function request(method: string, input: object = {}) {
 export function closeService(): void {
   client?.close();
   client = undefined;
+}
+export function reportClientDiagnostic(input: RpcInput<typeof reportClientDiagnosticRpc>) {
+  const accepted = recordClientSeekDiagnostic(input);
+  return accepted ? { ok: true } : { ok: false, error: "invalid_diagnostic" };
+}
+export function listClientDiagnostics(input: RpcInput<typeof clientDiagnosticsRpc>) {
+  return { ok: true, entries: recentClientSeekDiagnostics(input.limit) };
 }
 export async function listScopes(input: RpcInput<typeof listScopesRpc>) {
   const reply = await request("scopes", input);

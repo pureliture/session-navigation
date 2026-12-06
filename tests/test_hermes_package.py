@@ -215,10 +215,13 @@ def test_plugin_registers_through_root_export_default_off() -> None:
         assert entry["schema"]["name"] == name
         assert callable(entry["handler"])
     # No settings at all => mutating tools report disabled; read/restore paths remain safe and nothing is recorded.
-    for name in ("hide_context", "summarize_context", "manage_context"):
+    for name in ("hide_context", "summarize_context"):
         assert json.loads(ctx.tools[name]["handler"]({}, session_id="s1")) == {
             "ok": False, "error": "disabled",
         }
+    assert json.loads(ctx.tools["manage_context"]["handler"]({}, session_id="s1")) == {
+        "ok": False, "error": "disabled", "status": "failed", "retryable": False,
+    }
     listed = json.loads(ctx.tools["list_context_items"]["handler"]({}, session_id="s1"))
     assert listed["ok"] is True and listed["items"] == []
     assert json.loads(ctx.tools["unhide_context"]["handler"]({}, session_id="s1")) == {

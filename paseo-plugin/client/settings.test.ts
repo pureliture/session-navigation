@@ -7,9 +7,11 @@ import {
   outlineSettingsSchema,
 } from "../shared/outlineSettings";
 import {
+  clientDiagnosticsRpc,
   getAdapterTogglesRpc,
   setAdapterToggleRpc,
   type AdapterTogglesResult,
+  type ClientJumpDiagnostic,
 } from "../shared/sessionNav";
 import {
   outlineSettingsFromHostHook,
@@ -31,6 +33,10 @@ let currentToggleData: AdapterTogglesResult = {
     profileCount: 2,
     statusText: "2 profiles (paused)",
   },
+};
+let currentDiagnosticsData: { ok: boolean; entries: ClientJumpDiagnostic[]; error?: string } = {
+  ok: true,
+  entries: [],
 };
 const invalidatedKeys: any[] = [];
 const setQueryDataCalls: Array<{ key: any; data: any }> = [];
@@ -59,6 +65,7 @@ mock.module("@getpaseo/plugin/client/ui", () => ({
   SettingsAction: undefined,
   SettingsCard: undefined,
   SettingsSection: undefined,
+  SettingsSelect: undefined,
   SettingsSwitch: undefined,
   TextInput: undefined,
 }));
@@ -69,6 +76,9 @@ mock.module("@getpaseo/plugin/client", () => ({
     rpcCalls.push({ name: def.name, input });
     if (def.name === getAdapterTogglesRpc.name) {
       return currentToggleData;
+    }
+    if (def.name === clientDiagnosticsRpc.name) {
+      return currentDiagnosticsData;
     }
     if (def.name === setAdapterToggleRpc.name) {
       if (nextToggleResultOverride) {
@@ -104,6 +114,13 @@ mock.module("@tanstack/react-query", () => ({
   }),
   useQuery: (opts: { queryKey: any; queryFn: () => Promise<any> }) => {
     void opts;
+    if (Array.isArray(opts.queryKey) && opts.queryKey[1] === "client-diagnostics") {
+      return {
+        data: currentDiagnosticsData,
+        isPending: false,
+        error: null,
+      };
+    }
     if (togglesQueryError) {
       return {
         data: undefined,
@@ -198,6 +215,7 @@ afterEach(() => {
       statusText: "2 profiles (paused)",
     },
   };
+  currentDiagnosticsData = { ok: true, entries: [] };
 });
 
 describe("Outline settings & Session Navigation SettingsScreen", () => {
@@ -208,10 +226,12 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     expect(DEFAULT_OUTLINE_SETTINGS).toEqual({
       followVisibleSession: true,
       openPreviewOnRowClick: false,
+      deepJumpTimeLimitSeconds: 10,
     });
     expect(outlineSettingsSchema.parse({})).toEqual({
       followVisibleSession: true,
       openPreviewOnRowClick: false,
+      deepJumpTimeLimitSeconds: 10,
     });
     expect(resolveOutlineSettingsValues({ status: "loading" } as any)).toEqual(
       DEFAULT_OUTLINE_SETTINGS,
@@ -224,7 +244,30 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     ).toEqual({
       followVisibleSession: false,
       openPreviewOnRowClick: true,
+      deepJumpTimeLimitSeconds: 10,
     });
+    expect(
+      resolveOutlineSettingsValues({
+        status: "ready",
+        values: {
+          followVisibleSession: false,
+          openPreviewOnRowClick: true,
+          deepJumpTimeLimitSeconds: 20,
+        },
+      }),
+    ).toEqual({
+      followVisibleSession: false,
+      openPreviewOnRowClick: true,
+      deepJumpTimeLimitSeconds: 20,
+    });
+    for (const invalid of [4, 31, 10.5, "20"]) {
+      expect(
+        resolveOutlineSettingsValues({
+          status: "ready",
+          values: { deepJumpTimeLimitSeconds: invalid },
+        } as any).deepJumpTimeLimitSeconds,
+      ).toBe(10);
+    }
   });
 
   test("shouldOpenPreviewDrawerOnRowPress respects desktop vs mobile and openPreviewOnRowClick", () => {
@@ -278,7 +321,7 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     let outlineState: OutlineSettingsState = {
       status: "ready",
       revision: "rev-1",
-      values: { followVisibleSession: true, openPreviewOnRowClick: false },
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 },
       saving: false,
       saveError: null,
       save: async (values, revision) => {
@@ -301,6 +344,7 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     expect(defaultTexts).toContain("Outline");
     expect(defaultTexts).toContain("Follow visible session");
     expect(defaultTexts).toContain("Open preview on row click");
+    expect(defaultTexts).toContain("Deep jump time limit");
     // Reset button hidden when values match defaults
     expect(defaultTexts).not.toContain("Reset to defaults");
 
@@ -339,14 +383,25 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     followSwitch.props.onValueChange(false);
     previewSwitch.props.onValueChange(true);
     expect(saved).toEqual([
-      { values: { followVisibleSession: false, openPreviewOnRowClick: false }, revision: "rev-1" },
-      { values: { followVisibleSession: true, openPreviewOnRowClick: true }, revision: "rev-1" },
+      { values: { followVisibleSession: false, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 }, revision: "rev-1" },
+      { values: { followVisibleSession: true, openPreviewOnRowClick: true, deepJumpTimeLimitSeconds: 10 }, revision: "rev-1" },
     ]);
+
+    const twentySecondOption = findAll(
+      defaultTree,
+      (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Deep jump time limit: 20 seconds",
+    )[0];
+    expect(twentySecondOption).toBeDefined();
+    twentySecondOption.props.onPress();
+    expect(saved[2]).toEqual({
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 20 },
+      revision: "rev-1",
+    });
 
     // When modified from defaults, Reset to defaults button renders and triggers settings.reset()
     outlineState = {
       ...outlineState,
-      values: { followVisibleSession: false, openPreviewOnRowClick: true },
+      values: { followVisibleSession: false, openPreviewOnRowClick: true, deepJumpTimeLimitSeconds: 10 },
     };
     const modifiedTree = expandTree(SettingsScreen({ theme: TEST_THEME }));
     const resetButtons = findAll(
@@ -358,12 +413,166 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     expect(resetCalls).toBe(1);
   });
 
+  test("SettingsScreen exposes recent structural jump diagnostics including rail arrival timeouts", async () => {
+    const { SettingsScreen } = await import("./settingsScreen");
+    setUseOutlineSettingsOverride(() => ({
+      status: "ready",
+      revision: "rev-1",
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 },
+      saving: false,
+      saveError: null,
+      save: async () => true,
+      reset: async () => true,
+      reload: async () => {},
+    }));
+    currentDiagnosticsData = {
+      ok: true,
+      entries: [{
+        plugin: "paseo-client",
+        op: "chatJump.seek",
+        ts: 1700000000000,
+        duration_ms: 15000,
+        ok: false,
+        error_code: "pagination_stall",
+        row_count: 774,
+        candidate_count: 40,
+        seek: {
+          target_kind: "user",
+          target_order: 0,
+          row_candidates: 40,
+          with_history_row_id: 35,
+          with_message_id: 5,
+          needle_outside_rows: false,
+          user_message_inside: 12,
+          user_message_outside: 0,
+          assistant_message_inside: 20,
+          assistant_message_outside: 0,
+          mounted_min_order: 730,
+          mounted_max_order: 773,
+          best_gap: 730,
+          cutoff: "pagination_stall",
+        },
+      }, {
+        plugin: "paseo-client",
+        op: "chatJump.outlineRail",
+        ts: 1700000001000,
+        duration_ms: 37.5,
+        ok: true,
+        row_count: 774,
+        rail: {
+          target_seq: 20,
+          tick_count: 3,
+          tick_found: true,
+          tick_seq: 20,
+          click_at_ms: 0,
+          mount_detected: true,
+          mount_detected_at_ms: 20,
+          mount_timed_out: false,
+          mount_timeout_ms: 4000,
+          settle_ms: 12.5,
+          navigate_ms: 5,
+          rail_phase_ms: 37.5,
+          result: "rail-success",
+          final_result: "jump-success",
+          total_ms: 37.5,
+        },
+      }, {
+        plugin: "paseo-client",
+        op: "chatJump.outlineRail",
+        ts: 1700000001500,
+        duration_ms: 25,
+        ok: true,
+        row_count: 1,
+        rail: {
+          target_seq: 20,
+          tick_count: 3,
+          tick_found: true,
+          tick_seq: 20,
+          click_at_ms: 0,
+          mount_detected: false,
+          mount_timed_out: false,
+          mount_timeout_ms: 4000,
+          target_exact_tick: true,
+          tick_active_initially: false,
+          arrival_mode: "active-tick",
+          arrival_detected: true,
+          arrival_detected_at_ms: 0,
+          arrival_timed_out: false,
+          arrival_timeout_ms: 4000,
+          settle_ms: 25,
+          rail_phase_ms: 25,
+          result: "rail-success",
+          final_result: "jump-success",
+          total_ms: 25,
+        },
+      }, {
+        plugin: "paseo-client",
+        op: "chatJump.outlineRail",
+        ts: 1700000002000,
+        duration_ms: 4300,
+        ok: false,
+        error_code: "rail-timeout-fallback",
+        row_count: 3,
+        rail: {
+          target_seq: 20,
+          tick_count: 2,
+          tick_found: true,
+          tick_seq: 10,
+          click_at_ms: 0,
+          mount_detected: false,
+          mount_timed_out: true,
+          mount_timeout_at_ms: 4000,
+          mount_timeout_ms: 4000,
+          target_exact_tick: false,
+          arrival_mode: "row-mount",
+          arrival_detected: false,
+          arrival_timed_out: true,
+          arrival_timeout_at_ms: 4000,
+          arrival_timeout_ms: 4000,
+          rail_phase_ms: 4000,
+          fallback_ms: 300,
+          result: "rail-timeout-fallback",
+          final_result: "jump-failure",
+          total_ms: 4300,
+        },
+      }],
+    };
+
+    const tree = expandTree(SettingsScreen({ theme: TEST_THEME }));
+    const joined = collectText(tree).join("\n");
+    expect(joined).toContain("Diagnostics");
+    expect(joined).toContain("seek-diagnostics.jsonl");
+    expect(joined).toContain("pagination_stall");
+    expect(joined).toContain('"target_order":0');
+    expect(joined).toContain('"best_gap":730');
+    expect(joined).toContain('"result":"rail-success"');
+    expect(joined).toContain('"final_result":"jump-success"');
+    expect(joined).toContain('"mount_detected_at_ms":20');
+    expect(joined).toContain('"target_exact_tick":true');
+    expect(joined).toContain('"tick_active_initially":false');
+    expect(joined).toContain('"arrival_mode":"active-tick"');
+    expect(joined).toContain('"arrival_detected":true');
+    expect(joined).toContain('"arrival_timed_out":false');
+    expect(joined).toContain('"target_exact_tick":false');
+    expect(joined).toContain('"arrival_mode":"row-mount"');
+    expect(joined).toContain('"mount_timed_out":true');
+    expect(joined).toContain('"mount_timeout_at_ms":4000');
+    expect(joined).toContain('"arrival_detected":false');
+    expect(joined).toContain('"arrival_timed_out":true');
+    expect(joined).toContain('"arrival_timeout_at_ms":4000');
+    expect(joined).toContain('"arrival_timeout_ms":4000');
+    expect(joined).toContain('"result":"rail-timeout-fallback"');
+    expect(joined).toContain('"final_result":"jump-failure"');
+    expect(joined).not.toContain("message_text");
+    expect(joined).not.toContain("secret user prompt");
+  });
+
   test("SettingsScreen displays unverified warning/remediation, preserves fail-closed or partial-update responses via setQueryData, and offers profile reconciliation", async () => {
     const { SettingsScreen } = await import("./settingsScreen");
     setUseOutlineSettingsOverride(() => ({
       status: "ready",
       revision: "rev-1",
-      values: { followVisibleSession: true, openPreviewOnRowClick: false },
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 },
       saving: false,
       saveError: null,
       save: async () => true,
@@ -444,7 +653,7 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     setUseOutlineSettingsOverride(() => ({
       status: "ready",
       revision: "rev-1",
-      values: { followVisibleSession: true, openPreviewOnRowClick: false },
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 },
       saving: false,
       saveError: null,
       save: async () => true,
@@ -518,7 +727,7 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     setUseOutlineSettingsOverride(() => ({
       status: "ready",
       revision: "rev-1",
-      values: { followVisibleSession: true, openPreviewOnRowClick: false },
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 },
       saving: false,
       saveError: null,
       save: async () => true,
@@ -557,7 +766,7 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     setUseOutlineSettingsOverride(() => ({
       status: "ready",
       revision: "rev-1",
-      values: { followVisibleSession: true, openPreviewOnRowClick: false },
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 },
       saving: false,
       saveError: null,
       save: async () => true,
@@ -588,14 +797,14 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     expect(joined).toContain("Re-run a turn in the unverified scope.");
   });
 
-  test("SettingsScreen surfaces outline errors on both switches and offers reload on settings error", async () => {
+  test("SettingsScreen surfaces outline errors on all outline controls and offers reload on settings error", async () => {
     const { SettingsScreen } = await import("./settingsScreen");
 
-    // saveError while ready: both Outline switches carry the error.
+    // saveError while ready: the Outline switches and deep-jump select carry the error.
     setUseOutlineSettingsOverride(() => ({
       status: "ready",
       revision: "rev-1",
-      values: { followVisibleSession: true, openPreviewOnRowClick: false },
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 },
       saving: false,
       saveError: "save_failed",
       save: async () => true,
@@ -608,13 +817,13 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
       (el) => el.type === "Switch" && (el.props?.accessibilityLabel === "Follow visible session" || el.props?.accessibilityLabel === "Open preview on row click"),
     );
     expect(saveErrSwitches).toHaveLength(2);
-    // FallbackSwitch renders the error as text (the inner Switch only takes
-    // value/disabled): the error must appear once per Outline switch.
+    // FallbackSwitch/Select render the error as text (the inner Switch only takes
+    // value/disabled): the error must appear once per Outline control.
     const saveErrOccurrences = collectText(saveErrTree).join("\n").split("save_failed").length - 1;
-    expect(saveErrOccurrences).toBe(2);
+    expect(saveErrOccurrences).toBe(3);
 
-    // settings.status === "error": both switches surface the host error and a
-    // Reload settings action recovers through settings.reload().
+    // settings.status === "error": all Outline controls surface the host error
+    // and a Reload settings action recovers through settings.reload().
     let reloadCalls = 0;
     setUseOutlineSettingsOverride(() => ({
       status: "error",
@@ -636,9 +845,9 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     for (const sw of errSwitches) {
       expect(sw.props.disabled).toBe(true);
     }
-    // The host error renders once per Outline switch plus once on the reload action.
+    // The host error renders once per Outline control plus once on the reload action.
     const errOccurrences = collectText(errTree).join("\n").split("host_settings_down").length - 1;
-    expect(errOccurrences).toBe(3);
+    expect(errOccurrences).toBe(4);
     const reloadButtons = findAll(
       errTree,
       (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Reload settings",
@@ -679,7 +888,7 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     if (missing.status !== "error") throw new Error("expected error state");
     expect(missing.error).toBe("outline_settings_unsupported");
 
-    const readyValues = { followVisibleSession: false, openPreviewOnRowClick: true };
+    const readyValues = { followVisibleSession: false, openPreviewOnRowClick: true, deepJumpTimeLimitSeconds: 10 };
     const ready = outlineSettingsFromHostHook(() => () => ({
       status: "ready",
       revision: "rev-9",

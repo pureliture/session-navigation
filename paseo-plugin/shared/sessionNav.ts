@@ -45,6 +45,7 @@ export const RowSchema = z.object({
   replacement_text: z.string().optional(),
   summary_pending: z.boolean().optional(),
   timeline_index: z.number().int().nonnegative().optional(),
+  daemon_timeline_seq: z.number().int().nonnegative().optional(),
 });
 
 export const MutationResultSchema = z.object({
@@ -309,6 +310,150 @@ export const getAdapterTogglesRpc = defineRpc({
   name: "session-nav.get-adapter-toggles",
   input: z.object({}),
   output: AdapterTogglesResultSchema,
+});
+
+const SAFE_CLIENT_DIAG_CODE_RE = /^[A-Za-z0-9_.-]{1,40}$/;
+const nonNegativeInt = z.number().int().nonnegative();
+const nonNegativeFiniteNumber = z.number().finite().nonnegative();
+
+// Structural jump facts only. These schemas deliberately have no message text,
+// needle, id, scope, or free-form string fields; strict objects reject unknown
+// keys rather than letting a caller smuggle content through them.
+export const ClientSeekDiagSchema = z.strictObject({
+  target_kind: z.enum(["user", "assistant", "agent", "tool"]).optional(),
+  target_order: nonNegativeInt.optional(),
+  row_candidates: nonNegativeInt.optional(),
+  with_history_row_id: nonNegativeInt.optional(),
+  with_message_id: nonNegativeInt.optional(),
+  needle_outside_rows: z.boolean().optional(),
+  user_message_inside: nonNegativeInt.optional(),
+  user_message_outside: nonNegativeInt.optional(),
+  assistant_message_inside: nonNegativeInt.optional(),
+  assistant_message_outside: nonNegativeInt.optional(),
+  mounted_min_order: nonNegativeInt.optional(),
+  mounted_max_order: nonNegativeInt.optional(),
+  best_gap: nonNegativeInt.optional(),
+  scroll_position: nonNegativeInt.optional(),
+  scroll_extent: nonNegativeInt.optional(),
+  older_edge_reached: z.boolean().optional(),
+  virtual_index_zero_mounted: z.boolean().optional(),
+  pagination_slot_mounted: z.boolean().optional(),
+  older_requests: nonNegativeInt.optional(),
+  pagination_pending: z.boolean().optional(),
+  pagination_observed: z.boolean().optional(),
+  spinner_mounted: z.boolean().optional(),
+  paging_inflight: z.boolean().optional(),
+  cutoff: z.string().regex(SAFE_CLIENT_DIAG_CODE_RE).optional(),
+});
+
+export const ClientSeekDiagnosticSchema = z.strictObject({
+  plugin: z.literal("paseo-client"),
+  op: z.literal("chatJump.seek"),
+  ts: nonNegativeInt,
+  duration_ms: z.number().finite().nonnegative(),
+  ok: z.literal(false),
+  error_code: z.string().regex(SAFE_CLIENT_DIAG_CODE_RE).optional(),
+  row_count: nonNegativeInt.optional(),
+  candidate_count: nonNegativeInt.optional(),
+  seek: ClientSeekDiagSchema,
+});
+
+export type ClientSeekDiagnostic = z.infer<typeof ClientSeekDiagnosticSchema>;
+
+export const ClientRailJumpResultSchema = z.enum([
+  "rail-success",
+  "rail-timeout-fallback",
+  "rail-idle-fallback",
+  "rail-no-rail-fallback",
+  "rail-no-tick-fallback",
+  "rail-click-error-fallback",
+  "rail-navigate-fallback",
+  "rail-cancelled",
+]);
+
+export type ClientRailJumpResult = z.infer<typeof ClientRailJumpResultSchema>;
+
+export const ClientJumpFinalResultSchema = z.enum([
+  "jump-success",
+  "jump-failure",
+  "jump-cancelled",
+]);
+
+export type ClientJumpFinalResult = z.infer<typeof ClientJumpFinalResultSchema>;
+
+export const ClientRailDiagSchema = z.strictObject({
+  target_seq: nonNegativeInt,
+  tick_count: nonNegativeInt,
+  tick_found: z.boolean(),
+  tick_seq: nonNegativeInt.optional(),
+  target_exact_tick: z.boolean().optional(),
+  tick_active_initially: z.boolean().optional(),
+  active_tick_observed: z.boolean().optional(),
+  active_tick_observed_at_ms: nonNegativeFiniteNumber.optional(),
+  click_at_ms: nonNegativeFiniteNumber.optional(),
+  mount_detected: z.boolean(),
+  mount_detected_at_ms: nonNegativeFiniteNumber.optional(),
+  mount_timed_out: z.boolean(),
+  mount_timeout_at_ms: nonNegativeFiniteNumber.optional(),
+  mount_timeout_ms: nonNegativeInt,
+  idle_timeout_ms: nonNegativeInt.optional(),
+  idle_fallback: z.boolean().optional(),
+  idle_fallback_at_ms: nonNegativeFiniteNumber.optional(),
+  progress_events: nonNegativeInt.optional(),
+  arrival_mode: z.enum(["active-tick", "row-mount"]).optional(),
+  arrival_detected: z.boolean().optional(),
+  arrival_detected_at_ms: nonNegativeFiniteNumber.optional(),
+  arrival_timed_out: z.boolean().optional(),
+  arrival_timeout_at_ms: nonNegativeFiniteNumber.optional(),
+  arrival_timeout_ms: nonNegativeInt.optional(),
+  settle_ms: nonNegativeFiniteNumber.optional(),
+  navigate_ms: nonNegativeFiniteNumber.optional(),
+  rail_phase_ms: nonNegativeFiniteNumber,
+  fallback_ms: nonNegativeFiniteNumber.optional(),
+  result: ClientRailJumpResultSchema,
+  final_result: ClientJumpFinalResultSchema,
+  total_ms: nonNegativeFiniteNumber,
+});
+
+export const ClientRailJumpDiagnosticSchema = z.strictObject({
+  plugin: z.literal("paseo-client"),
+  op: z.literal("chatJump.outlineRail"),
+  ts: nonNegativeInt,
+  duration_ms: z.number().finite().nonnegative(),
+  ok: z.boolean(),
+  error_code: z.string().regex(SAFE_CLIENT_DIAG_CODE_RE).optional(),
+  row_count: nonNegativeInt.optional(),
+  rail: ClientRailDiagSchema,
+});
+
+export type ClientRailJumpDiagnostic = z.infer<typeof ClientRailJumpDiagnosticSchema>;
+
+export const ClientJumpDiagnosticSchema = z.discriminatedUnion("op", [
+  ClientSeekDiagnosticSchema,
+  ClientRailJumpDiagnosticSchema,
+]);
+
+export type ClientJumpDiagnostic = z.infer<typeof ClientJumpDiagnosticSchema>;
+
+export const reportClientDiagnosticRpc = defineRpc({
+  name: "session-nav.report-client-diagnostic",
+  input: ClientJumpDiagnosticSchema,
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string().optional(),
+  }),
+});
+
+export const clientDiagnosticsRpc = defineRpc({
+  name: "session-nav.client-diagnostics",
+  input: z.object({
+    limit: z.number().int().min(1).max(64).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    entries: z.array(ClientJumpDiagnosticSchema),
+    error: z.string().optional(),
+  }),
 });
 
 export const setAdapterToggleRpc = defineRpc({
