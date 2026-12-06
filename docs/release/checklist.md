@@ -1,4 +1,4 @@
-# 0.1.0 release checklist
+# 0.1.0 release checklist (OMP package 0.1.1)
 
 **For the publisher to run after review/merge.** These commands are not an
 authorization for automation to publish or submit. Preparation has not published
@@ -8,8 +8,11 @@ packages, opened a release PR, or contacted either registry/catalog.
 
 - [ ] Merge the reviewed release-preparation changes first; use an up-to-date,
   clean checkout of that merged commit, not a disposable task branch.
-- [ ] Confirm npm ownership/authentication for the `@pureliture` scope with
-  `npm whoami`; do not paste tokens into logs or commit npm credentials.
+- [ ] Use `npm whoami` only to confirm the publishing identity. Separately confirm
+  publish permission for the `@tkdgur1756` scope, any required 2FA/security-key
+  challenge, and whether `@tkdgur1756/manage-context-omp` conflicts with an
+  existing private package; `npm whoami` alone proves none of those. Do not paste
+  tokens into logs, save them in artifacts, or commit npm credentials.
 - [ ] Requirements: Bun >=1.4.4; Node >=22.13; verified hosts OMP 18.18.3 and
   Paseo 0.15.3; Hermes >=0.20.1 (API floor, not old-version live acceptance).
 - [ ] Back up state and follow the README's daemon-retirement migration.
@@ -77,11 +80,11 @@ hermes plugins validate --install-deps "$PWD/hermes-plugin"
 Publish the exact inspected tarballs, not a second uninspected build:
 
 ```sh
-npm publish "$RELEASE_DIR/pureliture-manage-context-omp-0.1.0.tgz" --access public
+npm publish "$RELEASE_DIR/tkdgur1756-manage-context-omp-0.1.1.tgz" --access public
 npm publish "$RELEASE_DIR/tkdgur1756-session-navigation-paseo-0.1.0.tgz" --access public
-npm view @pureliture/manage-context-omp@0.1.0 dist.integrity
+npm view @tkdgur1756/manage-context-omp@0.1.1 dist.integrity
 npm view @tkdgur1756/session-navigation-paseo@0.1.0 dist.integrity
-omp plugin install @pureliture/manage-context-omp@0.1.0
+omp plugin install @tkdgur1756/manage-context-omp@0.1.1
 ```
 
 Restart OMP and confirm `omp plugin list` and the five tools. In the disposable

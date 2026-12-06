@@ -140,7 +140,7 @@ Tested with `@oh-my-pi/pi-coding-agent` **18.18.3** and **Bun 1.4.4**.
 Requires Bun **>=1.4.4**, the oldest verified Bun runtime. After npm publication:
 
 ```bash
-omp plugin install @pureliture/manage-context-omp@0.1.0
+omp plugin install @tkdgur1756/manage-context-omp@0.1.1
 ```
 
 Before publication or for development, build and install the checkout:
@@ -158,7 +158,7 @@ omp --extension "$PWD/packages/omp"
 ```
 
 For a packed local archive, run `bun pm pack` in `packages/omp`, then
-`bun add /absolute/path/to/pureliture-manage-context-omp-0.1.0.tgz` in `~/.omp/plugins` (create
+`bun add /absolute/path/to/tkdgur1756-manage-context-omp-0.1.1.tgz` in `~/.omp/plugins` (create
 that directory first). Restart OMP and check `omp plugin list`. OMP 18.18.3
 does **not** accept local tarballs via `omp plugin install`. No npm publication
 is claimed by these preparation instructions.
@@ -304,16 +304,16 @@ is the single read-only parity check also used by the Python suite. The Python p
 
 ## Distribution and publication
 
-Version **0.1.0**은 아래 canonical channel을 위해 준비된 것이며, 이 working tree가
-publish되었거나 catalog/registry approval을 새로 받았다는 뜻은 아니다. Paseo의
-현재 공개 registry listing과 다음 release candidate channel은 구분한다. Release는
-reviewed, merged commit만 사용하며 automated GitHub Actions publishing workflow는 없다.
+The project release, Paseo npm package, and Hermes catalog entry target **0.1.0**;
+the OMP npm package targets **0.1.1**. This is not a claim that packages are
+published or catalog entries approved. Release only a reviewed, merged commit.
+There is no automated GitHub Actions publishing workflow.
 
 | Host | 현재 공개 경로 또는 release candidate channel | 설치 명령 |
 | --- | --- | --- |
-| OMP | Public npm candidate `@pureliture/manage-context-omp@0.1.0` | `omp plugin install @pureliture/manage-context-omp@0.1.0` |
-| Paseo | 현재 공개 registry listing `pureliture/session-navigation`(게시된 plugin); 다음 release candidate는 public npm `@tkdgur1756/session-navigation-paseo@0.1.0` | `paseo plugin add pureliture/session-navigation` |
-| Hermes | Official plugin catalog candidate, `subdir: hermes-plugin` at a full 40-character SHA | `hermes plugins install manage-context` |
+| OMP | Public npm `@tkdgur1756/manage-context-omp@0.1.1` | `omp plugin install @tkdgur1756/manage-context-omp@0.1.1` |
+| Paseo | Public npm `@tkdgur1756/session-navigation-paseo@0.1.0`, then reviewed registry slug `pureliture/session-navigation` | `paseo plugin add pureliture/session-navigation` |
+| Hermes | Official plugin catalog, `subdir: hermes-plugin` at a full 40-character SHA | `hermes plugins install manage-context` |
 
 Both npm packages bundle their worker/core and include MIT LICENSE. The core
 workspace package stays private. Paseo's runtime plugin ID remains `paseo-plugin`

@@ -24,7 +24,7 @@
   `failed`), 실패 행의 allowlist 기반 `retryable`/`cause`를 추가하고, 현재
   transcript 안에서 28자 이상의 unique strict prefix만 canonical ID로 해석한다.
 - OMP npm package renamed `@tkdgur1756/session-navigation-omp` →
-  `@pureliture/manage-context-omp`; OMP overlay command renamed
+  `@tkdgur1756/manage-context-omp`; OMP overlay command renamed
   `/session-navigation` → `/manage-context`.
 - Hermes plugin renamed `session-navigation` → `manage-context`
   (`plugin.yaml`, catalog draft, install commands). Paseo keeps managing
