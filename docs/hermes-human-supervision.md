@@ -22,8 +22,25 @@ Atlas의 작업이며, 저장소의 구현·테스트 완료와 실제 배포 �
 작업 단위를 마칠 때마다 이후 단계에 필요 없는 해당 작업의 결과를 에이전트가 판단해
 `manage_context({tool_call_ids: [...], action: "hide"})`로 정리하고 세션 중 반복 호출한다.
 ID 목록은 필수이며 개수 상한이나 결정론적인 작업 경계 제한은 없다.
-`hide`는 규칙 기반, `summarize`는 세션 모델 요약, `auto`는 모델 요약 우선·규칙 대체다.
-이미 숨겼거나 부적격인 결과는 모델 호출 전에 제외한다.
+`hide`는 규칙 기반, `summarize`는 세션 모델 요약이다. `auto`는 4 KiB 미만 결과를
+모델에 보내지 않고 `small_result` 규칙 숨김으로 처리한다. 그보다 큰 결과도
+prompt token 사용량과 context window가 모두 측정되고 utilization이 50% 이상일
+때만 모델 경로의 후보가 되며, 사용량이 없거나 낮으면 `low_context_pressure`로
+규칙 숨김한다. production sequence summarizer가 없거나 custom per-item
+summarizer가 budget 계약을 받을 수 없으면 `summary_unavailable`이다. 선택된
+결과는 큰 것부터 최대 128 KiB의 capped source budget 안에서만 모델 요약을
+시도하고, production sequence 경로는 retry feedback와 출력 예약을 포함하는
+estimate 기반 32,768 token budget도 추가로 적용한다. 이 token budget은 provider
+billing 한도가 아니라 Auto 경로를 제한하는 로컬 추정치다. 예산 초과
+(`summary_budget`), 마감 초과(`summary_deadline`), 검증 실패(`summary_unverified`)
+또는 기타 요약 실패(`summary_error`) 시 규칙 숨김으로 대체한다. 명시적인
+`summarize`는 크기 임계값과 pressure gate 없이 대상을 모델에 보낸다.
+이미 숨겼거나 부적격인 결과는 모델 호출 전에 제외한다. `manage_context` 결과는
+기존 `ok`/`error`를 유지하면서 상위 `status`(`success`/`partial_success`/`failed`),
+실패 행의 `retryable`/`cause`, Auto 규칙 숨김 행의 `hide_reason`, 그리고 상위
+`summarized`, `hidden`, `hide_reasons`, `llm_calls`, `llm_tokens`, `elapsed_ms`를
+추가로 보고한다. 28자 이상의 unique prefix는 현재 transcript의 canonical ID로만
+해석되며 짧거나 모호한 prefix는 선택되지 않는다.
 `list_context_items({view: "candidates", limit: 30})`는 보이는 적격 결과를 최신순으로
 도구 호출 ID·도구명·명령/경로 힌트·바이트 크기와 함께 보여준다(측정된 결과별 토큰 없음).
 목록은 발견용일 뿐 목록 밖의 적격 ID도 선택할 수 있다. `/nav manage hide <ids...>`도
@@ -205,6 +222,14 @@ API 근거: 공식 플러그인 안내 및 미들웨어 문서, 위 설치본 �
   취소·수정하거나 도구를 다시 실행하지 않는다.
 - 후보 보관(개수 제한 없이 현재 전송 결과 전체, 최대 128 scope)은 전송 기록용이며 숨김 상태와 별개다.
   숨김 항목에 TTL·용량 상한이 없다.
+- Hermes background review fork는 호스트 생성 문장이 검증된 세 가지 prefix 중
+  하나와 호스트 tool-policy trailer를 모두 가질 때만 proactive하게 식별한다.
+  custom prompt나 알 수 없는 호스트 버전은 이 방식으로 인증하지 않으며, 요청 tail의
+  확인된 navigation 도구 거부 출력만 fallback compatibility guard로 사용한다.
+  제한된 요청은 숨김 투영과 supervision rewriting은 유지하지만 전송 기록 교체,
+  target 발행, parent-session adapter write, reminder, 강제 tool_choice, 사용량
+  추적은 하지 않는다. 이 판별은 보안 인증이 아니라 비용·상태 오염을 줄이는
+  호환성 guard다.
 - 허용 도구는 `terminal` / `read_file` / `search_files`이다. `not_long`,
   `protected_error`, `verification_failed` 등 기존 거부 조건을 완화하지 않는다.
 - 지원 API 모드 처리는 유지한다. Hermes가 공개 middleware 열거 API를
@@ -286,6 +311,10 @@ venv는 기존 CPython 3.13 환경을 사용하고 재설치하지 않는다. �
 `context 7.4K / 65.5K tokens (11.2%)` 형식으로 표시한다. 사용량이 없으면
 `context — tokens`다. `post_api_request`의 `usage.prompt_tokens`는 캐시된
 입력도 포함한다. 보조 `ctx.llm` 호출은 주 대화 사용량을 갱신하지 않는다.
+측정된 provider usage가 있는 요약·cleanup intent 호출만 SQLite `calls` ledger에
+token 수와 cost를 기록하고, cache read/write token과 latency는 ledger schema에
+추가하지 않고 로컬 structured log에만 남긴다. 요청/결과 본문과 raw provider ID는
+로그에 쓰지 않는다.
 
 숨김·요약·복원 뒤에는 다음 요청의 순변화를 `next ≈ −2.3K` 또는
 `next ≈ +2.3K`로 표시하며, 새 사용량이 도착하면 이 추정치를 지운다.

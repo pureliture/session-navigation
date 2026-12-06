@@ -339,7 +339,7 @@ def test_adapter_control_off_enters_protection_only_without_recording_pending_or
     # Mutating tools and mutating /nav commands are blocked while Off
     assert json.loads(compact({"tool_call_id": "call_2"}, session_id="sess-ctrl-off")) == {"ok": False, "error": "disabled"}
     assert json.loads(summarize({"tool_call_id": "call_2"}, session_id="sess-ctrl-off")) == {"ok": False, "error": "disabled"}
-    assert json.loads(manage({"tool_call_ids": ["call_2"], "action": "hide"}, session_id="sess-ctrl-off")) == {"ok": False, "error": "disabled"}
+    assert json.loads(manage({"tool_call_ids": ["call_2"], "action": "hide"}, session_id="sess-ctrl-off")) == {"ok": False, "error": "disabled", "status": "failed", "retryable": False}
     assert "disabled" in command_mod.nav_command(state=state, raw_args="hide call_2", session_id="sess-ctrl-off").lower()
     assert "disabled" in command_mod.nav_command(state=state, raw_args="hide-msg 1", session_id="sess-ctrl-off").lower()
 

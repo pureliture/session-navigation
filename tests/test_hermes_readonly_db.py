@@ -152,6 +152,43 @@ def test_enabled_middleware_step_write_failure_uses_protection_fallback(tmp_path
     state.engine.store.close()
 
 
+def test_review_step_failure_hidden_protection_strips_supervision(tmp_path, flag, monkeypatch):
+    body = "alpha details available\n" * 200
+    state = setup_state(tmp_path, flag)
+    middleware = adapter.factories.make_middleware(state)
+    middleware(request=_codex_request(body), api_mode="codex_responses", session_id="s")
+    hide_first_result(state)
+
+    review_prompt = (
+        "Review the conversation above and consider saving to memory if appropriate."
+        "\n\nInspect the conversation for durable preferences and project facts."
+        "\n\nYou can only call skill management tools. Other tools will be denied at runtime — do not attempt them."
+    )
+    section = adapter.plugin.SUPERVISION_SECTION_TEXT
+    review_request = {
+        "instructions": "Parent system prefix.\n\n" + section,
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": review_prompt}]},
+            {"type": "function_call", "call_id": "c1", "name": "read_file",
+             "arguments": json.dumps({"path": "source.txt"})},
+            {"type": "function_call_output", "call_id": "c1", "output": body},
+        ],
+        "tools": [{"type": "function", "name": "manage_context"}],
+    }
+
+    def broken_step(*_args, **_kwargs):
+        raise RuntimeError("storage write failed")
+
+    monkeypatch.setattr(adapter.factories, "_engine_step", broken_step)
+    response = middleware(request=review_request, api_mode="codex_responses", session_id="s")
+
+    assert response is not None
+    assert body not in json.dumps(response["request"], ensure_ascii=False)
+    assert section not in response["request"]["instructions"]
+    assert response.get("pending") is True
+    state.engine.store.close()
+
+
 def test_pause_turn_resume_refreshes_capabilities_with_warning(tmp_path, flag):
     """P1-7: pause -> turn -> resume heals capabilities; pause warns."""
     body = "alpha details available\n" * 200

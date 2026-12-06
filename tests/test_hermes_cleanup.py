@@ -120,3 +120,97 @@ def test_hermes_hybrid_sequence_summarizer_handles_oversize_and_rolling_chunks()
     tool_bodies_after = [m["content"] for m in after_unhide if m["role"] == "tool"]
     assert tool_bodies_after[9] == messages[19]["content"]
     assert "[terminal: check_stage_0]" in tool_bodies_after[0]
+
+
+def _seed_calls(ctx, session, call_ids):
+    messages = []
+    for call_id in call_ids:
+        body = "\n".join(f"Tool {call_id} row {i:03} contains useful details" for i in range(100))
+        messages.extend([
+            {"role": "assistant", "content": None, "tool_calls": [{"id": call_id, "type": "function", "function": {
+                "name": "read_file", "arguments": json.dumps({"path": f"{call_id}.txt"})}}]},
+            {"role": "tool", "tool_call_id": call_id, "content": body},
+        ])
+    ctx.middlewares["llm_request"][0](request={"messages": messages}, session_id=session, api_mode="chat_completions")
+
+
+def test_manage_long_prefix_resolution_exact_priority_and_ambiguity():
+    ctx = FakeCtx(config={"enabled": True})
+    adapter.plugin.register(ctx)
+    session = "manage-prefixes"
+    canonical = "canonical-" + "a" * 40
+    shared_root = "shared-" + "b" * 30
+    exact = shared_root
+    shared_a = shared_root + "-a"
+    shared_b = shared_root + "-b"
+    _seed_calls(ctx, session, [canonical, exact, shared_a, shared_b])
+    handler = ctx.tools["manage_context"]["handler"]
+
+    unique_prefix = canonical[:32]
+    ambiguous_prefix = shared_root + "-"
+    short_prefix = canonical[:27]
+    assert len(unique_prefix) >= 28 and len(ambiguous_prefix) >= 28 and len(short_prefix) == 27
+    result = json.loads(handler(
+        {"tool_call_ids": [unique_prefix, ambiguous_prefix, short_prefix, exact], "action": "hide"},
+        session_id=session,
+    ))
+    rows = result["items"]
+    assert rows[0]["tool_call_id"] == canonical
+    assert rows[0]["ok"] is True
+    assert rows[1]["tool_call_id"] == ambiguous_prefix
+    assert rows[1]["error"] == "not_found"
+    assert rows[1]["cause"] == "unknown_id"
+    assert rows[1]["retryable"] is False
+    assert rows[2]["tool_call_id"] == short_prefix
+    assert rows[2]["error"] == "not_found"
+    assert rows[3]["tool_call_id"] == exact
+    assert rows[3]["ok"] is True
+    assert result["status"] == "partial_success"
+    assert result["ok"] is False
+
+
+def test_manage_mixed_failure_status_retryable_cause_and_early_error_shape():
+    ctx = FakeCtx(config={"enabled": True})
+    adapter.plugin.register(ctx)
+    session = "manage-mixed"
+    _seed_calls(ctx, session, ["good-call"])
+    handler = ctx.tools["manage_context"]["handler"]
+    result = json.loads(handler({"tool_call_ids": ["good-call", "missing-call"], "action": "hide"}, session_id=session))
+    assert result["ok"] is False
+    assert result["status"] == "partial_success"
+    assert (result["applied"], result["failed"]) == (1, 1)
+    rows = {row["tool_call_id"]: row for row in result["items"]}
+    assert rows["missing-call"]["error"] == "not_found"
+    assert rows["missing-call"]["cause"] == "unknown_id"
+    assert rows["missing-call"]["retryable"] is False
+    assert "retryable" not in rows["good-call"]
+
+    early = json.loads(handler({"tool_call_ids": []}, session_id=session))
+    assert early == {"ok": False, "error": "tool_call_ids_required", "status": "failed", "retryable": False}
+
+
+def test_manage_verification_and_unknown_external_failure_metadata(monkeypatch):
+    from types import SimpleNamespace
+
+    for error, expected, retryable in (
+        ("verification_failed", "verification_failed", False),
+        ("provider exploded with sensitive detail", "request_failed", True),
+    ):
+        ctx = FakeCtx(config={"enabled": True})
+        state = adapter.plugin.register(ctx)
+        session = f"manage-error-{expected}"
+        _seed_calls(ctx, session, ["failure-call"])
+        state.summarizer = object()
+        monkeypatch.setattr(
+            adapter.factories,
+            "_engine_summarize",
+            lambda *_args, error=error, **_kwargs: SimpleNamespace(ok=False, error=error, plan=None),
+        )
+        result = json.loads(ctx.tools["manage_context"]["handler"](
+            {"tool_call_ids": ["failure-call"], "action": "summarize"}, session_id=session,
+        ))
+        row = result["items"][0]
+        assert row["error"] == expected
+        assert row["cause"] == expected
+        assert row["retryable"] is retryable
+        assert result["status"] == "failed"

@@ -101,22 +101,23 @@ Display works without a host adapter. Hide/Summarize require the OMP extension
 or Hermes plugin in the session host. Set top-level `pluginsEnabled: true` in the
 Paseo daemon configuration and restart the daemon before installing.
 
-After npm publication and registry approval, use the reviewed listing:
+**Outline / Jump / Preview**는 공개 [registry listing](https://paseo.sh/plugins/pureliture/session-navigation)에 올라 있는 Paseo plugin으로 사용할 수 있다:
 
 ```bash
 paseo plugin add pureliture/session-navigation
 ```
 
-Until registry approval, install the published npm version directly:
+현재 registry listing은 이미 게시된 plugin을 가리킨다. 이 working tree의 변경이
+npm에 publish되었거나 registry approval을 새로 받았다는 뜻은 아니다. npm channel
+`@tkdgur1756/session-navigation-paseo@0.1.0`은 게시된 버전용 경로로만 설명한다:
 
 ```bash
 paseo plugin add npm:@tkdgur1756/session-navigation-paseo@0.1.0
 ```
 
-These are release channels, not a claim that publication/approval has happened.
-Before npm publication, install dependencies in a source checkout and install its
-plugin directory. Direct Git-folder installation is not supported because it does
-not install the required `yaml` runtime dependency.
+검토된 source checkout이나 개발 checkout에서는 의존성을 설치한 뒤 plugin directory를
+직접 추가한다. Direct Git-folder installation은 필요한 `yaml` runtime dependency를
+설치하지 않으므로 지원하지 않는다.
 
 ```bash
 (cd paseo-plugin && npm ci)
@@ -125,6 +126,13 @@ paseo plugin ls
 ```
 
 Choose **+ → Session navigation** in Explorer to follow the visible chat session across desktop, compact mobile web, and Paseo 0.15.3 mobile clients, or pin an agent with the selector. When no session is focused on native clients (or on untested host versions), the panel presents a bound-session chooser; selecting an outline row on native clients opens **Preview** directly. Empty, unmatched, or non-session web screens show **No session in view**. **Cmd/Ctrl+K → Open session navigation** and **/nav** are also available. Paseo restores open panel layouts; a panel closed by the user is not forcibly reopened. If an old page remains after a plugin reload, refresh the entire page.
+
+| Provider / host | 현재 지원 수준 |
+| --- | --- |
+| Paseo supported session, host adapter 없음 | Outline / Jump / Preview는 display-only다. Hide/Summarize/Restore mutation은 연결된 host adapter가 있어야 한다. |
+| Hermes >=0.20.1 + `hermes-plugin` | 적격 대상에 대해 reversible Hide/Summarize/Restore를 제공한다. |
+| OMP + extension + Bun >=1.4.4 | 적격 대상에 대해 reversible Hide/Summarize/Restore를 제공한다. |
+| Paseo 0.19.1 | 설치된 runtime에서 관찰했지만 별도 compatibility test는 하지 않았다. |
 
 ### OMP (oh-my-pi) extension
 
@@ -296,15 +304,16 @@ is the single read-only parity check also used by the Python suite. The Python p
 
 ## Distribution and publication
 
-Version **0.1.0** is prepared for these canonical channels; this is not a claim
-that packages are published or catalog entries approved. Release only a reviewed,
-merged commit. There is no automated GitHub Actions publishing workflow.
+Version **0.1.0**은 아래 canonical channel을 위해 준비된 것이며, 이 working tree가
+publish되었거나 catalog/registry approval을 새로 받았다는 뜻은 아니다. Paseo의
+현재 공개 registry listing과 다음 release candidate channel은 구분한다. Release는
+reviewed, merged commit만 사용하며 automated GitHub Actions publishing workflow는 없다.
 
-| Host | Release channel | Installation after publication/approval |
+| Host | 현재 공개 경로 또는 release candidate channel | 설치 명령 |
 | --- | --- | --- |
-| OMP | Public npm `@pureliture/manage-context-omp@0.1.0` | `omp plugin install @pureliture/manage-context-omp@0.1.0` |
-| Paseo | Public npm `@tkdgur1756/session-navigation-paseo@0.1.0`, then reviewed registry slug `pureliture/session-navigation` | `paseo plugin add pureliture/session-navigation` |
-| Hermes | Official plugin catalog, `subdir: hermes-plugin` at a full 40-character SHA | `hermes plugins install manage-context` |
+| OMP | Public npm candidate `@pureliture/manage-context-omp@0.1.0` | `omp plugin install @pureliture/manage-context-omp@0.1.0` |
+| Paseo | 현재 공개 registry listing `pureliture/session-navigation`(게시된 plugin); 다음 release candidate는 public npm `@tkdgur1756/session-navigation-paseo@0.1.0` | `paseo plugin add pureliture/session-navigation` |
+| Hermes | Official plugin catalog candidate, `subdir: hermes-plugin` at a full 40-character SHA | `hermes plugins install manage-context` |
 
 Both npm packages bundle their worker/core and include MIT LICENSE. The core
 workspace package stays private. Paseo's runtime plugin ID remains `paseo-plugin`

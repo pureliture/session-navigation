@@ -275,7 +275,7 @@ def test_reminders_and_restore_do_not_depend_on_estimate_tokens(setup, monkeypat
     assert reminders.note("s", "1", 0, None, large, after_tool=True) is not None
 
     ctx, state = setup
-    observe(ctx)
+    observe(ctx, usage={"prompt_tokens": 30_000})
     scope = adapter.factories.scope_for(state, SESSION)
     large_body = "\n".join(f"row {i:04d}: " + "details " * 14 for i in range(300))
 
