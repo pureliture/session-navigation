@@ -15,11 +15,19 @@ import {
   hideItemRpc,
   listItemsRpc,
   listScopesRpc,
+  reportClientDiagnosticRpc,
   unhideBatchRpc,
   unhideItemRpc,
+  type ClientJumpDiagnostic,
   type Row,
 } from "../shared/sessionNav";
 import { cancelChatNavigation, parseRgb, scrollToMessageInChat, visibleChatValues } from "./chatNavigation";
+import {
+  DEEP_JUMP_NOTICE_DETAIL,
+  JUMPING_NOTICE,
+  isJumpFailureNotice,
+  jumpFailureNotice,
+} from "./jumpNotices";
 import { PreviewDrawer } from "./PreviewDrawer";
 import { actionAllowed, capabilityNotice, selectPausedNotice, type Capabilities } from "./capabilities";
 import { focusedSessionTab, readHostFocus, readWebWorkspaceFocusedTab, subscribeHostFocus, type SessionTab } from "./hostCompat";
@@ -48,11 +56,11 @@ import {
   fmtTokens,
   groupMutationItems,
   outlineRowKey,
-  scopedCountLabel,
   type OutlineRow,
 } from "./outlineGrouping";
-import { buildFallbackTimelineRows, mergeHermesTimelineRows, mergeLinkedParentRows } from "./fallbackTimeline";
-import { readTimelineHistory } from "./timelineHistory";
+import { mergeHermesTimelineRows, mergeLinkedParentRows } from "./fallbackTimeline";
+import { acquireFallbackTimelineObservation, fallbackEntriesCountLabel, fallbackOlderStatusMessage as fallbackOlderStatusText, fallbackTimelineRowsQueryKey, loadFallbackTimelineRows, registerFallbackTimelineConsumer, restartFallbackTimelineHistory } from "./fallbackTimelineLoader";
+import { SessionNavEmptyRowsText } from "./fallbackEmptyState";
 import { MemoOutlineRowItem, OutlineEmptyState } from "./outlineRows";
 import { outlineListInput } from "./outlineListInput";
 import { outlineRefreshQueryKeys } from "./outlineRefresh";
@@ -74,7 +82,13 @@ const DEFAULT_TAB_STATE: PanelTabState = {
   query: "",
 };
 
+type PanelNotice = {
+  message: string;
+  detail: string | null;
+};
+
 const SUMMARY_QUEUED_NOTICE = "Summary queued — runs on next prompt";
+
 
 const ScrollView = UiScrollView ?? RnScrollView;
 const TextInput = UiTextInput ?? RnTextInput;
@@ -164,6 +178,12 @@ export function SessionNavPanel({
   const hideBatch = useRpc(hideBatchRpc);
   const unhideBatch = useRpc(unhideBatchRpc);
   const dbChoice = useRpc(dbChoiceRpc);
+  const reportDiagnosticRpc = useRpc(reportClientDiagnosticRpc);
+  const reportSeekDiagnostic = useCallback((entry: ClientJumpDiagnostic) => {
+    void reportDiagnosticRpc(entry).catch(() => {
+      // A jump must never fail because best-effort diagnostics could not be sent.
+    });
+  }, [reportDiagnosticRpc]);
 
   const [tabState, setTabState] = useTabState(tab, panelTabStateSchema, DEFAULT_TAB_STATE);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -171,7 +191,13 @@ export function SessionNavPanel({
   const [previewOpen, setPreviewOpen] = useState(false);
   const [dbErrorOpen, setDbErrorOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [noticeState, setNoticeState] = useState<PanelNotice | null>(null);
+  const notice = noticeState?.message ?? null;
+  const noticeDetail = noticeState?.detail ?? null;
+  const setNotice = (message: string | null, detail: string | null = null) => {
+    setNoticeState(message === null ? null : { message, detail });
+  };
+  const jumpSeqRef = useRef(0);
   const prevFollowInitKeyRef = useRef(`${params.agentId}\0${effectiveFollowVisible}\0${canFollowLive}`);
   useEffect(() => {
     const nextInitKey = `${params.agentId}\0${effectiveFollowVisible}\0${canFollowLive}`;
@@ -187,9 +213,10 @@ export function SessionNavPanel({
     lastMainAgent.current = params.agentId || null;
   }, [params.agentId, effectiveFollowVisible, canFollowLive, startPendingFollow]);
   useEffect(() => {
-    if (notice !== "Not loaded in chat" && notice !== SUMMARY_QUEUED_NOTICE) return;
-    const timer = setTimeout(() => setNotice((current) => current === notice ? null : current),
-      notice === SUMMARY_QUEUED_NOTICE ? 6000 : 4000);
+    if (!isJumpFailureNotice(notice) && notice !== SUMMARY_QUEUED_NOTICE) return;
+    const timer = setTimeout(() => {
+      setNoticeState((current) => current?.message === notice ? null : current);
+    }, notice === SUMMARY_QUEUED_NOTICE ? 6000 : 5000);
     return () => clearTimeout(timer);
   }, [notice]);
   useEffect(() => {
@@ -1054,26 +1081,63 @@ export function SessionNavPanel({
     listQuery.data?.items ?? [],
     scopes,
   );
+  const fallbackTimelineEnabled =
+    (!resolvedScopeKey ||
+      (isHermesScope && listQuery.data !== undefined && !listQuery.data.server_timeline) ||
+      needsLinkedTimeline) &&
+    !!agentId;
+  const listRef = useRef<any>(null);
+  const scrollDriverRef = useRef<OutlineScrollDriver | null>(null);
+  if (!scrollDriverRef.current) {
+    scrollDriverRef.current = new OutlineScrollDriver();
+  }
+  const tabQueryRef = useRef(tabState.query);
+  tabQueryRef.current = tabState.query;
+  const sessionHiddenFromViewRef = useRef(false);
+  sessionHiddenFromViewRef.current = effectiveFollowVisible && (!inView || followUncertain || followSwitching);
+  const prepareFallbackPrepend = useCallback(() => {
+    const driver = scrollDriverRef.current;
+    if (!driver) return;
+    if (sessionHiddenFromViewRef.current || driver.isLayoutCollapsed()) return;
+    if (tabQueryRef.current || driver.scroller.isUserScrolledUp() || !driver.scroller.isStuckToBottom()) {
+      driver.preparePrepend(listRef.current);
+    }
+  }, []);
+  useEffect(() => {
+    if (!fallbackTimelineEnabled || !agentId || !paseo?.agents) return;
+    const observation = acquireFallbackTimelineObservation(
+      queryClient,
+      agentId,
+      paseo.agents.ref(agentId).timeline,
+    );
+    const unregisterConsumer = registerFallbackTimelineConsumer(agentId, {
+      isActive: () => {
+        const driver = scrollDriverRef.current;
+        if (!driver) return true;
+        if (sessionHiddenFromViewRef.current) return false;
+        return driver.hasLiveLayout(listRef.current) || !driver.isLayoutCollapsed();
+      },
+      beforePartial: prepareFallbackPrepend,
+    });
+    return () => {
+      unregisterConsumer();
+      observation.release();
+    };
+  }, [agentId, fallbackTimelineEnabled, prepareFallbackPrepend, paseo, queryClient]);
+
   const fallbackTimelineQuery = useQuery({
-    queryKey: ["paseo-agent-timeline", agentId],
-    queryFn: async () => {
-      if (!agentId || !paseo?.agents) return { rows: [] as Row[], complete: true };
-      try {
-        const history = await queryClient.fetchQuery({
-          queryKey: ["paseo-agent-timeline-history", agentId],
-          staleTime: (entry) => (entry.state.data?.complete ? 10_000 : 0),
-          queryFn: () => readTimelineHistory(paseo.agents.ref(agentId).timeline, { allowPartial: true }),
-        });
-        return { rows: buildFallbackTimelineRows(history.entries), complete: history.complete };
-      } catch {
-        return { rows: [] as Row[], complete: false };
-      }
+    queryKey: fallbackTimelineRowsQueryKey(agentId),
+    queryFn: async ({ signal }) => {
+      if (!agentId || !paseo?.agents) return { rows: [] as Row[], complete: true, older_status: "complete" as const };
+      return loadFallbackTimelineRows({
+        queryClient,
+        agentId,
+        timeline: paseo.agents.ref(agentId).timeline,
+        signal,
+        respectConsumers: true,
+      });
     },
-    enabled:
-      (!resolvedScopeKey ||
-        (isHermesScope && listQuery.data !== undefined && !listQuery.data.server_timeline) ||
-        needsLinkedTimeline) &&
-      !!agentId,
+    enabled: fallbackTimelineEnabled,
     refetchInterval: () => visiblePollInterval(5000),
   });
 
@@ -1084,6 +1148,12 @@ export function SessionNavPanel({
   const serverRows = listQuery.data?.items ?? [];
   const fallbackComplete = fallbackTimelineQuery.data?.complete === true;
   const fallbackRows = fallbackTimelineQuery.data?.rows ?? [];
+  const fallbackOlderStatus = fallbackTimelineEnabled ? fallbackTimelineQuery.data?.older_status : undefined;
+  const fallbackOlderMessage = fallbackOlderStatusText(fallbackOlderStatus, {
+    complete: fallbackTimelineQuery.data?.complete === true,
+    hasRows: fallbackRows.length > 0,
+    preservedComplete: fallbackTimelineQuery.data?.preserved_complete === true,
+  });
 
   // Linked in-flight parent rows (task/delegate_task without a toolResult
   // yet) merge on top of the server list even when the server owns a
@@ -1184,6 +1254,7 @@ export function SessionNavPanel({
     serverTotals && !needsHermesFallbackMerge
       ? serverTotals.total_rows
       : rows.length;
+  const fallbackPartial = fallbackTimelineEnabled && fallbackTimelineQuery.data !== undefined && !fallbackComplete;
   const hiddenRows = rows.filter((r) => r.status === "hidden");
   const savedTokens =
     hiddenRows.length > 0 &&
@@ -1191,6 +1262,15 @@ export function SessionNavPanel({
     hiddenRows.every((r) => typeof r.tokens === "number")
       ? hiddenRows.reduce((sum, r) => sum + (r.tokens ?? 0), 0)
       : null;
+  const entriesCountLabel = fallbackEntriesCountLabel({
+    hiddenCount,
+    totalHidden,
+    entryCount,
+    totalEntries,
+    partial: fallbackPartial,
+    hasServerTotals: Boolean(serverTotals),
+    savedLabel: savedTokens != null ? fmtTokens(savedTokens) : fmtBytes(savedBytes),
+  });
   const sessionContext = useMemo(() => {
     const usage = usageQuery.data;
     if (usage?.contextWindowUsedTokens) {
@@ -1210,11 +1290,6 @@ export function SessionNavPanel({
     return rowByKey.get(selectedId) ?? null;
   }, [rowByKey, selectedId]);
 
-  const listRef = useRef<any>(null);
-  const scrollDriverRef = useRef<OutlineScrollDriver | null>(null);
-  if (!scrollDriverRef.current) {
-    scrollDriverRef.current = new OutlineScrollDriver();
-  }
   const hermesSettledKeyRef = useRef<string | null>(null);
 
   const isSessionHiddenFromView =
@@ -1235,6 +1310,13 @@ export function SessionNavPanel({
       setExpandedGroups({});
       setPendingGroupId(null);
       scrollDriverRef.current?.resetTransient();
+      if (agentId) {
+        await restartFallbackTimelineHistory(queryClient, agentId);
+        await queryClient.cancelQueries(
+          { queryKey: fallbackTimelineRowsQueryKey(agentId), exact: true },
+          { revert: false },
+        );
+      }
       await Promise.all(
         outlineRefreshQueryKeys(agentId).map((queryKey) => queryClient.invalidateQueries({ queryKey })),
       );
@@ -1405,6 +1487,11 @@ export function SessionNavPanel({
       noticeText: {
         color: theme.colors.foregroundMuted,
         fontSize: 11,
+      },
+      noticeDetailText: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 10,
+        marginTop: 1,
       },
       errorText: {
         color: theme.colors.statusDanger,
@@ -1704,11 +1791,36 @@ export function SessionNavPanel({
     if (!hasDocument) {
       return;
     }
+    const jumpSeq = ++jumpSeqRef.current;
+    const daemonTimelineSeq = (!resolvedScopeKey || needsHermesFallbackMerge) &&
+      typeof row.daemon_timeline_seq === "number"
+      ? row.daemon_timeline_seq
+      : undefined;
     void scrollToMessageInChat(row, rawRows, {
       accentColor: theme.colors.accent,
       isDark,
-      onStart: () => setNotice((current) => current === "Not loaded in chat" ? null : current),
-      onNotFound: () => setNotice("Not loaded in chat"),
+      deepJumpTimeLimitMs: outlineValues.deepJumpTimeLimitSeconds * 1000,
+      targetSeq: daemonTimelineSeq,
+      onStart: () => setNotice(JUMPING_NOTICE),
+      onDeepSeekStart: () => {
+        if (jumpSeq !== jumpSeqRef.current) return;
+        setNoticeState((current) =>
+          current?.message === JUMPING_NOTICE
+            ? { ...current, detail: DEEP_JUMP_NOTICE_DETAIL }
+            : current
+        );
+      },
+      onNotFound: (failure) => {
+        const copy = jumpFailureNotice(failure);
+        setNotice(copy.message, copy.detail);
+      },
+      reportSeekDiagnostic,
+    }).finally(() => {
+      // Completion (found, failed, or cancelled) ends the progress indication;
+      // a failure replaces it via onNotFound first. A superseded jump must not
+      // clear the newer jump's progress notice.
+      if (jumpSeq !== jumpSeqRef.current) return;
+      setNoticeState((current) => current?.message === JUMPING_NOTICE ? null : current);
     });
   };
 
@@ -1778,6 +1890,7 @@ export function SessionNavPanel({
       {pausedNotice ? <Text style={styles.noticeText}>{pausedNotice}</Text> : null}
       {notice || capabilityMessage || capNotice ?
         <Text style={styles.noticeText}>{notice ?? capabilityMessage ?? capNotice}</Text> : null}
+      {notice && noticeDetail ? <Text style={styles.noticeDetailText}>{noticeDetail}</Text> : null}
     </View>
   ) : null;
 
@@ -1883,6 +1996,7 @@ export function SessionNavPanel({
           styles={styles}
           agentLabel={agent?.title ?? agentId.slice(0, 8)}
           error={runtimeError ?? null}
+          statusMessage={fallbackOlderMessage}
           isRefreshing={isRefreshing}
           onRefresh={() => void refreshOutline()}
           settingsButton={settingsButton}
@@ -1958,15 +2072,26 @@ export function SessionNavPanel({
 
       {noticeBar}
       {listQuery.isError ? <Text style={styles.errorText}>List failed — retrying.</Text> : null}
+      {fallbackOlderMessage ? (
+        <Text accessibilityRole="text" style={styles.errorText}>{fallbackOlderMessage}</Text>
+      ) : null}
 
       {/* 2. Main Timeline Tree List */}
       {groupedRows.length === 0 ? (
         <View style={[styles.list, styles.emptyContainer]}>
-          <Text style={styles.emptyText}>
-            {isLoading || listQuery.isPending
-              ? "Loading outline…"
-              : "No activity recorded in this session yet."}
-          </Text>
+          <SessionNavEmptyRowsText
+            resolvedScopeKey={resolvedScopeKey}
+            fallbackNeeded={needsHermesFallbackMerge || needsLinkedTimeline}
+            agentId={agentId}
+            listQuery={{ isPending: listQuery.isPending, fetchStatus: listQuery.fetchStatus }}
+            fallbackQuery={{
+              isPending: fallbackTimelineQuery.isPending,
+              fetchStatus: fallbackTimelineQuery.fetchStatus,
+            }}
+            hasQuery={Boolean(query)}
+            olderStatus={fallbackOlderStatus}
+            style={styles.emptyText}
+          />
         </View>
       ) : (
         <View
@@ -2060,7 +2185,7 @@ export function SessionNavPanel({
               : "context — tokens"}
           </Text>
           <Text style={[styles.usageLabel, { textAlign: "right" }]} numberOfLines={1}>
-            {hiddenCount > 0 ? `${scopedCountLabel(hiddenCount, totalHidden, "hidden")} · saved ${savedTokens != null ? fmtTokens(savedTokens) : fmtBytes(savedBytes)}` : scopedCountLabel(entryCount, totalEntries, "entries")}
+            {entriesCountLabel}
           </Text>
         </View>
       </View>

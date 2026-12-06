@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { QueryClient, onlineManager } from "@tanstack/react-query";
-import type { Row } from "../shared/sessionNav";
-import { cancelChatNavigation, historyContainsRow, identityMatches, parseRgb, scrollToMessageInChat, visibleChatValues } from "./chatNavigation";
+import type { ClientJumpDiagnostic, Row } from "../shared/sessionNav";
+import { cancelChatNavigation, historyContainsRow, identityMatches, OUTLINE_RAIL_IDLE_FALLBACK_MS, parseRgb, scrollToMessageInChat, visibleChatValues } from "./chatNavigation";
 import { readTimelineHistory } from "./timelineHistory";
 
 class Element {
@@ -22,8 +22,11 @@ class Element {
   getAttribute(name: string) { return this.attrs[name] ?? null; }
   matches(selector: string): boolean {
     return selector.split(",").some((part) =>
-      [...part.matchAll(/\[([^=\]]+)(?:="([^"]*)")?\]/g)].every(([, name, value]) =>
-        value === undefined ? this.attrs[name] !== undefined : this.attrs[name] === value));
+      [...part.matchAll(/\[([^=\]^]+)(?:(\^)?="([^"]*)")?\]/g)].every(([, name, prefix, value]) => {
+        const actual = this.attrs[name];
+        if (value === undefined) return actual !== undefined;
+        return prefix === "^" ? actual?.startsWith(value) === true : actual === value;
+      }));
   }
   querySelectorAll(selector: string): Element[] {
     return this.children.flatMap((child) => [
@@ -43,11 +46,915 @@ class Element {
     const nodes = [root, ...root.querySelectorAll("[data-history-row-id], [data-testid]")];
     return nodes.indexOf(other) > nodes.indexOf(this) ? 4 : 2;
   }
+  listenerAdds = 0;
+  listenerRemovals = 0;
+  listeners = new Map<string, Set<(event: any) => void>>();
+  addEventListener(type: string, listener: (event: any) => void, _options?: unknown) {
+    let listeners = this.listeners.get(type);
+    if (!listeners) {
+      listeners = new Set();
+      this.listeners.set(type, listeners);
+    }
+    if (!listeners.has(listener)) {
+      listeners.add(listener);
+      this.listenerAdds++;
+    }
+  }
+  removeEventListener(type: string, listener: (event: any) => void) {
+    if (this.listeners.get(type)?.delete(listener)) this.listenerRemovals++;
+  }
+  listenerCount(type?: string): number {
+    if (type !== undefined) return this.listeners.get(type)?.size ?? 0;
+    return [...this.listeners.values()].reduce((count, listeners) => count + listeners.size, 0);
+  }
   click() { this.onClick?.(); }
-  dispatchEvent(event: { type: string; deltaY?: number }) { this.onEvent?.(event); return true; }
+  dispatchEvent(event: { type: string; deltaY?: number; isTrusted?: boolean; key?: string; target?: any }) {
+    this.onEvent?.(event);
+    for (const listener of [...(this.listeners.get(event.type) ?? [])]) listener(event);
+    return true;
+  }
   scrollTo({ top }: { top: number }) { this.scrollTop = top; }
   scrollIntoView() { this.scrolled = true; }
 }
+
+function outlineRailHarness(seqs: number[]) {
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  const rail = new Element({ "data-testid": "chat-outline-rail" });
+  const clicked: number[] = [];
+  const ticks = seqs.map((seq) => {
+    const tick = new Element({ "data-testid": `chat-outline-tick-${seq}` });
+    tick.onClick = () => { clicked.push(seq); };
+    return tick;
+  });
+  rail.add(...ticks);
+  const surface = new Element().add(root, rail);
+  const doc = new Element().add(surface);
+  return { root, rail, ticks, clicked, surface, doc };
+}
+
+function stalledAnimationFrameView() {
+  const timers: Array<{ callback: () => void; ms: number; cleared: boolean }> = [];
+  let rafCalls = 0;
+  const view = {
+    requestAnimationFrame: (_callback: () => void) => {
+      rafCalls++;
+      return rafCalls;
+    },
+    setTimeout: (callback: () => void, ms = 0) => {
+      const timer = { callback, ms, cleared: false };
+      timers.push(timer);
+      return timers.length;
+    },
+    clearTimeout: (id: number) => {
+      const timer = timers[id - 1];
+      if (timer) timer.cleared = true;
+    },
+  };
+  return { view, timers, rafCalls: () => rafCalls };
+}
+
+test("hidden retained chat root is unavailable and its rail or scroll is not touched", async () => {
+  const target: Row = {
+    ...row("hidden-prompt-20", "user"),
+    timeline_index: 20,
+    summary_line: "Hidden prompt twenty unique long text",
+    message_text: "Hidden prompt twenty unique long text",
+  };
+  const hiddenRoot = new Element({ "data-testid": "agent-chat-scroll" });
+  hiddenRoot.scrollHeight = 1000;
+  hiddenRoot.clientHeight = 100;
+  hiddenRoot.scrollTop = 500;
+  hiddenRoot.add(new Element({ "data-message-id": "hidden-prompt-20" }, "Hidden prompt twenty unique long text"));
+  const hiddenRail = new Element({ "data-testid": "chat-outline-rail" });
+  const hiddenTick = new Element({ "data-testid": "chat-outline-tick-20" });
+  let clicks = 0;
+  hiddenTick.onClick = () => { clicks++; };
+  hiddenRail.add(hiddenTick);
+  const hiddenPane = new Element({ "aria-hidden": "true" }).add(hiddenRoot, hiddenRail);
+  const visibleRoot = new Element({ "data-testid": "agent-chat-scroll" });
+  const visiblePane = new Element().add(visibleRoot);
+  const doc = new Element().add(hiddenPane, visiblePane);
+  expect(await scrollToMessageInChat(target, [target], {
+    document: doc,
+    targetSeq: 20,
+    getHistory: async () => ({ entries: [], complete: true }),
+  })).toBe(false);
+  expect(clicks).toBe(0);
+  expect(hiddenRoot.scrollTop).toBe(500);
+});
+
+test("outline rail fast path clicks the exact prompt tick and finishes without pagination movement", async () => {
+  const target: Row = {
+    ...row("prompt-20", "user"),
+    timeline_index: 20,
+    summary_line: "Prompt twenty unique long text",
+    message_text: "Prompt twenty unique long text",
+  };
+  const h = outlineRailHarness([10, 20, 30]);
+  h.root.scrollHeight = 1000;
+  h.root.clientHeight = 100;
+  h.root.scrollTop = 500;
+  const targetNode = new Element({ "data-message-id": "prompt-20" }, "Prompt twenty unique long text");
+  h.ticks[1].onClick = () => {
+    h.clicked.push(20);
+    h.ticks[1].attrs["aria-selected"] = "true";
+    h.root.add(targetNode);
+  };
+  let waits = 0;
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 20,
+    afterLoad: async () => { waits++; },
+  })).toBe(true);
+  expect(h.clicked).toEqual([20]);
+  expect(targetNode.scrolled).toBe(true);
+  expect(h.root.scrollTop).toBe(500);
+  expect(waits).toBe(1);
+});
+
+test("outline rail fast path records structural success timing diagnostics", async () => {
+  const target: Row = {
+    ...row("prompt-20", "user"),
+    timeline_index: 20,
+    summary_line: "Prompt twenty unique long text",
+    message_text: "Prompt twenty unique long text",
+  };
+  const h = outlineRailHarness([10, 20, 30]);
+  const targetNode = new Element({ "data-message-id": "prompt-20" }, "Prompt twenty unique long text");
+  h.ticks[1].onClick = () => {
+    h.clicked.push(20);
+    h.ticks[1].attrs["aria-selected"] = "true";
+    h.root.add(targetNode);
+  };
+  let clock = 0;
+  const reported: ClientJumpDiagnostic[] = [];
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 20,
+    now: () => clock,
+    afterLoad: async () => { clock += 25; },
+    reportSeekDiagnostic: (entry) => { reported.push(entry); },
+  })).toBe(true);
+  expect(reported).toHaveLength(1);
+  const entry = reported[0];
+  if (entry.op !== "chatJump.outlineRail") throw new Error("expected outline rail diagnostic");
+  expect(entry.ok).toBe(true);
+  expect(entry.duration_ms).toBe(25);
+  expect(entry.row_count).toBe(1);
+  expect(entry.rail.target_seq).toBe(20);
+  expect(entry.rail.tick_count).toBe(3);
+  expect(entry.rail.tick_found).toBe(true);
+  expect(entry.rail.tick_seq).toBe(20);
+  expect(entry.rail.click_at_ms).toBe(0);
+  expect(entry.rail.mount_detected).toBe(true);
+  expect(entry.rail.mount_detected_at_ms).toBe(0);
+  expect(entry.rail.mount_timed_out).toBe(false);
+  expect(entry.rail.mount_timeout_ms).toBe(4000);
+  expect(entry.rail.target_exact_tick).toBe(true);
+  expect(entry.rail.tick_active_initially).toBe(false);
+  expect(entry.rail.arrival_mode).toBe("active-tick");
+  expect(entry.rail.arrival_detected).toBe(true);
+  expect(entry.rail.arrival_detected_at_ms).toBe(0);
+  expect(entry.rail.arrival_timed_out).toBe(false);
+  expect(entry.rail.arrival_timeout_ms).toBe(4000);
+  expect(entry.rail.settle_ms).toBe(25);
+  expect(entry.rail.navigate_ms).toBe(0);
+  expect(entry.rail.rail_phase_ms).toBe(25);
+  expect(entry.rail.fallback_ms).toBeUndefined();
+  expect(entry.rail.result).toBe("rail-success");
+  expect(entry.rail.final_result).toBe("jump-success");
+  expect(entry.rail.total_ms).toBe(25);
+  expect(JSON.stringify(entry)).not.toContain("Prompt twenty");
+  expect(JSON.stringify(entry)).not.toContain("prompt-20");
+});
+
+test("outline rail fast path chooses the preceding prompt on an exact distance tie", async () => {
+  const target: Row = {
+    ...row("assistant-25", "assistant"),
+    timeline_index: 25,
+    summary_line: "Assistant twenty five unique long text",
+    message_text: "Assistant twenty five unique long text",
+  };
+  const h = outlineRailHarness([10, 20, 30]);
+  const targetNode = new Element({ "data-message-id": "assistant-25" }, "Assistant twenty five unique long text");
+  h.ticks[1].onClick = () => { h.clicked.push(20); h.root.add(targetNode); };
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 25,
+    afterLoad: async () => {},
+  })).toBe(true);
+  expect(h.clicked).toEqual([20]);
+  expect(targetNode.scrolled).toBe(true);
+});
+
+test("outline rail fast path chooses a nearer following prompt when it is closest", async () => {
+  const target: Row = {
+    ...row("assistant-27", "assistant"),
+    timeline_index: 27,
+    summary_line: "Assistant twenty seven unique long text",
+    message_text: "Assistant twenty seven unique long text",
+  };
+  const h = outlineRailHarness([10, 20, 30]);
+  const targetNode = new Element({ "data-message-id": "assistant-27" }, "Assistant twenty seven unique long text");
+  h.ticks[2].onClick = () => { h.clicked.push(30); h.root.add(targetNode); };
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 27,
+    afterLoad: async () => {},
+  })).toBe(true);
+  expect(h.clicked).toEqual([30]);
+  expect(targetNode.scrolled).toBe(true);
+});
+
+test("exact prompt active tick without target DOM is not a successful arrival", async () => {
+  const target: Row = {
+    ...row("prompt-20", "user"),
+    timeline_index: 20,
+    summary_line: "Prompt twenty unique long text",
+    message_text: "Prompt twenty unique long text",
+  };
+  const h = outlineRailHarness([10, 20, 30]);
+  h.ticks[1].onClick = () => {
+    h.clicked.push(20);
+    h.ticks[1].attrs["aria-selected"] = "true";
+  };
+  let clock = 0;
+  const reported: ClientJumpDiagnostic[] = [];
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 20,
+    now: () => clock,
+    afterLoad: async () => { clock += 100; },
+    getHistory: async () => ({ entries: [], complete: true }),
+    reportSeekDiagnostic: (entry) => { reported.push(entry); },
+  })).toBe(false);
+  expect(h.clicked).toEqual([20]);
+  const entry = reported[0];
+  if (entry.op !== "chatJump.outlineRail") throw new Error("expected outline rail diagnostic");
+  expect(entry.rail.mount_detected).toBe(false);
+  expect(entry.rail.arrival_detected).toBe(false);
+  expect(entry.rail.idle_fallback).toBe(true);
+  expect(entry.rail.idle_fallback_at_ms).toBe(OUTLINE_RAIL_IDLE_FALLBACK_MS);
+  expect(entry.rail.result).toBe("rail-idle-fallback");
+});
+
+test("exact prompt target mount succeeds promptly even when the active tick never turns on", async () => {
+  const target: Row = {
+    ...row("inactive-tick-prompt-20", "user"),
+    timeline_index: 20,
+    summary_line: "Inactive tick prompt twenty unique long text",
+    message_text: "Inactive tick prompt twenty unique long text",
+  };
+  const h = outlineRailHarness([10, 20, 30]);
+  const targetNode = new Element({ "data-message-id": "inactive-tick-prompt-20" }, "Inactive tick prompt twenty unique long text");
+  let waits = 0;
+  const reported: ClientJumpDiagnostic[] = [];
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 20,
+    afterLoad: async () => {
+      waits++;
+      if (waits === 1) h.root.add(targetNode);
+    },
+    reportSeekDiagnostic: (entry) => { reported.push(entry); },
+  })).toBe(true);
+  expect(h.clicked).toEqual([20]);
+  expect(waits).toBe(2);
+  expect(h.ticks[1].attrs["aria-selected"]).toBeUndefined();
+  const entry = reported[0];
+  if (entry.op !== "chatJump.outlineRail") throw new Error("expected outline rail diagnostic");
+  expect(entry.rail.active_tick_observed).toBeUndefined();
+  expect(entry.rail.mount_detected).toBe(true);
+  expect(entry.rail.arrival_detected).toBe(true);
+  expect(entry.rail.result).toBe("rail-success");
+});
+
+test("exact prompt active arrival is rechecked after settling", async () => {
+  const target: Row = {
+    ...row("transient-prompt-20", "user"),
+    timeline_index: 20,
+    summary_line: "Transient prompt twenty unique long text",
+    message_text: "Transient prompt twenty unique long text",
+  };
+  const h = outlineRailHarness([10, 20, 30]);
+  const targetNode = new Element({ "data-message-id": "transient-prompt-20" }, "Transient prompt twenty unique long text");
+  let waits = 0;
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 20,
+    afterLoad: async () => {
+      waits++;
+      if (waits === 1 || waits === 3) h.ticks[1].attrs["aria-selected"] = "true";
+      if (waits === 2) delete h.ticks[1].attrs["aria-selected"];
+      if (waits === 3) h.root.add(targetNode);
+    },
+  })).toBe(true);
+  expect(h.clicked).toEqual([20]);
+  expect(waits).toBe(4);
+});
+
+test("exact active tick settle is bounded when requestAnimationFrame never calls back", async () => {
+  const target: Row = {
+    ...row("stalled-raf-prompt-20", "user"),
+    timeline_index: 20,
+    summary_line: "Stalled frame prompt twenty unique long text",
+    message_text: "Stalled frame prompt twenty unique long text",
+  };
+  const h = outlineRailHarness([10, 20, 30]);
+  const stalled = stalledAnimationFrameView();
+  (h.doc as any).defaultView = stalled.view;
+  const targetNode = new Element({ "data-message-id": "stalled-raf-prompt-20" }, "Stalled frame prompt twenty unique long text");
+  h.ticks[1].onClick = () => {
+    h.clicked.push(20);
+    h.ticks[1].attrs["aria-selected"] = "true";
+    h.root.add(targetNode);
+  };
+  const promise = scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 20,
+  });
+  expect(stalled.rafCalls()).toBe(1);
+  expect(stalled.timers).toHaveLength(1);
+  expect(stalled.timers[0].ms).toBe(150);
+  stalled.timers[0].callback();
+  expect(await promise).toBe(true);
+  expect(h.clicked).toEqual([20]);
+});
+
+test("active tick settle cannot carry success past the rail deadline", async () => {
+  const target: Row = {
+    ...row("deadline-prompt-20", "user"),
+    timeline_index: 20,
+    summary_line: "Deadline prompt twenty unique long text",
+    message_text: "Deadline prompt twenty unique long text",
+  };
+  const h = outlineRailHarness([10, 20, 30]);
+  const stalled = stalledAnimationFrameView();
+  (h.doc as any).defaultView = stalled.view;
+  let clock = 0;
+  const reported: ClientJumpDiagnostic[] = [];
+  h.ticks[1].onClick = () => {
+    h.clicked.push(20);
+    clock = 3900;
+    h.ticks[1].attrs["aria-selected"] = "true";
+  };
+  const promise = scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 20,
+    now: () => clock,
+    getHistory: async () => ({ entries: [], complete: true }),
+    reportSeekDiagnostic: (entry) => { reported.push(entry); },
+  });
+  expect(stalled.timers).toHaveLength(1);
+  expect(stalled.timers[0].ms).toBe(100);
+  clock += stalled.timers[0].ms;
+  stalled.timers[0].callback();
+  expect(await promise).toBe(false);
+  const entry = reported[0];
+  if (entry.op !== "chatJump.outlineRail") throw new Error("expected outline rail diagnostic");
+  expect(entry.rail.result).toBe("rail-timeout-fallback");
+  expect(entry.rail.arrival_detected).toBe(false);
+  expect(entry.rail.arrival_timed_out).toBe(true);
+  expect(entry.rail.arrival_timeout_at_ms).toBe(4000);
+});
+
+test("row mount settle cannot carry success past the rail deadline", async () => {
+  const target: Row = {
+    ...row("deadline-assistant-25", "assistant"),
+    timeline_index: 25,
+    summary_line: "Deadline assistant twenty five unique long text",
+    message_text: "Deadline assistant twenty five unique long text",
+  };
+  const h = outlineRailHarness([10, 20, 30]);
+  const stalled = stalledAnimationFrameView();
+  (h.doc as any).defaultView = stalled.view;
+  const targetNode = new Element({ "data-message-id": "deadline-assistant-25" }, "Deadline assistant twenty five unique long text");
+  let clock = 0;
+  const reported: ClientJumpDiagnostic[] = [];
+  h.ticks[1].onClick = () => {
+    h.clicked.push(20);
+    clock = 3900;
+    h.root.add(targetNode);
+  };
+  const promise = scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 25,
+    now: () => clock,
+    getHistory: async () => ({ entries: [], complete: true }),
+    reportSeekDiagnostic: (entry) => { reported.push(entry); },
+  });
+  expect(stalled.timers).toHaveLength(1);
+  expect(stalled.timers[0].ms).toBe(100);
+  clock += stalled.timers[0].ms;
+  stalled.timers[0].callback();
+  expect(await promise).toBe(false);
+  const entry = reported[0];
+  if (entry.op !== "chatJump.outlineRail") throw new Error("expected outline rail diagnostic");
+  expect(entry.rail.result).toBe("rail-timeout-fallback");
+  expect(entry.rail.mount_timed_out).toBe(true);
+  expect(entry.rail.mount_timeout_at_ms).toBe(4000);
+  expect(entry.rail.arrival_timed_out).toBe(true);
+});
+
+test("cancellation resolves a stalled animation frame settle without its timer", async () => {
+  const target: Row = {
+    ...row("cancel-stalled-raf-prompt-20", "user"),
+    timeline_index: 20,
+    summary_line: "Cancel stalled frame prompt twenty unique long text",
+    message_text: "Cancel stalled frame prompt twenty unique long text",
+  };
+  const h = outlineRailHarness([10, 20, 30]);
+  const stalled = stalledAnimationFrameView();
+  (h.doc as any).defaultView = stalled.view;
+  h.ticks[1].onClick = () => {
+    h.clicked.push(20);
+    h.ticks[1].attrs["aria-selected"] = "true";
+  };
+  const reported: ClientJumpDiagnostic[] = [];
+  const promise = scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 20,
+    reportSeekDiagnostic: (entry) => { reported.push(entry); },
+  });
+  expect(stalled.timers).toHaveLength(1);
+  cancelChatNavigation();
+  expect(await promise).toBe(false);
+  stalled.timers[0].callback();
+  const entry = reported[0];
+  if (entry.op !== "chatJump.outlineRail") throw new Error("expected outline rail diagnostic");
+  expect(entry.rail.result).toBe("rail-cancelled");
+  expect(entry.rail.final_result).toBe("jump-cancelled");
+  expect(entry.rail.arrival_detected).toBe(false);
+});
+
+test("a nearby active tick is not arrival evidence for a non-exact prompt target", async () => {
+  const target: Row = {
+    ...row("prompt-20-missing", "user"),
+    timeline_index: 20,
+    summary_line: "Missing prompt twenty unique long text",
+    message_text: "Missing prompt twenty unique long text",
+  };
+  const h = outlineRailHarness([10, 30]);
+  h.ticks[0].onClick = () => {
+    h.clicked.push(10);
+    h.ticks[0].attrs["aria-selected"] = "true";
+  };
+  let clock = 0;
+  const reported: ClientJumpDiagnostic[] = [];
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 20,
+    now: () => clock,
+    afterLoad: async () => { clock += 100; },
+    getHistory: async () => ({ entries: [], complete: true }),
+    reportSeekDiagnostic: (entry) => { reported.push(entry); },
+  })).toBe(false);
+  expect(h.clicked).toEqual([10]);
+  const entry = reported[0];
+  if (entry.op !== "chatJump.outlineRail") throw new Error("expected outline rail diagnostic");
+  expect(entry.rail.target_exact_tick).toBe(false);
+  expect(entry.rail.arrival_mode).toBe("row-mount");
+  expect(entry.rail.arrival_detected).toBe(false);
+  expect(entry.rail.arrival_timed_out).toBe(false);
+  expect(entry.rail.idle_fallback).toBe(true);
+  expect(entry.rail.result).toBe("rail-idle-fallback");
+});
+
+test("an exact prompt tick active before the click is not stale arrival evidence", async () => {
+  const target: Row = {
+    ...row("stale-prompt-20", "user"),
+    timeline_index: 20,
+    summary_line: "Stale prompt twenty unique long text",
+    message_text: "Stale prompt twenty unique long text",
+  };
+  const h = outlineRailHarness([10, 20, 30]);
+  h.ticks[1].attrs["aria-selected"] = "true";
+  let clock = 0;
+  const reported: ClientJumpDiagnostic[] = [];
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 20,
+    now: () => clock,
+    afterLoad: async () => { clock += 100; },
+    getHistory: async () => ({ entries: [], complete: true }),
+    reportSeekDiagnostic: (entry) => { reported.push(entry); },
+  })).toBe(false);
+  expect(h.clicked).toEqual([20]);
+  const entry = reported[0];
+  if (entry.op !== "chatJump.outlineRail") throw new Error("expected outline rail diagnostic");
+  expect(entry.rail.target_exact_tick).toBe(true);
+  expect(entry.rail.tick_active_initially).toBe(true);
+  expect(entry.rail.arrival_mode).toBe("row-mount");
+  expect(entry.rail.arrival_detected).toBe(false);
+  expect(entry.rail.mount_timed_out).toBe(false);
+  expect(entry.rail.arrival_timed_out).toBe(false);
+  expect(entry.rail.idle_fallback).toBe(true);
+  expect(entry.rail.result).toBe("rail-idle-fallback");
+});
+
+test("cancelling while waiting for exact active tick arrival prevents stale success", async () => {
+  const target: Row = {
+    ...row("cancel-prompt-20", "user"),
+    timeline_index: 20,
+    summary_line: "Cancel prompt twenty unique long text",
+    message_text: "Cancel prompt twenty unique long text",
+  };
+  const h = outlineRailHarness([10, 20, 30]);
+  let waits = 0;
+  const reported: ClientJumpDiagnostic[] = [];
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 20,
+    afterLoad: async () => {
+      waits++;
+      if (waits === 1) {
+        h.ticks[1].attrs["aria-selected"] = "true";
+        cancelChatNavigation();
+      }
+    },
+    reportSeekDiagnostic: (entry) => { reported.push(entry); },
+  })).toBe(false);
+  expect(h.clicked).toEqual([20]);
+  const entry = reported[0];
+  if (entry.op !== "chatJump.outlineRail") throw new Error("expected outline rail diagnostic");
+  expect(entry.rail.result).toBe("rail-cancelled");
+  expect(entry.rail.final_result).toBe("jump-cancelled");
+  expect(entry.rail.arrival_detected).toBe(false);
+});
+
+test("system row rail mount requires DOM evidence when the row is absent", async () => {
+  const target: Row = {
+    ...row("system-absent", "user"),
+    timeline_index: 25,
+    message_text: '<paseo-system message-id="sys-absent">Agent notice</paseo-system>',
+    summary_line: "Agent notice",
+  };
+  const h = outlineRailHarness([10, 20]);
+  let clock = 0;
+  const reported: ClientJumpDiagnostic[] = [];
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 25,
+    now: () => clock,
+    afterLoad: async () => { clock += 100; },
+    getHistory: async () => ({ entries: [], complete: true }),
+    reportSeekDiagnostic: (entry) => { reported.push(entry); },
+  })).toBe(false);
+  const entry = reported[0];
+  if (entry.op !== "chatJump.outlineRail") throw new Error("expected outline rail diagnostic");
+  expect(entry.rail.mount_detected).toBe(false);
+  expect(entry.rail.arrival_detected).toBe(false);
+  expect(entry.rail.idle_fallback).toBe(true);
+  expect(entry.rail.result).toBe("rail-idle-fallback");
+});
+
+test("system row rail mount rejects a group containing only another member", async () => {
+  const target: Row = {
+    ...row("system-present", "user"),
+    timeline_index: 25,
+    message_text: '<paseo-system message-id="sys-present">Agent notice</paseo-system>',
+    summary_line: "Agent notice",
+  };
+  const member: Row = {
+    ...row("system-tool-member", "tool"),
+    item_id: "call-system-member",
+    tool_call_id: "call-system-member",
+    timeline_index: 26,
+  };
+  const rows = [target, member];
+  const h = outlineRailHarness([10, 20]);
+  h.ticks[1].onClick = () => {
+    h.clicked.push(20);
+    const group = new Element({ "data-testid": "tool-call-group" });
+    group.add(new Element({ "data-message-id": "call-system-member" }, "member"));
+    h.root.add(group);
+  };
+  let clock = 0;
+  expect(await scrollToMessageInChat(target, rows, {
+    document: h.doc,
+    targetSeq: 25,
+    now: () => clock,
+    afterLoad: async () => { clock += 100; },
+    getHistory: async () => ({ entries: [], complete: true }),
+  })).toBe(false);
+});
+
+test("system row rail mount accepts target-specific identity inside its group", async () => {
+  const target: Row = {
+    ...row("system-present", "user"),
+    timeline_index: 25,
+    message_text: '<paseo-system message-id="sys-present">Agent notice</paseo-system>',
+    summary_line: "Agent notice",
+  };
+  const h = outlineRailHarness([10, 20]);
+  h.ticks[1].onClick = () => {
+    h.clicked.push(20);
+    const group = new Element({ "data-testid": "tool-call-group" });
+    group.add(new Element({ "data-message-id": "paseo-agent-message:sys-present" }, "target"));
+    h.root.add(group);
+  };
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 25,
+    afterLoad: async () => {},
+  })).toBe(true);
+});
+
+test("outline rail fast path uses the first prompt when the target predates every tick", async () => {
+  const target: Row = {
+    ...row("prompt-5", "user"),
+    timeline_index: 5,
+    summary_line: "Prompt five unique long text",
+    message_text: "Prompt five unique long text",
+  };
+  const h = outlineRailHarness([10, 20]);
+  const targetNode = new Element({ "data-message-id": "prompt-5" }, "Prompt five unique long text");
+  h.ticks[0].onClick = () => { h.clicked.push(10); h.root.add(targetNode); };
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 5,
+    afterLoad: async () => {},
+  })).toBe(true);
+  expect(h.clicked).toEqual([10]);
+  expect(targetNode.scrolled).toBe(true);
+});
+
+test("missing outline rail keeps the pagination seek path available", async () => {
+  const target: Row = {
+    ...row("seek-target", "user"),
+    timeline_index: 20,
+    summary_line: "Seek target unique long text",
+    message_text: "Seek target unique long text",
+  };
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 1000;
+  root.clientHeight = 100;
+  root.scrollTop = 500;
+  const doc = new Element().add(root);
+  const targetNode = new Element({ "data-message-id": "seek-target" }, "Seek target unique long text");
+  let rounds = 0;
+  expect(await scrollToMessageInChat(target, [target], {
+    document: doc,
+    targetSeq: 20,
+    afterLoad: async () => {
+      rounds++;
+      if (rounds === 2) root.add(targetNode);
+    },
+  })).toBe(true);
+  expect(rounds).toBe(2);
+  expect(targetNode.scrolled).toBe(true);
+});
+
+test("outline rail without ticks records a no-tick fallback diagnostic", async () => {
+  const target: Row = {
+    ...row("no-tick-target", "user"),
+    timeline_index: 20,
+    summary_line: "No tick target unique long text",
+    message_text: "No tick target unique long text",
+  };
+  const h = outlineRailHarness([]);
+  const reported: ClientJumpDiagnostic[] = [];
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 20,
+    now: () => 0,
+    getHistory: async () => ({ entries: [], complete: true }),
+    reportSeekDiagnostic: (entry) => { reported.push(entry); },
+  })).toBe(false);
+  expect(h.clicked).toEqual([]);
+  expect(reported).toHaveLength(1);
+  const entry = reported[0];
+  if (entry.op !== "chatJump.outlineRail") throw new Error("expected outline rail diagnostic");
+  expect(entry.ok).toBe(false);
+  expect(entry.error_code).toBe("rail-no-tick-fallback");
+  expect(entry.rail.target_seq).toBe(20);
+  expect(entry.rail.tick_count).toBe(0);
+  expect(entry.rail.tick_found).toBe(false);
+  expect(entry.rail.tick_seq).toBeUndefined();
+  expect(entry.rail.mount_detected).toBe(false);
+  expect(entry.rail.mount_timed_out).toBe(false);
+  expect(entry.rail.rail_phase_ms).toBe(0);
+  expect(entry.rail.fallback_ms).toBe(0);
+  expect(entry.rail.result).toBe("rail-no-tick-fallback");
+  expect(entry.rail.final_result).toBe("jump-failure");
+  expect(entry.rail.total_ms).toBe(0);
+});
+
+test("unproductive outline rail click falls back early and still reaches the target through pagination", async () => {
+  const target: Row = {
+    ...row("late-target", "user"),
+    timeline_index: 20,
+    summary_line: "Late target unique long text",
+    message_text: "Late target unique long text",
+  };
+  const rows = [
+    target,
+    { ...row("later-user", "user"), timeline_index: 30, summary_line: "Later user unique long text", message_text: "Later user unique long text" },
+    { ...row("later-assistant", "assistant"), timeline_index: 31, summary_line: "Later assistant unique long text", message_text: "Later assistant unique long text" },
+  ];
+  const h = outlineRailHarness([10, 20]);
+  h.root.scrollHeight = 1000;
+  h.root.clientHeight = 100;
+  h.root.scrollTop = 500;
+  const targetNode = new Element({ "data-message-id": "late-target" }, "Late target unique long text");
+  let clock = 0;
+  let rounds = 0;
+  const reported: ClientJumpDiagnostic[] = [];
+  expect(await scrollToMessageInChat(target, rows, {
+    document: h.doc,
+    targetSeq: 20,
+    now: () => clock,
+    afterLoad: async () => {
+      rounds++;
+      clock += 100;
+      if (rounds === 11) h.root.add(targetNode);
+    },
+    reportSeekDiagnostic: (entry) => { reported.push(entry); },
+  })).toBe(true);
+  expect(h.clicked).toEqual([20]);
+  expect(rounds).toBeGreaterThanOrEqual(11);
+  expect(targetNode.scrolled).toBe(true);
+  expect(reported).toHaveLength(1);
+  const entry = reported[0];
+  if (entry.op !== "chatJump.outlineRail") throw new Error("expected outline rail diagnostic");
+  expect(entry.ok).toBe(true);
+  expect(entry.error_code).toBeUndefined();
+  expect(entry.duration_ms).toBe(1100);
+  expect(entry.rail.target_seq).toBe(20);
+  expect(entry.rail.tick_count).toBe(2);
+  expect(entry.rail.tick_found).toBe(true);
+  expect(entry.rail.tick_seq).toBe(20);
+  expect(entry.rail.click_at_ms).toBe(0);
+  expect(entry.rail.mount_detected).toBe(false);
+  expect(entry.rail.mount_detected_at_ms).toBeUndefined();
+  expect(entry.rail.mount_timed_out).toBe(false);
+  expect(entry.rail.mount_timeout_at_ms).toBeUndefined();
+  expect(entry.rail.mount_timeout_ms).toBe(4000);
+  expect(entry.rail.target_exact_tick).toBe(true);
+  expect(entry.rail.tick_active_initially).toBe(false);
+  expect(entry.rail.arrival_mode).toBe("active-tick");
+  expect(entry.rail.arrival_detected).toBe(false);
+  expect(entry.rail.arrival_timed_out).toBe(false);
+  expect(entry.rail.arrival_timeout_at_ms).toBeUndefined();
+  expect(entry.rail.arrival_timeout_ms).toBe(4000);
+  expect(entry.rail.idle_timeout_ms).toBe(OUTLINE_RAIL_IDLE_FALLBACK_MS);
+  expect(entry.rail.idle_fallback).toBe(true);
+  expect(entry.rail.idle_fallback_at_ms).toBe(OUTLINE_RAIL_IDLE_FALLBACK_MS);
+  expect(entry.rail.progress_events).toBe(0);
+  expect(entry.rail.rail_phase_ms).toBe(OUTLINE_RAIL_IDLE_FALLBACK_MS);
+  expect(entry.rail.fallback_ms).toBe(1100 - OUTLINE_RAIL_IDLE_FALLBACK_MS);
+  expect(entry.rail.result).toBe("rail-idle-fallback");
+  expect(entry.rail.final_result).toBe("jump-success");
+  expect(entry.rail.total_ms).toBe(1100);
+});
+
+test("sustained row identity progress prevents idle fallback before a target mount", async () => {
+  const target: Row = {
+    ...row("progress-target", "user"),
+    timeline_index: 20,
+    summary_line: "Progress target unique long text",
+    message_text: "Progress target unique long text",
+  };
+  const h = outlineRailHarness([10, 20]);
+  const progressNode = new Element({ "data-message-id": "rail-progress-0" }, "loading row");
+  h.root.add(progressNode);
+  const targetNode = new Element({ "data-message-id": "progress-target" }, "Progress target unique long text");
+  let clock = 0;
+  let progressNodes = 0;
+  const reported: ClientJumpDiagnostic[] = [];
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 20,
+    now: () => clock,
+    afterLoad: async () => {
+      clock += 100;
+      if (clock <= 800) {
+        progressNodes++;
+        progressNode.attrs["data-message-id"] = `rail-progress-${progressNodes}`;
+      }
+      if (clock === 900) h.root.add(targetNode);
+    },
+    reportSeekDiagnostic: (entry) => { reported.push(entry); },
+  })).toBe(true);
+  expect(h.clicked).toEqual([20]);
+  expect(targetNode.scrolled).toBe(true);
+  const entry = reported[0];
+  if (entry.op !== "chatJump.outlineRail") throw new Error("expected outline rail diagnostic");
+  expect(entry.rail.mount_detected).toBe(true);
+  expect(entry.rail.mount_detected_at_ms).toBe(900);
+  expect(entry.rail.idle_fallback).toBeUndefined();
+  expect(entry.rail.progress_events).toBeGreaterThan(0);
+  expect(entry.rail.result).toBe("rail-success");
+  expect(entry.rail.rail_phase_ms).toBe(1000);
+  expect(entry.rail.total_ms).toBe(1000);
+});
+
+test("continued scroll progress allows a late target mount within the hard cap", async () => {
+  const target: Row = {
+    ...row("late-scroll-target", "user"),
+    timeline_index: 20,
+    summary_line: "Late scroll target unique long text",
+    message_text: "Late scroll target unique long text",
+  };
+  const h = outlineRailHarness([10, 20]);
+  h.root.scrollHeight = 4000;
+  h.root.clientHeight = 100;
+  h.root.scrollTop = 0;
+  const targetNode = new Element({ "data-message-id": "late-scroll-target" }, "Late scroll target unique long text");
+  let clock = 0;
+  const reported: ClientJumpDiagnostic[] = [];
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 20,
+    now: () => clock,
+    afterLoad: async () => {
+      clock += 100;
+      if (clock < 2500) h.root.scrollTop += 10;
+      if (clock === 2500) h.root.add(targetNode);
+    },
+    reportSeekDiagnostic: (entry) => { reported.push(entry); },
+  })).toBe(true);
+  expect(h.clicked).toEqual([20]);
+  expect(targetNode.scrolled).toBe(true);
+  const entry = reported[0];
+  if (entry.op !== "chatJump.outlineRail") throw new Error("expected outline rail diagnostic");
+  expect(entry.rail.mount_detected).toBe(true);
+  expect(entry.rail.mount_detected_at_ms).toBe(2500);
+  expect(entry.rail.idle_fallback).toBeUndefined();
+  expect(entry.rail.progress_events).toBeGreaterThan(0);
+  expect(entry.rail.result).toBe("rail-success");
+  expect(entry.rail.rail_phase_ms).toBe(2600);
+  expect(entry.rail.total_ms).toBe(2600);
+});
+
+test("continued rail progress does not extend the hard mount timeout", async () => {
+  const target: Row = {
+    ...row("never-mounting-target", "assistant"),
+    timeline_index: 25,
+    summary_line: "Never mounting target unique long text",
+    message_text: "Never mounting target unique long text",
+  };
+  const h = outlineRailHarness([10, 20]);
+  h.root.scrollHeight = 4000;
+  h.root.clientHeight = 100;
+  h.root.scrollTop = 0;
+  let clock = 0;
+  const reported: ClientJumpDiagnostic[] = [];
+  expect(await scrollToMessageInChat(target, [target], {
+    document: h.doc,
+    targetSeq: 25,
+    now: () => clock,
+    afterLoad: async () => {
+      if (clock < 3900) h.root.scrollTop += 10;
+      clock += 100;
+    },
+    getHistory: async () => ({ entries: [], complete: true }),
+    reportSeekDiagnostic: (entry) => { reported.push(entry); },
+  })).toBe(false);
+  expect(h.clicked).toEqual([20]);
+  const entry = reported[0];
+  if (entry.op !== "chatJump.outlineRail") throw new Error("expected outline rail diagnostic");
+  expect(entry.rail.idle_fallback).toBeUndefined();
+  expect(entry.rail.progress_events).toBeGreaterThan(0);
+  expect(entry.rail.mount_detected).toBe(false);
+  expect(entry.rail.mount_timed_out).toBe(true);
+  expect(entry.rail.arrival_timed_out).toBe(true);
+  expect(entry.rail.arrival_timeout_at_ms).toBe(4000);
+  expect(entry.rail.result).toBe("rail-timeout-fallback");
+  expect(entry.rail.rail_phase_ms).toBe(4000);
+});
+
+test("outline rail fast path scopes ticks to the selected chat pane", async () => {
+  const target: Row = {
+    ...row("pane-target", "assistant"),
+    timeline_index: 25,
+    summary_line: "Pane target unique long text",
+    message_text: "Pane target unique long text",
+  };
+  const anchor: Row = {
+    ...row("pane-anchor", "user"),
+    timeline_index: 20,
+    summary_line: "Pane anchor unique long text",
+    message_text: "Pane anchor unique long text",
+  };
+  const rows = [anchor, target];
+  const wrong = outlineRailHarness([20]);
+  const right = outlineRailHarness([20]);
+  wrong.surface.attrs["data-pane"] = "wrong";
+  right.surface.attrs["data-pane"] = "right";
+  right.root.add(new Element({ "data-message-id": "pane-anchor" }, "Pane anchor unique long text"));
+  const targetNode = new Element({ "data-message-id": "pane-target" }, "Pane target unique long text");
+  right.ticks[0].onClick = () => { right.clicked.push(20); right.root.add(targetNode); };
+  const doc = new Element().add(wrong.surface, right.surface);
+  expect(await scrollToMessageInChat(target, rows, {
+    document: doc,
+    targetSeq: 25,
+    afterLoad: async () => {},
+  })).toBe(true);
+  expect(wrong.clicked).toEqual([]);
+  expect(right.clicked).toEqual([20]);
+  expect(targetNode.scrolled).toBe(true);
+});
 
 test("ignored tabs open the main agent before waiting for its chat and scrolling the row", async () => {
   const target = row("main-message", "user");
@@ -193,14 +1100,57 @@ test("history errors and unexpected DOM errors report failure once", async () =>
   }
 });
 
-test("overall timeout covers a stalled load callback", async () => {
+test("overall timeout covers a stalled load callback and still cleans listeners", async () => {
   const f = fixture();
   let notices = 0;
-  expect(await scrollToMessageInChat(row("absent", "user"), f.rows, {
+  const pending = scrollToMessageInChat(row("absent", "user"), f.rows, {
     document: f.doc, timeoutMs: 5, afterLoad: () => new Promise(() => {}),
     onNotFound: () => { notices++; },
-  })).toBe(false);
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(f.root.listenerCount()).toBeGreaterThan(0);
+  expect(f.doc.listenerCount()).toBeGreaterThan(0);
+  expect(await pending).toBe(false);
   expect(notices).toBe(1);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(f.root.listenerCount()).toBe(0);
+  expect(f.doc.listenerCount()).toBe(0);
+  expect(f.root.listenerRemovals).toBe(f.root.listenerAdds);
+  expect(f.doc.listenerRemovals).toBe(f.doc.listenerAdds);
+});
+
+test("overall timeout covers a stalled expansion callback and still cleans listeners", async () => {
+  const f = fixture();
+  const pending = scrollToMessageInChat(f.first, f.rows, {
+    document: f.doc,
+    timeoutMs: 5,
+    afterExpand: () => new Promise(() => {}),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(f.clicks()).toBe(1);
+  expect(f.root.listenerCount()).toBeGreaterThan(0);
+  expect(await pending).toBe(false);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(f.root.listenerCount()).toBe(0);
+  expect(f.doc.listenerCount()).toBe(0);
+  expect(f.root.listenerRemovals).toBe(f.root.listenerAdds);
+  expect(f.doc.listenerRemovals).toBe(f.doc.listenerAdds);
+});
+
+test("explicit cancellation unblocks a permanently stalled load callback", async () => {
+  const f = fixture();
+  const pending = scrollToMessageInChat(row("absent", "user"), f.rows, {
+    document: f.doc, afterLoad: () => new Promise(() => {}),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(f.root.listenerCount()).toBeGreaterThan(0);
+  cancelChatNavigation();
+  expect(await pending).toBe(false);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(f.root.listenerCount()).toBe(0);
+  expect(f.doc.listenerCount()).toBe(0);
+  expect(f.root.listenerRemovals).toBe(f.root.listenerAdds);
+  expect(f.doc.listenerRemovals).toBe(f.doc.listenerAdds);
 });
 
 test("a superseded history request cannot overwrite a later successful navigation", async () => {
@@ -300,6 +1250,12 @@ test("present target still navigates; incomplete or failed fetch cannot establis
 
 test("complete history bounds stalled DOM paging to a few seconds", async () => {
   const f = fixture();
+  // Freeze the scrollable away from its older edge: this covers the idle
+  // no-progress cutoff, not the newer pagination-pending grace path.
+  f.root.scrollHeight = 4000;
+  f.root.clientHeight = 500;
+  f.root.scrollTop = 2000;
+  f.root.scrollTo = () => {};
   let clock = 0, notice = false;
   const target = row("known-but-unmounted", "user");
   expect(await scrollToMessageInChat(target, [target, ...f.rows], {
@@ -426,7 +1382,7 @@ test("no history progress waits for the generous timeout, not an idle two-second
     afterLoad: async () => { waits++; },
     onNotFound: () => { notice = "Not loaded in chat"; },
   })).toBe(false);
-  expect(waits).toBe(240);
+  expect(waits).toBe(120);
   expect(notice).toBe("Not loaded in chat");
 });
 
@@ -488,6 +1444,188 @@ test("pages rearm only after leaving the start and returning with scroll and whe
   expect(clock).toBeGreaterThanOrEqual(12000);
 });
 
+test("loaded-window edge prods older pagination inside the host 96px threshold despite anchor settling", async () => {
+  class FakeEvent {
+    deltaY?: number;
+    constructor(public type: string, init?: { deltaY?: number }) { this.deltaY = init?.deltaY; }
+  }
+  const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+    ...row(`edge-row-${idx}`, "user"),
+    timeline_index: idx,
+    summary_line: `Edge row ${idx} unique long text`,
+    message_text: `Edge row ${idx} unique long text`,
+  }));
+  const target = rows[0];
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 2000;
+  root.clientHeight = 500;
+  root.scrollTop = 1500;
+  const doc = new Element().add(root);
+  (doc as any).defaultView = { Event: FakeEvent, WheelEvent: FakeEvent };
+  const slot = new Element({ "data-testid": "older-history-slot" });
+  const targetNode = new Element(
+    { "data-history-row-id": "edge-row-0" },
+    "Edge row 0 unique long text",
+  );
+  let prods = 0;
+  let firstProdAt = 0;
+  let clock = 0;
+  slot.scrollIntoView = () => {
+    if (prods === 0) firstProdAt = clock;
+    prods++;
+    root.scrollTop = 0;
+  };
+  const render = () => {
+    const firstLoaded = 80;
+    const first = Math.min(99, firstLoaded + Math.max(0, Math.floor(root.scrollTop / 100)));
+    root.children = [];
+    root.add(slot);
+    for (let i = first; i <= Math.min(99, first + 4); i++) {
+      root.add(new Element(
+        { "data-history-row-id": `edge-row-${i}`, "data-index": String(i - firstLoaded) },
+        `Edge row ${i} unique long text`,
+      ));
+    }
+  };
+  render();
+  const found = await scrollToMessageInChat(target, rows, {
+    document: doc,
+    now: () => clock,
+    noProgressTimeoutMs: 1200,
+    afterLoad: async () => {
+      clock += 100;
+      if (prods > 0 && clock - firstProdAt >= 300) {
+        if (!root.children.includes(targetNode)) {
+          root.children = [];
+          root.add(slot, targetNode);
+        }
+        return;
+      }
+      // Measurement correction near the virtualized top restores the reading
+      // anchor inside Paseo's 96px history-start threshold, but above the
+      // plugin's former exact 1px edge test.
+      if (root.scrollTop < 96) root.scrollTop = 48;
+      render();
+    },
+  });
+  expect(found).toBe(true);
+  expect(prods).toBeGreaterThan(0);
+  expect(targetNode.scrolled).toBe(true);
+});
+
+test("virtual edge without data-index zero still prods older pagination instead of freezing", async () => {
+  class FakeEvent {
+    deltaY?: number;
+    constructor(public type: string, init?: { deltaY?: number }) { this.deltaY = init?.deltaY; }
+  }
+  const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+    ...row(`stale-row-${idx}`, "user"),
+    timeline_index: idx,
+    summary_line: `Stale row ${idx} unique long text`,
+    message_text: `Stale row ${idx} unique long text`,
+  }));
+  const target = rows[0];
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 5000;
+  root.clientHeight = 500;
+  root.scrollTop = 0;
+  const doc = new Element().add(root);
+  (doc as any).defaultView = { Event: FakeEvent, WheelEvent: FakeEvent };
+  const slot = new Element({ "data-testid": "older-history-slot" });
+  const targetNode = new Element(
+    { "data-history-row-id": "stale-row-0" },
+    "Stale row 0 unique long text",
+  );
+  root.add(slot);
+  // Rows 81..85 are visible at the top while the virtualizer has not remounted
+  // data-index=0 (row 80). Waiting for that stale measurement forever never
+  // starts pagination for a target still older than the loaded window.
+  for (let i = 81; i <= 85; i++) {
+    root.add(new Element(
+      { "data-history-row-id": `stale-row-${i}`, "data-index": String(i - 80) },
+      `Stale row ${i} unique long text`,
+    ));
+  }
+  let prods = 0;
+  let firstProdAt = 0;
+  let clock = 0;
+  slot.scrollIntoView = () => {
+    if (prods === 0) firstProdAt = clock;
+    prods++;
+    root.scrollTop = 0;
+  };
+  const found = await scrollToMessageInChat(target, rows, {
+    document: doc,
+    now: () => clock,
+    noProgressTimeoutMs: 1200,
+    afterLoad: async () => {
+      clock += 100;
+      if (prods > 0 && clock - firstProdAt >= 300 && !root.children.includes(targetNode)) {
+        root.add(targetNode);
+      }
+    },
+  });
+  expect(found).toBe(true);
+  expect(prods).toBeGreaterThan(0);
+  expect(targetNode.scrolled).toBe(true);
+});
+
+test("travel through identity-sparse collapsed rows counts commanded upward movement as progress", async () => {
+  class FakeEvent {
+    type: string;
+    deltaY?: number;
+    constructor(type: string, init?: { deltaY?: number }) {
+      this.type = type;
+      this.deltaY = init?.deltaY;
+    }
+  }
+  const rows: Row[] = Array.from({ length: 200 }, (_, i) =>
+    row(`row-${i}`, i % 9 === 0 ? "user" : "tool"));
+  const target = rows[40];
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 10000;
+  root.clientHeight = 100;
+  root.scrollTop = 8100;
+  const doc = new Element().add(root);
+  (doc as any).defaultView = { Event: FakeEvent, WheelEvent: FakeEvent };
+  let targetMounted = false;
+  const render = () => {
+    const first = Math.max(0, Math.floor(root.scrollTop / 50));
+    root.children = [];
+    // Most collapsed historical rows expose only turn-summary identities that do
+    // not correspond to outline rows. One sparse identified anchor is enough
+    // to make the window "known-order" without providing any new anchors while
+    // the seek travels through the collapsed region.
+    root.add(new Element(
+      { "data-history-row-id": "row-160" },
+      "Row 160 unique long text",
+    ));
+    for (let i = first; i <= Math.min(199, first + 4); i++) {
+      const isTarget = i === 40;
+      targetMounted ||= isTarget;
+      root.add(new Element(
+        { "data-history-row-id": isTarget ? "row-40" : `turn-summary:hidden-${i}` },
+        `Row ${i} unique long text`,
+      ));
+    }
+  };
+  root.scrollTo = ({ top }: { top: number }) => {
+    const delta = top - root.scrollTop;
+    root.scrollTop += Math.sign(delta) * Math.min(Math.abs(delta), 150);
+    render();
+  };
+  render();
+  let clock = 0;
+  const found = await scrollToMessageInChat(target, rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => { clock += 100; },
+  });
+  expect(found).toBe(true);
+  expect(clock).toBeGreaterThan(2500);
+  expect(targetMounted).toBe(true);
+});
+
 test("next navigation clears the old failure notice even when the recent target is already loaded", async () => {
   const f = fixture();
   let notice: string | null = null;
@@ -514,6 +1652,8 @@ function fixture(hostId = "agent_tool_first") {
   const doc = new Element().add(root);
   const previous = row("previous", "assistant");
   const first = row("first"), second = row("second");
+  first.summary_line = "first command";
+  second.summary_line = "second command";
   const anchor = new Element({ "data-history-row-id": "previous" });
   const host = new Element({ "data-history-row-id": hostId });
   const group = new Element({ "data-testid": "tool-call-group" }, "Ran 2 commands");
@@ -578,20 +1718,20 @@ test("already expanded group is not toggled closed", async () => {
   expect(f.badges[1].scrolled).toBe(true);
 });
 
-test("missing tool after expansion highlights group, not an empty identity wrapper", async () => {
+test("missing tool after expansion fails instead of highlighting only the group", async () => {
   const f = fixture();
   const empty = new Element({ "data-message-id": "agent_tool_second" });
   f.root.add(empty);
-  await scrollToMessageInChat(f.second, f.rows, { document: f.doc, afterExpand: async () => {} });
-  expect(f.group.scrolled).toBe(true);
+  expect(await scrollToMessageInChat(f.second, f.rows, { document: f.doc, afterExpand: async () => {} })).toBe(false);
+  expect(f.group.scrolled).toBe(false);
   expect(empty.scrolled).toBe(false);
 });
 
-test("failed expansion still scrolls and highlights the native group", async () => {
+test("failed expansion fails instead of highlighting only the native group", async () => {
   const f = fixture();
   f.toggle.onClick = () => { throw new Error("detached toggle"); };
-  expect(await scrollToMessageInChat(f.second, f.rows, f.options)).toBe(true);
-  expect(f.group.scrolled).toBe(true);
+  expect(await scrollToMessageInChat(f.second, f.rows, f.options)).toBe(false);
+  expect(f.group.scrolled).toBe(false);
 });
 
 test("missing document/chat/target is safe, non-tool direct and snippet navigation still work", async () => {
@@ -650,6 +1790,24 @@ test("expands Paseo's folded turn-summary after the user message, then highlight
 
   await scrollToMessageInChat(read, [user, row("pwd"), read], { document: doc, afterExpand: async () => {} });
   expect(clicks).toBe(1);
+});
+
+test("folded turn-summary without the target badge fails instead of highlighting the summary", async () => {
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  const doc = new Element().add(root);
+  const user = row("u1", "user");
+  user.summary_line = "Use tools only for this check";
+  const read = row("read-call");
+  read.tool_input = JSON.stringify({ path: "README.md" });
+  const userNode = new Element({ "data-history-row-id": "native-user" }, "Use tools only for this check please");
+  const summary = new Element({ "data-testid": "turn-summary" }, "Ran 1 file");
+  root.add(userNode, summary);
+  summary.onClick = () => {
+    const unrelated = new Element({ "data-testid": "tool-call-badge" }, "Write unrelated.txt");
+    root.add(unrelated);
+  };
+  expect(await scrollToMessageInChat(read, [user, read], { document: doc, afterExpand: async () => {} })).toBe(false);
+  expect(summary.scrolled).toBe(false);
 });
 
 test("uses the chat root that contains this session and clicks the turn-summary's inner button", async () => {
@@ -948,6 +2106,81 @@ test("clicking an older mounted row dispatches upward wheel intent to release Pa
   expect(notFoundFired).toBe(false);
 });
 
+test("followOutput re-pinning freezes a mounted-window seek unless upward wheel intent precedes scroll writes", async () => {
+  class FakeEvent {
+    type: string;
+    deltaY?: number;
+    constructor(type: string, init?: { deltaY?: number }) {
+      this.type = type;
+      this.deltaY = init?.deltaY;
+    }
+  }
+  const rows: Row[] = Array.from({ length: 940 }, (_, idx) => ({
+    ...row(`follow-row-${idx}`, "user"),
+    timeline_index: idx,
+  }));
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 94_000;
+  root.clientHeight = 500;
+  const extent = root.scrollHeight - root.clientHeight;
+  root.scrollTop = extent;
+  const doc = new Element().add(root);
+  (doc as any).defaultView = {
+    Event: FakeEvent,
+    WheelEvent: FakeEvent,
+    getComputedStyle: () => ({ flexDirection: "column" }),
+  };
+  let followOutput = true;
+  let userIntentUntil = -1;
+  let upwardWheelIntents = 0;
+  let clock = 0;
+  let lastTop = root.scrollTop;
+  const render = () => {
+    if (followOutput) {
+      root.scrollTop = extent;
+      lastTop = extent;
+    }
+    const first = Math.max(0, Math.min(rows.length - 1, Math.floor(root.scrollTop / 100)));
+    root.children = [];
+    for (let idx = first; idx <= Math.min(rows.length - 1, first + 4); idx++) {
+      root.add(new Element({
+        "data-history-row-id": `follow-row-${idx}`,
+        "data-index": String(idx),
+      }));
+    }
+  };
+  root.addEventListener("wheel", (event) => {
+    if ((event.deltaY ?? 0) < 0) {
+      upwardWheelIntents++;
+      userIntentUntil = clock + 100;
+    }
+  });
+  root.addEventListener("scroll", () => {
+    const top = root.scrollTop;
+    const upward = top < lastTop - 1;
+    const downward = top > lastTop + 1;
+    if (followOutput && upward && clock < userIntentUntil) followOutput = false;
+    if (!followOutput && downward && top >= extent - 1) followOutput = true;
+    lastTop = top;
+  });
+  render();
+  let reported: any = null;
+  const found = await scrollToMessageInChat(rows[1], rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => {
+      clock += 100;
+      render();
+    },
+    reportSeekDiagnostic: (entry) => { reported = entry; },
+  });
+  expect(found).toBe(true);
+  expect(followOutput).toBe(false);
+  expect(upwardWheelIntents).toBeGreaterThan(0);
+  expect(root.querySelector('[data-history-row-id="follow-row-1"]')?.scrolled).toBe(true);
+  expect(reported).toBeNull();
+});
+
 test("Markdown bold/code messages match HTML-rendered chat DOM, two <paseo-system> notices never collide on XML header, and Paseo virtualizer data-index=38 scrolls UP to row 1085", async () => {
   // 1. Markdown-formatted Outline row matches rendered HTML textContent (without ** or `)
   const mdRow: Row = {
@@ -1072,10 +2305,9 @@ test("duplicate phrase in middle turn jumps to exact ordinal node using adjacent
 test("narrow viewport (<600px) does not click collapsed tool-call-group toggle to avoid opening ToolCallSheetModal", async () => {
   const f = fixture();
   (f.doc as any).defaultView = { innerWidth: 390 };
-  expect(await scrollToMessageInChat(f.second, f.rows, f.options)).toBe(true);
+  expect(await scrollToMessageInChat(f.second, f.rows, f.options)).toBe(false);
   expect(f.clicks()).toBe(0);
-  expect(f.group.scrolled).toBe(true);
-  expect(f.group.style.backgroundColor).toContain("rgba");
+  expect(f.group.scrolled).toBe(false);
 });
 
 test("Scenario 1 (A-1 & A-3): 0ms immediate jump to overscan row without getHistory, and missing row restores initialScrollTop promptly", async () => {
@@ -1085,6 +2317,15 @@ test("Scenario 1 (A-1 & A-3): 0ms immediate jump to overscan row without getHist
   root.scrollTop = 18_240;
   (root as any).getBoundingClientRect = () => ({ top: 500, bottom: 1000 });
   const doc = new Element().add(root);
+  class FakeNavigationEvent {
+    type: string;
+    deltaY?: number;
+    constructor(type: string, init?: { deltaY?: number }) {
+      this.type = type;
+      this.deltaY = init?.deltaY;
+    }
+  }
+  (doc as any).defaultView = { WheelEvent: FakeNavigationEvent, Event: FakeNavigationEvent };
 
   const rows: Row[] = Array.from({ length: 1850 }, (_, idx) => ({
     ...row(`msg-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
@@ -1127,6 +2368,8 @@ test("Scenario 1 (A-1 & A-3): 0ms immediate jump to overscan row without getHist
     summary_line: "Archived prompt 5",
     message_text: "Archived prompt 5",
   };
+  const wheelDeltas: Array<number | undefined> = [];
+  root.addEventListener("wheel", (event) => { wheelDeltas.push(event?.deltaY); });
   const foundMissing = await scrollToMessageInChat(missingTarget, [missingTarget, ...rows], {
     document: doc,
     now: () => clock,
@@ -1141,6 +2384,9 @@ test("Scenario 1 (A-1 & A-3): 0ms immediate jump to overscan row without getHist
   expect(notFound).toBe(1);
   expect(clock).toBeLessThan(10_000);
   expect(root.scrollTop).toBe(18_240);
+  // Restoration moves downward back to the original position, so it must first
+  // dispatch downward wheel intent just like writeScrollPosition does.
+  expect(wheelDeltas[wheelDeltas.length - 1]).toBeGreaterThan(0);
 });
 
 test("Scenario 2 (A-2): <paseo-system> message-id matches paseo-agent-message badge inside collapsed group and findTurn skips unmounted <paseo-system> for following Agent reply", async () => {
@@ -1186,14 +2432,15 @@ test("Scenario 2 (A-2): <paseo-system> message-id matches paseo-agent-message ba
   expect(groupClicks).toBe(1);
   expect(msgBadge.scrolled).toBe(true);
 
-  // 2. Narrow viewport (<600px) highlights group without expanding modal sheet
+  // 2. Narrow viewport (<600px) cannot confirm the collapsed target and fails closed
   msgBadge.scrolled = false;
+  group.scrolled = false;
   toggle.attrs["aria-expanded"] = "false";
   group.children = [toggle];
   doc.defaultView.innerWidth = 390;
-  expect(await scrollToMessageInChat(sysRow, rows, { document: doc, afterExpand: async () => {} })).toBe(true);
+  expect(await scrollToMessageInChat(sysRow, rows, { document: doc, afterExpand: async () => {} })).toBe(false);
   expect(groupClicks).toBe(1);
-  expect(group.scrolled).toBe(true);
+  expect(group.scrolled).toBe(false);
 
   // 3. Clicking following Agent reply (row[1779]) skips unmounted <paseo-system> in findTurn, anchors on uPrev, expands turnSummary, and jumps to replyNode
   group.children = [toggle];
@@ -1278,6 +2525,415 @@ test("Scenario 3 (A-3 & A-4): duplicate tools (75x get_agent_activity/wait) and 
   expect(targetNode.scrolled).toBe(true);
   // Must have scrolled DOWNWARD (> 40_000), never upward!
   expect(observedScrollTops.every((top) => top > 40_000)).toBe(true);
+});
+
+test("streaming tail DOM churn does not keep an older unmounted seek alive", async () => {
+  const rows: Row[] = Array.from({ length: 30 }, (_, idx) => ({
+    ...row(idx === 5 ? "stream-target" : `stream-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Stream row ${idx} unique long text`,
+    message_text: `Stream row ${idx} unique long text`,
+  }));
+  const target = rows[5];
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 5000;
+  root.clientHeight = 500;
+  root.scrollTop = 4500;
+  root.add(
+    new Element({ "data-history-row-id": "stream-row-25" }, "Stream row 25 unique long text"),
+    new Element({ "data-history-row-id": "stream-row-26" }, "Stream row 26 unique long text"),
+  );
+  const doc = new Element().add(root);
+  let clock = 0;
+  let appended = 0;
+  let notices = 0;
+  const found = await scrollToMessageInChat(target, rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => {
+      clock += 100;
+      appended++;
+      root.add(new Element(
+        { "data-history-row-id": `live-tail-${appended}` },
+        `Live streaming tail ${appended} with unique long text`,
+      ));
+      root.scrollHeight += 120;
+      root.scrollTop = root.scrollHeight - root.clientHeight;
+    },
+    onNotFound: () => { notices++; },
+  });
+  expect(found).toBe(false);
+  expect(notices).toBe(1);
+  expect(clock).toBeLessThanOrEqual(5000);
+  expect(root.scrollTop).toBe(4500);
+});
+
+test("pagination pending without a spinner survives a slow first older page", async () => {
+  const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+    ...row(`pending-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Pending row ${idx} unique long text`,
+    message_text: `Pending row ${idx} unique long text`,
+  }));
+  const target = rows[0];
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 10000;
+  root.clientHeight = 500;
+  root.scrollTop = 0;
+  root.add(new Element({ "data-testid": "older-history-slot" }));
+  for (let i = 80; i <= 89; i++) {
+    root.add(new Element(
+      { "data-history-row-id": `pending-row-${i}` },
+      `Pending row ${i} unique long text`,
+    ));
+  }
+  const doc = new Element().add(root);
+  const targetNode = new Element(
+    { "data-history-row-id": "pending-row-0" },
+    "Pending row 0 unique long text",
+  );
+  let clock = 0;
+  const found = await scrollToMessageInChat(target, rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => {
+      clock += 100;
+      if (clock !== 3000 || root.children.includes(targetNode)) return;
+      root.add(targetNode);
+      for (let i = 1; i <= 79; i++) {
+        root.add(new Element(
+          { "data-history-row-id": `pending-row-${i}` },
+          `Pending row ${i} unique long text`,
+        ));
+      }
+    },
+  });
+  expect(found).toBe(true);
+  expect(clock).toBeGreaterThanOrEqual(3000);
+  expect(targetNode.scrolled).toBe(true);
+});
+
+test("deep jump time limit stops older-history pagination with a distinct cutoff", async () => {
+  const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+    ...row(`capped-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Capped row ${idx} unique long text`,
+    message_text: `Capped row ${idx} unique long text`,
+  }));
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 10000;
+  root.clientHeight = 500;
+  root.scrollTop = 0;
+  root.add(new Element({ "data-testid": "older-history-slot" }));
+  for (let i = 80; i <= 89; i++) {
+    root.add(new Element(
+      { "data-history-row-id": `capped-row-${i}` },
+      `Capped row ${i} unique long text`,
+    ));
+  }
+  const doc = new Element().add(root);
+  let clock = 0;
+  let deepStarts = 0;
+  let failure: any = null;
+  let reported: any = null;
+  const found = await scrollToMessageInChat(rows[0], rows, {
+    document: doc,
+    now: () => clock,
+    deepJumpTimeLimitMs: 1000,
+    afterLoad: async () => { clock += 100; },
+    onDeepSeekStart: () => { deepStarts++; },
+    onNotFound: (entry) => { failure = entry; },
+    reportSeekDiagnostic: (entry) => { reported = entry; },
+  });
+  expect(found).toBe(false);
+  expect(clock).toBe(1000);
+  expect(deepStarts).toBe(1);
+  expect(failure).toMatchObject({
+    kind: "cutoff",
+    cutoff: "deep_jump_time_limit",
+    deepSeek: true,
+  });
+  expect(reported?.error_code).toBe("deep_jump_time_limit");
+  expect(reported?.seek?.cutoff).toBe("deep_jump_time_limit");
+  expect(reported?.seek?.older_requests).toBeGreaterThan(0);
+});
+
+test("stalled pending older pagination without a spinner fails at the pagination cutoff", async () => {
+  const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+    ...row(`stalled-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Stalled row ${idx} unique long text`,
+    message_text: `Stalled row ${idx} unique long text`,
+  }));
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 10000;
+  root.clientHeight = 500;
+  root.scrollTop = 0;
+  root.add(new Element({ "data-testid": "older-history-slot" }));
+  for (let i = 80; i <= 89; i++) {
+    root.add(new Element(
+      { "data-history-row-id": `stalled-row-${i}` },
+      `Stalled row ${i} unique long text`,
+    ));
+  }
+  const doc = new Element().add(root);
+  let clock = 0;
+  let notices = 0;
+  let failure: any = null;
+  let reported: any = null;
+  const found = await scrollToMessageInChat(rows[0], rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => { clock += 100; },
+    onNotFound: (entry) => { notices++; failure = entry; },
+    reportSeekDiagnostic: (entry) => { reported = entry; },
+  });
+  expect(found).toBe(false);
+  expect(notices).toBe(1);
+  expect(clock).toBe(15000);
+  expect(failure).toMatchObject({
+    kind: "cutoff",
+    cutoff: "pagination_stall",
+    deepSeek: true,
+    paginationObserved: false,
+  });
+  expect(reported?.seek?.cutoff).toBe("pagination_stall");
+  expect(reported?.seek?.pagination_pending).toBe(true);
+  expect(reported?.seek?.spinner_mounted).toBe(false);
+  expect(reported?.seek?.older_requests).toBeGreaterThan(0);
+});
+
+test("older page arrival releases the pending latch so live-tail growth cannot reach the deadline", async () => {
+  const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+    ...row(`latch-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Latch row ${idx} unique long text`,
+    message_text: `Latch row ${idx} unique long text`,
+  }));
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 10000;
+  root.clientHeight = 500;
+  root.scrollTop = 0;
+  root.add(new Element({ "data-testid": "older-history-slot" }));
+  for (let i = 80; i <= 89; i++) {
+    root.add(new Element(
+      { "data-history-row-id": `latch-row-${i}` },
+      `Latch row ${i} unique long text`,
+    ));
+  }
+  const doc = new Element().add(root);
+  let clock = 0;
+  let prepended = false;
+  let tail = 0;
+  let failure: any = null;
+  const found = await scrollToMessageInChat(rows[0], rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => {
+      clock += 100;
+      if (!prepended) {
+        prepended = true;
+        const olderNodes: Element[] = [];
+        for (let i = 70; i <= 79; i++) {
+          olderNodes.push(new Element(
+            { "data-history-row-id": `latch-row-${i}` },
+            `Latch row ${i} unique long text`,
+          ));
+        }
+        root.children.unshift(...olderNodes);
+        for (const node of olderNodes) node.parent = root;
+        root.scrollHeight += 1000;
+        return;
+      }
+      tail++;
+      if (tail <= 5) {
+        root.add(new Element(
+          { "data-history-row-id": `latch-live-tail-${tail}` },
+          `Unrelated live tail row ${tail} with unique long text`,
+        ));
+      }
+      // Streaming can keep growing the scroll extent even after the virtualizer
+      // stops adding row nodes; extent growth alone must not look like a page.
+      root.scrollHeight += 120;
+    },
+    onNotFound: (entry) => { failure = entry; },
+  });
+  expect(found).toBe(false);
+  expect(failure).toMatchObject({ kind: "cutoff", cutoff: "pagination_stall" });
+  expect(clock).toBeLessThan(20000);
+});
+
+test("unknown-order windows do not count live-tail growth as progress", async () => {
+  const rows: Row[] = Array.from({ length: 30 }, (_, idx) => ({
+    ...row(idx === 5 ? "unknown-target" : `unknown-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Unknown row ${idx} unique long text`,
+    message_text: `Unknown row ${idx} unique long text`,
+  }));
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 5000;
+  root.clientHeight = 500;
+  root.scrollTop = 4500;
+  root.add(
+    new Element({ "data-history-row-id": "skeleton-0", "data-index": "0" }),
+    new Element({ "data-history-row-id": "skeleton-1", "data-index": "1" }),
+  );
+  const doc = new Element().add(root);
+  let clock = 0;
+  let tail = 0;
+  let failure: any = null;
+  const found = await scrollToMessageInChat(rows[5], rows, {
+    document: doc,
+    now: () => clock,
+    noProgressTimeoutMs: 600,
+    afterLoad: async () => {
+      clock += 100;
+      tail++;
+      root.add(new Element(
+        { "data-history-row-id": `unknown-live-tail-${tail}` },
+        `Unrelated streaming tail ${tail}`,
+      ));
+      root.scrollHeight += 120;
+      root.scrollTop = root.scrollHeight - root.clientHeight;
+    },
+    onNotFound: (entry) => { failure = entry; },
+  });
+  expect(found).toBe(false);
+  expect(failure).toMatchObject({ kind: "cutoff", cutoff: "no_progress" });
+  expect(clock).toBeLessThan(5000);
+});
+
+test("stale moved outcomes do not count layout drift while the spinner suppresses commands", async () => {
+  const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+    ...row(`stale-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Stale row ${idx} unique long text`,
+    message_text: `Stale row ${idx} unique long text`,
+  }));
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 100000;
+  root.clientHeight = 500;
+  root.scrollTop = 20000;
+  for (let i = 80; i <= 89; i++) {
+    root.add(new Element(
+      { "data-history-row-id": `stale-row-${i}` },
+      `Stale row ${i} unique long text`,
+    ));
+  }
+  const doc = new Element().add(root);
+  const spinner = new Element({ "data-testid": "load-older-history-spinner" });
+  let freezeWrites = false;
+  let currentTop = root.scrollTop;
+  Object.defineProperty(root, "scrollTop", {
+    get: () => currentTop,
+    set: (value: number) => {
+      if (!freezeWrites) currentTop = value;
+    },
+  });
+  let clock = 0;
+  let iteration = 0;
+  let failure: any = null;
+  const found = await scrollToMessageInChat(rows[0], rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => {
+      iteration++;
+      clock += 100;
+      if (iteration === 1) root.add(spinner);
+      if (iteration >= 1 && iteration < 50) {
+        root.scrollTop = Math.max(0, root.scrollTop - 100);
+      }
+      if (iteration === 50) {
+        root.children = root.children.filter((node) => node !== spinner);
+        freezeWrites = true;
+      }
+    },
+    onNotFound: (entry) => { failure = entry; },
+  });
+  expect(found).toBe(false);
+  expect(failure).toMatchObject({ kind: "cutoff", cutoff: "pagination_stall" });
+  expect(clock).toBeLessThan(18000);
+});
+
+test("trusted user wheel cancels an unmounted seek while untrusted synthetic wheel does not", async () => {
+  const rows: Row[] = Array.from({ length: 30 }, (_, idx) => ({
+    ...row(idx === 5 ? "cancel-target" : `cancel-row-${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+    timeline_index: idx,
+    summary_line: `Cancel row ${idx} unique long text`,
+    message_text: `Cancel row ${idx} unique long text`,
+  }));
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 5000;
+  root.clientHeight = 500;
+  root.scrollTop = 4500;
+  root.add(
+    new Element({ "data-history-row-id": "cancel-row-25" }, "Cancel row 25 unique long text"),
+    new Element({ "data-history-row-id": "cancel-row-26" }, "Cancel row 26 unique long text"),
+  );
+  const doc = new Element().add(root);
+  let clock = 0;
+  let iterations = 0;
+  let untrustedAt = 0;
+  let trustedAt = 0;
+  let notices = 0;
+  const pending = scrollToMessageInChat(rows[5], rows, {
+    document: doc,
+    now: () => clock,
+    afterLoad: async () => {
+      iterations++;
+      clock += 100;
+      if (iterations === 2) {
+        untrustedAt = iterations;
+        root.dispatchEvent({ type: "wheel", isTrusted: false });
+      }
+      if (iterations === 5) {
+        trustedAt = iterations;
+        root.scrollTop = 1234;
+        root.dispatchEvent({ type: "wheel", isTrusted: true });
+      }
+    },
+    onNotFound: () => { notices++; },
+  });
+  expect(await pending).toBe(false);
+  expect(untrustedAt).toBe(2);
+  expect(trustedAt).toBe(5);
+  expect(iterations).toBeLessThanOrEqual(6);
+  expect(notices).toBe(0);
+  expect(root.scrollTop).toBe(1234);
+});
+
+test("user-intent listeners are cleaned up after found and not-found navigation", async () => {
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  const doc = new Element().add(root);
+  const target = row("listener-target", "user");
+  target.summary_line = "Listener target unique long text";
+  target.message_text = "Listener target unique long text";
+  root.add(new Element({ "data-history-row-id": "listener-target" }, "Listener target unique long text"));
+  expect(await scrollToMessageInChat(target, [target], { document: doc })).toBe(true);
+  expect(root.listenerCount()).toBe(0);
+  expect(doc.listenerCount()).toBe(0);
+  expect(root.listenerAdds).toBeGreaterThan(0);
+  expect(doc.listenerAdds).toBeGreaterThan(0);
+  expect(root.listenerRemovals).toBe(root.listenerAdds);
+  expect(doc.listenerRemovals).toBe(doc.listenerAdds);
+
+  const missing = row("listener-missing", "user");
+  let notices = 0;
+  let listenersSeenDuringNavigation = false;
+  expect(await scrollToMessageInChat(missing, [missing, target], {
+    document: doc,
+    getHistory: async () => {
+      listenersSeenDuringNavigation = root.listenerCount() > 0 && doc.listenerCount() > 0;
+      return { entries: [], complete: true };
+    },
+    onNotFound: () => { notices++; },
+  })).toBe(false);
+  expect(notices).toBe(1);
+  expect(listenersSeenDuringNavigation).toBe(true);
+  expect(root.listenerCount()).toBe(0);
+  expect(doc.listenerCount()).toBe(0);
+  expect(root.listenerRemovals).toBe(root.listenerAdds);
+  expect(doc.listenerRemovals).toBe(doc.listenerAdds);
 });
 
 test("long pre-compression seek survives slow older-history pagination (rendered chat, unmounted target)", async () => {
@@ -1818,4 +3474,353 @@ test("native role guard prevents user rows from matching assistant-message nodes
     noProgressTimeoutMs: 250,
   })).toBe(false);
   expect(userDom.scrolled).toBe(false);
+});
+
+test("positionally aligned but unidentifiable user rows are not jumped", async () => {
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 2000;
+  root.clientHeight = 500;
+  root.scrollTop = 0;
+  const doc = new Element().add(root);
+  const toolBefore: Row = {
+    ...row("display_before", "tool"),
+    tool_call_id: "call_anchor_before",
+    timeline_index: 0,
+    summary_line: "anchor before",
+  };
+  const target: Row = {
+    ...row("msg:user:1700000000000:aabbccdd", "user"),
+    timeline_index: 1,
+    summary_line: "the original prompt text",
+    message_text: "the original prompt text",
+  };
+  const toolAfter: Row = {
+    ...row("display_after", "tool"),
+    tool_call_id: "call_anchor_after",
+    timeline_index: 2,
+    summary_line: "anchor after",
+  };
+  const rows = [toolBefore, target, toolAfter];
+  // Worst case: the host synthesized an unguessable positional id for the
+  // first user message AND the rendered text does not match the outline needle.
+  const beforeNode = new Element(
+    { "data-history-row-id": "agent_tool_call_anchor_before", "data-message-id": "agent_tool_call_anchor_before" },
+    "anchor before output",
+  );
+  const targetNode = new Element(
+    { "data-history-row-id": "user_1700000000000_ab12cd_3", "data-message-id": "user_1700000000000_ab12cd_3" },
+    "rewritten rendered decoration",
+  );
+  const afterNode = new Element(
+    { "data-history-row-id": "agent_tool_call_anchor_after", "data-message-id": "agent_tool_call_anchor_after" },
+    "anchor after output",
+  );
+  root.add(beforeNode, targetNode, afterNode);
+  let clock = 0;
+  let notices = 0;
+  const found = await scrollToMessageInChat(target, rows, {
+    document: doc,
+    now: () => clock,
+    noProgressTimeoutMs: 500,
+    afterLoad: async () => { clock += 250; },
+    onNotFound: () => { notices++; },
+  });
+  expect(found).toBe(false);
+  expect(notices).toBe(1);
+  expect(targetNode.scrolled).toBe(false);
+  expect(beforeNode.scrolled).toBe(false);
+  expect(afterNode.scrolled).toBe(false);
+});
+
+test("identifier-less rows do not jump even when their exact text is mounted", async () => {
+  const target: Row = {
+    ...row("outline-only-id", "user"),
+    item_id: null,
+    timeline_index: 0,
+    summary_line: "first session prompt exact text",
+    message_text: "first session prompt exact text",
+  };
+  const anchor: Row = {
+    ...row("anchor-after", "assistant"),
+    timeline_index: 1,
+    summary_line: "assistant anchor unique long text",
+    message_text: "assistant anchor unique long text",
+  };
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 1000;
+  root.clientHeight = 500;
+  root.scrollTop = 0;
+  const targetNode = new Element(
+    { "data-history-row-id": "user_1700000000000_deadbeef_3" },
+    "first session prompt exact text",
+  );
+  root.add(
+    targetNode,
+    new Element({ "data-history-row-id": "anchor-after" }, "assistant anchor unique long text"),
+  );
+  const doc = new Element().add(root);
+  let clock = 0;
+  let notices = 0;
+  const found = await scrollToMessageInChat(target, [target, anchor], {
+    document: doc,
+    now: () => clock,
+    noProgressTimeoutMs: 250,
+    afterLoad: async () => { clock += 250; },
+    onNotFound: () => { notices++; },
+  });
+  expect(found).toBe(false);
+  expect(notices).toBe(1);
+  expect(targetNode.scrolled).toBe(false);
+});
+
+test("fallback timeline row identity prefers clientMessageId over messageId (host stream id precedence)", async () => {
+  const { buildFallbackTimelineRows } = await import("./fallbackTimeline");
+  const rows = buildFallbackTimelineRows([{
+    seqStart: 7,
+    item: { type: "user_message", messageId: "server-mid", clientMessageId: "client-mid", text: "hello world" },
+  }]);
+  expect(rows).toHaveLength(1);
+  expect(rows[0].item_id).toBe("client-mid");
+  // Host order is clientMessageId || messageId || synthesized; item.id stays last.
+  const onlyServer = buildFallbackTimelineRows([{
+    seqStart: 8,
+    item: { type: "user_message", messageId: "server-mid", text: "hello world" },
+  }]);
+  expect(onlyServer[0].item_id).toBe("server-mid");
+  const onlyId = buildFallbackTimelineRows([{
+    seqStart: 9,
+    item: { type: "user_message", id: "item-id", text: "hello world" },
+  }]);
+  expect(onlyId[0].item_id).toBe("item-id");
+});
+
+test("a failed seek that closed the order gap leaves the scroll where it is; zero-progress failure still restores", async () => {
+  const build = () => {
+    const root = new Element({ "data-testid": "agent-chat-scroll" });
+    root.scrollHeight = 20000;
+    root.clientHeight = 500;
+    root.scrollTop = 6000;
+    const doc = new Element().add(root);
+    const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+      ...row(`prow_${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+      timeline_index: idx,
+      summary_line: `Progress row ${idx} unique long text`,
+      message_text: `Progress row ${idx} unique long text`,
+    }));
+    return { root, doc, rows };
+  };
+
+  // Progress variant: the window follows the scroll but the host never renders
+  // the target stream item, so the gap closes to zero without a match.
+  {
+    const { root, doc, rows } = build();
+    const target = rows[10];
+    const render = () => {
+      const first = Math.max(0, Math.floor(root.scrollTop / 100));
+      root.children = [];
+      for (let i = first; i <= Math.min(99, first + 4); i++) {
+        if (i === 10) continue;
+        root.add(new Element(
+          { "data-history-row-id": `prow_${i}`, "data-index": String(i - first) },
+          rows[i].summary_line,
+        ));
+      }
+    };
+    render();
+    let clock = 0;
+    let notices = 0;
+    const found = await scrollToMessageInChat(target, rows, {
+      document: doc,
+      now: () => clock,
+      noProgressTimeoutMs: 800,
+      afterLoad: async () => { clock += 100; render(); },
+      onNotFound: () => { notices++; },
+    });
+    expect(found).toBe(false);
+    expect(notices).toBe(1);
+    expect(root.scrollTop).toBeLessThan(6000);
+  }
+
+  // Zero-progress variant: the mounted window never changes, so the initial
+  // scroll position is restored exactly as before.
+  {
+    const { root, doc, rows } = build();
+    const target = rows[10];
+    for (let i = 60; i <= 64; i++) {
+      root.add(new Element(
+        { "data-history-row-id": `prow_${i}`, "data-index": String(i - 60) },
+        rows[i].summary_line,
+      ));
+    }
+    let clock = 0;
+    const found = await scrollToMessageInChat(target, rows, {
+      document: doc,
+      now: () => clock,
+      noProgressTimeoutMs: 800,
+      afterLoad: async () => { clock += 100; },
+    });
+    expect(found).toBe(false);
+    expect(root.scrollTop).toBe(6000);
+  }
+});
+
+test("a failed seek emits one structural diagnostic entry without message text", async () => {
+  const { clearClientPerf, recentClientPerf } = await import("./diagnostics");
+  const {
+    recentClientSeekDiagnostics,
+    recordClientSeekDiagnostic,
+    resetClientSeekDiagnosticsForTest,
+  } = await import("../server/clientDiagnostics.ts");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const diagnosticsDir = mkdtempSync(join(tmpdir(), "session-nav-client-diag-"));
+  const diagnosticsFile = join(diagnosticsDir, "seek-diagnostics.jsonl");
+  const previousDiagnosticsFile = process.env.SESSION_NAVIGATION_SEEK_DIAGNOSTICS_FILE;
+  const globalMode = globalThis as { __sessionNavPerfDiagMode?: unknown };
+  const previousMode = globalMode.__sessionNavPerfDiagMode;
+  process.env.SESSION_NAVIGATION_SEEK_DIAGNOSTICS_FILE = diagnosticsFile;
+  globalMode.__sessionNavPerfDiagMode = "off";
+  resetClientSeekDiagnosticsForTest();
+  clearClientPerf();
+  try {
+    const root = new Element({ "data-testid": "agent-chat-scroll" });
+    root.scrollHeight = 20000;
+    root.clientHeight = 500;
+    root.scrollTop = 6000;
+    // Freeze the window away from the older edge so this diagnostic covers the
+    // idle no-progress cutoff rather than the pagination-pending stall cutoff.
+    root.scrollTo = () => {};
+    const doc = new Element().add(root);
+    const rows: Row[] = Array.from({ length: 100 }, (_, idx) => ({
+      ...row(`drow_${idx}`, idx % 2 === 0 ? "user" : "assistant"),
+      timeline_index: idx,
+      summary_line: `Diagnostic row ${idx} unique long text`,
+      message_text: `Diagnostic row ${idx} unique long text`,
+    }));
+    const target = rows[10];
+    for (let i = 60; i <= 64; i++) {
+      const node = new Element(
+        { "data-history-row-id": `drow_${i}`, "data-index": String(i - 60) },
+        rows[i].summary_line,
+      );
+      if (i % 2 === 0) node.add(new Element({ "data-testid": "user-message" }, rows[i].summary_line));
+      else node.add(new Element({ "data-testid": "assistant-message" }, rows[i].summary_line));
+      root.add(node);
+    }
+    // A stray role marker outside any ROW candidate must be counted separately.
+    root.add(new Element({ "data-testid": "user-message" }, "stray compositor artifact"));
+    let clock = 0;
+    const found = await scrollToMessageInChat(target, rows, {
+      document: doc,
+      now: () => clock,
+      noProgressTimeoutMs: 800,
+      afterLoad: async () => { clock += 100; },
+      reportSeekDiagnostic: (entry) => {
+        recordClientSeekDiagnostic(entry);
+      },
+    });
+    expect(found).toBe(false);
+    const entries = recentClientPerf().filter((entry) => entry.op === "chatJump.seek");
+    expect(entries).toHaveLength(1);
+    const seek = entries[0].seek;
+    expect(seek).toBeDefined();
+    expect(typeof seek?.row_candidates).toBe("number");
+    expect(typeof seek?.with_history_row_id).toBe("number");
+    expect(typeof seek?.with_message_id).toBe("number");
+    expect(typeof seek?.needle_outside_rows).toBe("boolean");
+    expect(typeof seek?.user_message_inside).toBe("number");
+    expect(typeof seek?.user_message_outside).toBe("number");
+    expect(typeof seek?.assistant_message_inside).toBe("number");
+    expect(typeof seek?.assistant_message_outside).toBe("number");
+    expect(seek?.user_message_inside).toBeGreaterThanOrEqual(2);
+    expect(seek?.user_message_outside).toBe(1);
+    expect(seek?.target_kind).toBe("user");
+    expect(seek?.target_order).toBe(10);
+    expect(seek?.mounted_min_order).toBe(60);
+    expect(seek?.mounted_max_order).toBe(64);
+    expect(seek?.cutoff).toBe("no_progress");
+    expect(entries[0].ok).toBe(false);
+    // Structural facts only: no message text or needle content may leak.
+    expect(JSON.stringify(entries[0])).not.toContain("Diagnostic row");
+    expect(JSON.stringify(entries[0])).not.toContain("unique long text");
+
+    // Even with perf diagnostics explicitly off, the failure reaches the
+    // server-side persistent surface through the strict diagnostic report path.
+    const persistentEntries = recentClientSeekDiagnostics();
+    expect(persistentEntries).toHaveLength(1);
+    expect(persistentEntries[0].op).toBe("chatJump.seek");
+    expect(persistentEntries[0].seek.cutoff).toBe("no_progress");
+    expect(persistentEntries[0].seek.target_order).toBe(10);
+    expect(persistentEntries[0].seek.older_requests).toBe(0);
+    expect(persistentEntries[0].seek.scroll_position).toBe(6000);
+    expect(persistentEntries[0].seek.scroll_extent).toBe(19500);
+    expect(persistentEntries[0].seek.older_edge_reached).toBe(false);
+    expect(persistentEntries[0].seek.virtual_index_zero_mounted).toBe(true);
+    expect(persistentEntries[0].seek.pagination_slot_mounted).toBe(false);
+    expect(persistentEntries[0].seek.pagination_pending).toBe(false);
+    expect(persistentEntries[0].seek.spinner_mounted).toBe(false);
+    expect(JSON.stringify(persistentEntries[0])).not.toContain("Diagnostic row");
+    expect(JSON.stringify(persistentEntries[0])).not.toContain("unique long text");
+
+    // Clearing only process memory simulates a daemon restart; the bounded
+    // JSONL backing file repopulates the inspectable ring on the next read.
+    resetClientSeekDiagnosticsForTest();
+    expect(recentClientSeekDiagnostics()).toHaveLength(1);
+  } finally {
+    if (previousDiagnosticsFile === undefined) delete process.env.SESSION_NAVIGATION_SEEK_DIAGNOSTICS_FILE;
+    else process.env.SESSION_NAVIGATION_SEEK_DIAGNOSTICS_FILE = previousDiagnosticsFile;
+    if (previousMode === undefined) delete globalMode.__sessionNavPerfDiagMode;
+    else globalMode.__sessionNavPerfDiagMode = previousMode;
+    resetClientSeekDiagnosticsForTest();
+    rmSync(diagnosticsDir, { recursive: true, force: true });
+    clearClientPerf();
+  }
+});
+
+test("timeline-edge position alone does not make an unidentifiable first user row jumpable", async () => {
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  root.scrollHeight = 6000;
+  root.clientHeight = 500;
+  root.scrollTop = 0;
+  const doc = new Element().add(root);
+  // `:initial-message` carries no messageId/clientMessageId, so the host id is
+  // an unguessable positional synthesis; tool rows anchor the window by stable ids.
+  const target: Row = {
+    ...row("msg:user:1700000000000:initial00", "user"),
+    timeline_index: 0,
+    summary_line: "first session prompt text",
+    message_text: "first session prompt text",
+  };
+  const toolA: Row = { ...row("display_ta", "tool"), tool_call_id: "call_edge_a", timeline_index: 1, summary_line: "edge tool a" };
+  const toolB: Row = { ...row("display_tb", "tool"), tool_call_id: "call_edge_b", timeline_index: 2, summary_line: "edge tool b" };
+  const rows = [target, toolA, toolB];
+  const targetNode = new Element(
+    { "data-history-row-id": "user_1700000000000_deadbeef_3", "data-message-id": "user_1700000000000_deadbeef_3" },
+    "rendered host decoration",
+  );
+  root.add(
+    targetNode,
+    new Element(
+      { "data-history-row-id": "agent_tool_call_edge_a", "data-message-id": "agent_tool_call_edge_a" },
+      "edge tool a output",
+    ),
+    new Element(
+      { "data-history-row-id": "agent_tool_call_edge_b", "data-message-id": "agent_tool_call_edge_b" },
+      "edge tool b output",
+    ),
+  );
+
+  let clock = 0;
+  let notices = 0;
+  const found = await scrollToMessageInChat(target, rows, {
+    document: doc,
+    now: () => clock,
+    noProgressTimeoutMs: 500,
+    afterLoad: async () => { clock += 250; },
+    onNotFound: () => { notices++; },
+  });
+  expect(found).toBe(false);
+  expect(notices).toBe(1);
+  expect(targetNode.scrolled).toBe(false);
 });

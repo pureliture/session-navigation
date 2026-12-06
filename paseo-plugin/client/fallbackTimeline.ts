@@ -2,6 +2,7 @@ import type { Row } from "../shared/sessionNav";
 import { messageSummarySnippet, truncateString, utf8ByteLength } from "./outlineGrouping";
 import { childrenForCall, type ChildScope } from "./subagents";
 import { fallbackToolPreview } from "./toolPreview";
+import { attachFallbackRowIdentity } from "./fallbackRowIdentity";
 
 function entryTimelineIndex(entry: any): number | undefined {
   const seq = entry?.seqStart;
@@ -9,15 +10,19 @@ function entryTimelineIndex(entry: any): number | undefined {
 }
 
 function resolveRawMessageId(item: Record<string, any>): string | null {
-  if (typeof item.messageId === "string" && item.messageId.length > 0) return item.messageId;
+  // Host stream id precedence is clientMessageId || messageId || synthesized:
+  // the chat DOM keys data-history-row-id/data-message-id by that same id, so
+  // the outline row identity must resolve in the same order or identity
+  // matching never fires for rows that carry both ids.
   if (typeof item.clientMessageId === "string" && item.clientMessageId.length > 0) {
     return item.clientMessageId;
   }
+  if (typeof item.messageId === "string" && item.messageId.length > 0) return item.messageId;
   if (typeof item.id === "string" && item.id.length > 0) return item.id;
   return null;
 }
 
-function buildToolCallFallbackRow(entry: any, item: Record<string, any>, index: number): Row {
+function buildToolCallFallbackRow(entry: any, item: Record<string, any>): Row {
   const detail =
     typeof item.detail === "object" && item.detail !== null
       ? (item.detail as Record<string, unknown>)
@@ -169,12 +174,12 @@ function buildToolCallFallbackRow(entry: any, item: Record<string, any>, index: 
       ? item.callId
       : typeof detail.call_id === "string"
         ? detail.call_id
-        : `tool-${entry?.seqStart ?? index}`;
+        : null;
 
   const timelineIndex = entryTimelineIndex(entry);
   return {
     item_id: callId,
-    tool_call_id: callId,
+    tool_call_id: callId ?? "",
     kind: "tool",
     tool_name: toolName,
     status: "visible",
@@ -182,7 +187,9 @@ function buildToolCallFallbackRow(entry: any, item: Record<string, any>, index: 
     tokens_display: "—",
     bytes_size: totalBytes,
     summary_line: summary,
-    ...(timelineIndex !== undefined ? { timeline_index: timelineIndex } : {}),
+    ...(timelineIndex !== undefined
+      ? { timeline_index: timelineIndex, daemon_timeline_seq: timelineIndex }
+      : {}),
     ...fallbackToolPreview(item, detail),
   };
 }
@@ -192,7 +199,6 @@ function buildAgentEventFallbackRow(
   item: Record<string, any>,
   itemType: string,
   rawMsgId: string | null,
-  index: number,
 ): Row | null {
   const timelineIndex = entryTimelineIndex(entry);
   if (itemType === "todo") {
@@ -228,7 +234,7 @@ function buildAgentEventFallbackRow(
         ? `[Todo ${doneCount}/${todoItems.length}] ${itemLines[0] ?? ""}`.trim()
         : `[Todo] ${messageSummarySnippet(fullText)}`;
     return {
-      item_id: rawMsgId ?? `todo-${entry?.seqStart ?? index}`,
+      item_id: rawMsgId,
       tool_call_id: rawMsgId ?? "",
       kind: "agent",
       tool_name: "todo",
@@ -239,7 +245,9 @@ function buildAgentEventFallbackRow(
       bytes_size: utf8ByteLength(fullText),
       summary_line: messageSummarySnippet(headline) || "[Todo]",
       message_text: fullText,
-      ...(timelineIndex !== undefined ? { timeline_index: timelineIndex } : {}),
+      ...(timelineIndex !== undefined
+      ? { timeline_index: timelineIndex, daemon_timeline_seq: timelineIndex }
+      : {}),
     };
   }
 
@@ -259,7 +267,7 @@ function buildAgentEventFallbackRow(
               ? detailObj.message
               : "Unknown error";
     return {
-      item_id: rawMsgId ?? `error-${entry?.seqStart ?? index}`,
+      item_id: rawMsgId,
       tool_call_id: rawMsgId ?? "",
       kind: "agent",
       tool_name: "error",
@@ -270,7 +278,9 @@ function buildAgentEventFallbackRow(
       bytes_size: utf8ByteLength(errText),
       summary_line: messageSummarySnippet(`[Error] ${errText}`) || "[Error]",
       message_text: errText,
-      ...(timelineIndex !== undefined ? { timeline_index: timelineIndex } : {}),
+      ...(timelineIndex !== undefined
+      ? { timeline_index: timelineIndex, daemon_timeline_seq: timelineIndex }
+      : {}),
     };
   }
 
@@ -286,7 +296,7 @@ function buildAgentEventFallbackRow(
               ? item.reason
               : "Context compacted";
     return {
-      item_id: rawMsgId ?? `compaction-${entry?.seqStart ?? index}`,
+      item_id: rawMsgId,
       tool_call_id: rawMsgId ?? "",
       kind: "agent",
       tool_name: "compaction",
@@ -297,7 +307,9 @@ function buildAgentEventFallbackRow(
       bytes_size: utf8ByteLength(compactText),
       summary_line: messageSummarySnippet(`[Compaction] ${compactText}`) || "[Compaction]",
       message_text: compactText,
-      ...(timelineIndex !== undefined ? { timeline_index: timelineIndex } : {}),
+      ...(timelineIndex !== undefined
+      ? { timeline_index: timelineIndex, daemon_timeline_seq: timelineIndex }
+      : {}),
     };
   }
 
@@ -336,7 +348,7 @@ function buildAgentEventFallbackRow(
           ? `[Plugin] ${pluginTitle}`
           : `[Plugin] ${pluginBody || "event"}`;
     return {
-      item_id: rawMsgId ?? `plugin-${entry?.seqStart ?? index}`,
+      item_id: rawMsgId,
       tool_call_id: rawMsgId ?? "",
       kind: "agent",
       tool_name: "plugin",
@@ -347,7 +359,9 @@ function buildAgentEventFallbackRow(
       bytes_size: utf8ByteLength(fullText),
       summary_line: messageSummarySnippet(headline) || "[Plugin]",
       message_text: fullText,
-      ...(timelineIndex !== undefined ? { timeline_index: timelineIndex } : {}),
+      ...(timelineIndex !== undefined
+      ? { timeline_index: timelineIndex, daemon_timeline_seq: timelineIndex }
+      : {}),
     };
   }
 
@@ -367,8 +381,8 @@ export function buildFallbackTimelineRows(entries: readonly any[]): Row[] {
       const isUser = itemType === "user_message";
       const text = typeof item.text === "string" ? item.text : "";
       const timelineIndex = entryTimelineIndex(entry);
-      result.push({
-        item_id: rawMsgId ?? `${isUser ? "user" : "ast"}-${entry?.seqStart ?? i}`,
+      result.push(attachFallbackRowIdentity({
+        item_id: rawMsgId,
         tool_call_id: rawMsgId ?? "",
         kind: isUser ? "user" : "assistant",
         tool_name: isUser ? "user" : "assistant",
@@ -378,8 +392,10 @@ export function buildFallbackTimelineRows(entries: readonly any[]): Row[] {
         bytes_size: utf8ByteLength(text),
         summary_line: messageSummarySnippet(text),
         message_text: text,
-        ...(timelineIndex !== undefined ? { timeline_index: timelineIndex } : {}),
-      });
+        ...(timelineIndex !== undefined
+      ? { timeline_index: timelineIndex, daemon_timeline_seq: timelineIndex }
+      : {}),
+      }, entry));
     } else if (
       itemType === "tool_call" ||
       itemType === "command" ||
@@ -387,10 +403,10 @@ export function buildFallbackTimelineRows(entries: readonly any[]): Row[] {
       itemType === "bash" ||
       itemType === "shell"
     ) {
-      result.push(buildToolCallFallbackRow(entry, item, i));
+      result.push(attachFallbackRowIdentity(buildToolCallFallbackRow(entry, item), entry));
     } else {
-      const eventRow = buildAgentEventFallbackRow(entry, item, itemType, rawMsgId, i);
-      if (eventRow) result.push(eventRow);
+      const eventRow = buildAgentEventFallbackRow(entry, item, itemType, rawMsgId);
+      if (eventRow) result.push(attachFallbackRowIdentity(eventRow, entry));
     }
   }
   return result;
@@ -418,6 +434,17 @@ export function mergeLinkedParentRows(
   ];
 }
 
+function withTimelinePosition(row: Row, timelineRow: Row): Row {
+  if (typeof timelineRow.timeline_index !== "number") return row;
+  const next = { ...row, timeline_index: timelineRow.timeline_index };
+  if (typeof timelineRow.daemon_timeline_seq === "number") {
+    next.daemon_timeline_seq = timelineRow.daemon_timeline_seq;
+  } else {
+    delete next.daemon_timeline_seq;
+  }
+  return next;
+}
+
 export function mergeHermesTimelineRows(
   rows: Row[],
   timeline: Row[],
@@ -435,41 +462,45 @@ export function mergeHermesTimelineRows(
   const consumed = new Set<string>();
   // Count fallback message identities first; each managed server row consumes
   // at most one fallback copy of the same message. The managed copy is kept
-  // (it carries item_id/version/status) and the display-only fallback copy is
-  // suppressed below. Count-based consumption — not a global key set — keeps
-  // distinct rows that merely share a text prefix.
+  // (it carries item_id/version/status) in the fallback copy's chronological
+  // position. Count-based consumption — not a global key set — keeps distinct
+  // rows that merely share a text prefix.
   const timelineMessageCounts = new Map<string, number>();
   for (const tRow of timeline) {
     const key = messageDedupeKey(tRow);
     if (key) timelineMessageCounts.set(key, (timelineMessageCounts.get(key) ?? 0) + 1);
   }
-  const suppressedTimelineCopies = new Map<string, number>();
-  for (const row of rows) {
+  const managedMessagesByKey = new Map<string, { row: Row; index: number }[]>();
+  rows.forEach((row, index) => {
     const key = messageDedupeKey(row);
-    if (!key) continue;
-    const remaining =
-      (timelineMessageCounts.get(key) ?? 0) - (suppressedTimelineCopies.get(key) ?? 0);
-    if (remaining > 0) suppressedTimelineCopies.set(key, (suppressedTimelineCopies.get(key) ?? 0) + 1);
-  }
-  const consumeSuppressedCopy = (key: string | null): boolean => {
-    if (!key) return false;
-    const remaining = suppressedTimelineCopies.get(key) ?? 0;
-    if (remaining <= 0) return false;
-    suppressedTimelineCopies.set(key, remaining - 1);
-    return true;
+    if (!key || !timelineMessageCounts.has(key)) return;
+    const queue = managedMessagesByKey.get(key) ?? [];
+    queue.push({ row, index });
+    managedMessagesByKey.set(key, queue);
+  });
+  const consumedMessageIndexes = new Set<number>();
+  const consumeManagedMessage = (key: string | null): { row: Row; index: number } | null => {
+    if (!key) return null;
+    const queue = managedMessagesByKey.get(key);
+    const managed = queue?.shift() ?? null;
+    if (!managed) return null;
+    consumedMessageIndexes.add(managed.index);
+    return managed;
   };
   const merged: Row[] = [];
   for (const tRow of timeline) {
     if (tRow.kind === "user" || tRow.kind === "assistant" || tRow.kind === "agent") {
-      // A managed server copy exists: keep it (metadata preserved) and drop
-      // this display-only duplicate.
-      if (consumeSuppressedCopy(messageDedupeKey(tRow))) continue;
+      const managed = consumeManagedMessage(messageDedupeKey(tRow));
+      if (managed) {
+        merged.push(withTimelinePosition(managed.row, tRow));
+        continue;
+      }
       merged.push({ ...tRow, item_id: null, manageable: false });
       continue;
     }
     const managed = tRow.tool_call_id ? managedByCallId.get(tRow.tool_call_id) : undefined;
     if (managed) {
-      merged.push(managed);
+      merged.push(withTimelinePosition(managed, tRow));
       consumed.add(tRow.tool_call_id);
     } else {
       const hasChild =
@@ -482,7 +513,8 @@ export function mergeHermesTimelineRows(
       });
     }
   }
-  const unmatched = rows.filter((row) => {
+  const unmatched = rows.filter((row, index) => {
+    if (consumedMessageIndexes.has(index)) return false;
     if (row.tool_call_id && consumed.has(row.tool_call_id)) return false;
     return true;
   });

@@ -38,7 +38,7 @@ Paseo의 우측 Explorer 패널, OMP(oh-my-pi) 확장, Hermes 플러그인에서
 
 | 사용자가 겪는 문제 | Session Navigation의 방식 |
 | --- | --- |
-| 긴 세션에서 필요한 대화를 찾기 어려움 | 대화와 도구 결과를 outline으로 탐색하고 해당 위치로 이동 |
+| 긴 세션에서 필요한 대화를 찾기 어려움 | 대화와 도구 결과를 outline으로 탐색·Preview하고 식별 가능한 항목은 로드된 채팅 범위의 위치로 이동 |
 | 완료한 도구 결과가 다음 요청의 컨텍스트를 차지함 | 지원하는 결과를 숨기거나 요약하고 예상 변화를 표시 |
 | 숨긴 내용을 다시 확인해야 함 | 원본과 대체문을 Preview하고 원본을 복원 |
 
@@ -49,7 +49,7 @@ Paseo의 우측 Explorer 패널, OMP(oh-my-pi) 확장, Hermes 플러그인에서
 
 ![채팅과 도구 그룹 옆에 표시된 Session Navigator 아웃라인](media/01-outline-hero.png)
 
-**대화 위치로 이동:** outline의 행을 선택하면 첫 프롬프트를 포함한 해당 메시지로 이동합니다.
+**로드된 대화 위치로 이동:** 사용 가능한 ID/identity가 있는 outline 행을 선택하면 행이 마운트됐거나 현재 로드된 채팅 범위에서 도달 가능할 때 해당 메시지로 이동합니다. 오래된 기록이 필요한 deep jump는 best-effort이며 시간 제한이 있습니다. [jump 계약](#jump-to-chat-계약)을 참고하세요.
 [MP4 보기](media/outline-jump.mp4).
 
 https://github.com/user-attachments/assets/c62c89f8-5fa4-42bb-9558-c8e1d401f289
@@ -136,6 +136,37 @@ paseo plugin ls
 ```
 
 Explorer의 **+ → Session navigation**을 선택하면 데스크톱, 모바일 컴팩트 웹, Paseo 0.15.3 모바일 클라이언트에서 **Follow visible session**으로 현재 워크스페이스의 활성 대화를 따라가거나 선택기로 에이전트를 고정할 수 있습니다. 네이티브 모바일에서 포커스된 세션이 없거나 검증되지 않은 호스트 버전인 경우 바인딩된 세션 선택기를 표시하며, 네이티브에서 행을 탭하면 채팅 스크롤 대신 **Preview**를 바로 엽니다. 웹의 비어 있거나 세션이 아닌 화면에는 **No session in view**를 표시합니다. **Cmd/Ctrl+K → Open session navigation**, **/nav**도 사용할 수 있습니다. 닫은 패널은 강제로 다시 열지 않으며 열려 있던 배치는 Paseo가 복원합니다. 갱신 뒤 이전 화면이 남으면 페이지 전체를 새로고침하세요.
+
+### Jump-to-chat 계약
+
+Jump-to-chat은 보장된 탐색 API가 아니라 best-effort 기능입니다. Paseo 0.15.3에는
+timeline 항목을 드러내는 공개 플러그인 API가 없습니다. 데스크톱 호스트가 Chat Outline
+Rail을 렌더링하면 플러그인은 먼저 그 호스트 UI를 사용합니다. 대상 timeline sequence와
+같거나 그보다 앞선 가장 가까운 prompt tick을 선택해 클릭하고, 호스트가 centered-window
+fetch와 reveal을 수행하게 맡깁니다. rail 또는 daemon-timeline sequence가 없거나 클릭
+후에도 대상이 마운트되지 않으면, 문서화되지 않은 renderer internals(가상화 DOM 스캔과
+synthetic scroll/wheel 이벤트)로 older-history pagination을 유도하는 기존 경로로
+후퇴합니다. Paseo 업데이트로 두 호스트 내부 경로는 언제든 깨질 수 있습니다.
+
+- **기대할 수 있는 동작:** outline 탐색, 읽기 전용 Preview, 사용 가능한 ID/identity를
+  가지고 이미 마운트됐거나 현재 로드/스크롤 가능한 채팅 범위 안에 있는 행으로의 jump입니다.
+  근처 jump는 보통 빠르지만 여전히 호스트 구현에 의존합니다. Chat Outline Rail을 사용할
+  수 있으면 깊은 prompt 행과 가까운 prompt 뒤의 행은 이전 페이지를 하나씩 따라가는 대신
+  호스트의 centered-window jump를 사용할 수 있습니다.
+- **느린 동작:** 긴 세션에서 후퇴 경로가 older-history pagination을 필요로 하는 jump입니다.
+  호스트가 이전 페이지를 한 번에 한 relay씩 불러오므로 깊은 대상은 수십 초가 걸리거나 도달하지
+  못할 수 있습니다. **Deep jump time limit** 설정은 5/10/20/30초 선택지를 제공하며
+  기본값은 10초입니다.
+- **현재 불가능한 동작:** 사용 가능한 ID/identity가 없는 행, 예컨대 호스트가 합성한 id로
+  렌더링되는 첫 user 메시지는 이미 로드돼 있어도 jump할 수 없습니다. Paseo collapsed
+  turn-summary 안에 숨은 행도 호스트가 별도 row identity를 제공하지 않으면 찾을 수 없습니다.
+  호스트는 가상화 slice를 사용하고 stream item을 추가·접으므로 DOM 위치는 행을 추론하는
+  근거가 될 수 없습니다.
+- **대체 경로:** jump가 실패해도 outline과 Preview는 사용할 수 있습니다. 실패 안내는
+  older-history 로딩 중단/시간 제한과 로드된 범위 미검출을 구분합니다.
+
+근본적인 해결은 호스트 지원이 필요합니다. 초안은
+`docs/proposals/paseo-chat-navigation-api.md`를 참고하세요.
 
 ### OMP(oh-my-pi) npm 패키지 확장
 

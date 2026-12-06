@@ -1,6 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { outlineSettings } from "./shared/outlineSettings";
 import {
+  clientDiagnosticsRpc,
   getAdapterTogglesRpc,
   hideBatchRpc,
   unhideBatchRpc,
@@ -10,6 +11,7 @@ import {
   listItemsRpc,
   listScopesRpc,
   manageItemsRpc,
+  reportClientDiagnosticRpc,
   setAdapterToggleRpc,
   summarizeItemRpc,
   unhideItemRpc,
@@ -21,9 +23,11 @@ import {
   dbChoice,
   forkScope,
   hideItem,
+  listClientDiagnostics,
   listItems,
   listScopes,
   manageItems,
+  reportClientDiagnostic,
   setAdapterToggle,
   summarizeItem,
   unhideItem,
@@ -44,5 +48,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(dbChoiceRpc, dbChoice);
   server.handle(getAdapterTogglesRpc, getAdapterToggles);
   server.handle(setAdapterToggleRpc, setAdapterToggle);
+  server.handle(reportClientDiagnosticRpc, reportClientDiagnostic);
+  server.handle(clientDiagnosticsRpc, listClientDiagnostics);
   return () => closeService();
 }

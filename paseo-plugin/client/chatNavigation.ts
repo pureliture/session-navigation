@@ -1,12 +1,22 @@
-import type { Row } from "../shared/sessionNav";
+import type { ClientJumpDiagnostic, ClientJumpFinalResult, ClientRailJumpResult, Row } from "../shared/sessionNav";
 import type { TimelineHistory } from "./timelineHistory";
 import { fallbackToolPreview } from "./toolPreview";
 import { focusedSessionTab } from "./hostCompat";
+import {
+  clientRailJumpDiagnosticReport,
+  clientSeekDiagnosticReport,
+  recordClientPerf,
+  type ClientRailDiag,
+} from "./diagnostics";
 
 const GROUP = '[data-testid="tool-call-group"]';
 const BADGE = '[data-testid="tool-call-badge"]';
 const ROW = "[data-message-id], [data-history-row-id]";
 const TURN_SUMMARY = '[data-testid="turn-summary"]';
+const OUTLINE_RAIL = '[data-testid="chat-outline-rail"]';
+const OUTLINE_TICK_PREFIX = "chat-outline-tick-";
+const OUTLINE_RAIL_MOUNT_TIMEOUT_MS = 4000;
+export const OUTLINE_RAIL_IDLE_FALLBACK_MS = 800;
 const FOLLOWING = 4;
 
 const SYSTEM_BLOCK_RE =
@@ -645,8 +655,8 @@ function findRowMessageNode(
   targetIdx: number,
   row: Row,
   mountedIndices?: number[],
-  edges?: { atOlderEdge: boolean; atNewerEdge: boolean },
 ): any {
+  if (rowIdentityIds(row).length === 0) return null;
   const needles = rowNeedles(row);
   if (needles.length === 0) return null;
   const targetIsToolLike = isToolLikeRow(row);
@@ -664,10 +674,7 @@ function findRowMessageNode(
     const mountedOrders = mountedIndices.map((idx) => rowOrder(rows, idx));
     const minOrder = Math.min(...mountedOrders);
     const maxOrder = Math.max(...mountedOrders);
-    if (
-      (targetOrder < minOrder - 3 && !edges?.atOlderEdge) ||
-      (targetOrder > maxOrder + 3 && !edges?.atNewerEdge)
-    ) {
+    if (targetOrder < minOrder - 3 || targetOrder > maxOrder + 3) {
       return null;
     }
   }
@@ -870,12 +877,462 @@ function pickChatRoot(doc: any, rows: Row[], target: Row, visibleOnly = false): 
   return ranked[0][0];
 }
 
+type OutlineTick = { node: any; seq: number };
+
+function parentDomNode(node: any): any {
+  return node?.parentElement ?? node?.parentNode ?? node?.parent ?? null;
+}
+
+function scopedOutlineRail(root: any): any {
+  let scope = root;
+  while (scope) {
+    const rails = Array.from(scope.querySelectorAll?.(OUTLINE_RAIL) ?? []) as any[];
+    if (rails.length > 0) {
+      const visibleRails = rails.filter(visible);
+      return visibleRails.length === 1 ? visibleRails[0] : null;
+    }
+    scope = parentDomNode(scope);
+  }
+  return null;
+}
+
+function outlineRailTicks(rail: any): OutlineTick[] {
+  const selector = `[data-testid^="${OUTLINE_TICK_PREFIX}"]`;
+  let nodes = Array.from(rail?.querySelectorAll?.(selector) ?? []) as any[];
+  if (nodes.length === 0) {
+    nodes = (Array.from(rail?.querySelectorAll?.("[data-testid]") ?? []) as any[]).filter((node) =>
+      String(node?.getAttribute?.("data-testid") ?? "").startsWith(OUTLINE_TICK_PREFIX));
+  }
+  const bySeq = new Map<number, any>();
+  for (const node of nodes) {
+    const testId = node?.getAttribute?.("data-testid");
+    if (typeof testId !== "string" || !testId.startsWith(OUTLINE_TICK_PREFIX)) continue;
+    const suffix = testId.slice(OUTLINE_TICK_PREFIX.length);
+    if (!/^\d+$/u.test(suffix)) continue;
+    const seq = Number.parseInt(suffix, 10);
+    if (Number.isSafeInteger(seq) && !bySeq.has(seq)) bySeq.set(seq, node);
+  }
+  return [...bySeq.entries()]
+    .map(([seq, node]) => ({ seq, node }))
+    .sort((a, b) => a.seq - b.seq);
+}
+
+function pickOutlineTick(ticks: OutlineTick[], targetSeq: number): OutlineTick | null {
+  let nearest: OutlineTick | null = null;
+  let nearestDistance = Infinity;
+  for (const tick of ticks) {
+    const distance = Math.abs(tick.seq - targetSeq);
+    if (
+      distance < nearestDistance ||
+      (distance === nearestDistance && nearest !== null && tick.seq < nearest.seq)
+    ) {
+      nearest = tick;
+      nearestDistance = distance;
+    }
+  }
+  return nearest;
+}
+
+function outlineTickNodeIsActive(node: any): boolean {
+  return node?.getAttribute?.("aria-selected") === "true";
+}
+
+function outlineRailTickIsActive(rail: any, seq: number): boolean {
+  const tick = outlineRailTicks(rail).find((candidate) => candidate.seq === seq);
+  return Boolean(tick && outlineTickNodeIsActive(tick.node));
+}
+
+function waitForAnimationFrames(doc: any, count: number, timeoutMs = count * 50): Promise<void> {
+  const view = doc?.defaultView;
+  const setTimer = typeof view?.setTimeout === "function" ? view.setTimeout.bind(view) : setTimeout;
+  const clearTimer = typeof view?.clearTimeout === "function" ? view.clearTimeout.bind(view) : clearTimeout;
+  const raf = typeof view?.requestAnimationFrame === "function"
+    ? view.requestAnimationFrame.bind(view)
+    : null;
+  if (!raf) return new Promise<void>((resolve) => setTimer(resolve, 50));
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimer(timer);
+      resolve();
+    };
+    const timer = setTimer(finish, Math.max(0, timeoutMs));
+    let remaining = count;
+    const step = () => {
+      remaining -= 1;
+      if (remaining <= 0) finish();
+      else raf(step);
+    };
+    raf(step);
+  });
+}
+
+function waitForMutationOrFrame(doc: any, root: any): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const view = doc?.defaultView;
+    let settled = false;
+    let observer: any = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { observer?.disconnect?.(); } catch { }
+      resolve();
+    };
+    const timer = setTimeout(finish, 100);
+    try {
+      const Observer = view?.MutationObserver;
+      if (Observer && root) {
+        observer = new Observer(finish);
+        observer.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
+      }
+    } catch { }
+    const raf = typeof view?.requestAnimationFrame === "function"
+      ? view.requestAnimationFrame.bind(view)
+      : null;
+    if (raf) raf(() => raf(finish));
+  });
+}
+
+function railTargetMounted(root: any, rows: Row[], row: Row, targetIdx: number): boolean {
+  if (findIdentity(root, row)) return true;
+  if (paseoSystemMessageId(row)) return false;
+  const { indices: mounted } = mountedRowIndices(root, rows);
+  return Boolean(findRowMessageNode(root, rows, targetIdx, row, mounted));
+}
+
+function finiteDomNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function railProgressSnapshot(root: any): {
+  identityNodeCount: number;
+  identityValues: string[];
+  positionValues: string[];
+  structuralNodeCount: number;
+  scrollTop: number;
+  scrollHeight: number;
+} {
+  const identitySelector = IDENTITY_ATTRIBUTES.map((attr) => `[${attr}]`).join(", ");
+  const nodes = Array.from(root?.querySelectorAll?.(identitySelector) ?? []) as any[];
+  const identityValues: string[] = [];
+  for (const node of nodes) {
+    for (const attr of IDENTITY_ATTRIBUTES) {
+      const value = node?.getAttribute?.(attr);
+      if (typeof value === "string" && value) identityValues.push(value);
+    }
+  }
+  const structuralSelector = [
+    ROW,
+    TURN_SUMMARY,
+    GROUP,
+    BADGE,
+    '[data-testid="user-message"]',
+    '[data-testid="assistant-message"]',
+  ].join(", ");
+  const structuralNodes = new Set(Array.from(root?.querySelectorAll?.(structuralSelector) ?? []) as any[]);
+  const positionValues = (Array.from(root?.querySelectorAll?.("[data-index]") ?? []) as any[])
+    .map((node) => node?.getAttribute?.("data-index"))
+    .filter((value): value is string => typeof value === "string" && value.length > 0);
+  return {
+    identityNodeCount: nodes.length,
+    identityValues,
+    positionValues,
+    structuralNodeCount: structuralNodes.size,
+    scrollTop: finiteDomNumber(root?.scrollTop),
+    scrollHeight: finiteDomNumber(root?.scrollHeight),
+  };
+}
+
+function createRailProgressObserver(root: any): () => boolean {
+  const initial = railProgressSnapshot(root);
+  let maxIdentityNodeCount = initial.identityNodeCount;
+  let maxStructuralNodeCount = initial.structuralNodeCount;
+  let maxScrollHeight = initial.scrollHeight;
+  let lastScrollTop = initial.scrollTop;
+  const seenIdentityValues = new Set(initial.identityValues);
+  const seenPositionValues = new Set(initial.positionValues);
+  return () => {
+    const next = railProgressSnapshot(root);
+    let progressed = false;
+    if (next.identityNodeCount > maxIdentityNodeCount) {
+      maxIdentityNodeCount = next.identityNodeCount;
+      progressed = true;
+    }
+    for (const value of next.identityValues) {
+      if (seenIdentityValues.has(value)) continue;
+      seenIdentityValues.add(value);
+      progressed = true;
+    }
+    for (const value of next.positionValues) {
+      if (seenPositionValues.has(value)) continue;
+      seenPositionValues.add(value);
+      progressed = true;
+    }
+    if (next.structuralNodeCount > maxStructuralNodeCount) {
+      maxStructuralNodeCount = next.structuralNodeCount;
+      progressed = true;
+    }
+    if (next.scrollHeight > maxScrollHeight) {
+      maxScrollHeight = next.scrollHeight;
+      progressed = true;
+    }
+    if (next.scrollTop !== lastScrollTop) {
+      lastScrollTop = next.scrollTop;
+      progressed = true;
+    }
+    return progressed;
+  };
+}
+
+type OutlineRailTrace = {
+  now?: () => number;
+  startedAt?: number;
+  diag?: ClientRailDiag & {
+    result: ClientRailJumpResult;
+    rail_phase_ms: number;
+    total_ms: number;
+  };
+};
+
+function emitOutlineRailDiagnostic(input: {
+  rows: Row[];
+  ok: boolean;
+  rail: ClientRailDiag & {
+    result: ClientRailJumpResult;
+    final_result: ClientJumpFinalResult;
+    rail_phase_ms: number;
+    total_ms: number;
+  };
+  report?: (entry: ClientJumpDiagnostic) => void | Promise<unknown>;
+}): void {
+  try {
+    const entry = recordClientPerf({
+      op: "chatJump.outlineRail",
+      duration_ms: input.rail.total_ms,
+      ok: input.ok,
+      error_code: input.ok ? undefined : input.rail.result,
+      row_count: input.rows.length,
+      rail: input.rail,
+    });
+    const report = clientRailJumpDiagnosticReport(entry);
+    if (report && input.report) {
+      try {
+        void Promise.resolve(input.report(report)).catch(() => {});
+      } catch {}
+    }
+  } catch {}
+}
+
+async function tryOutlineRailJump(
+  row: Row,
+  rows: Row[],
+  root: any,
+  version: number,
+  options: NavigationOptions,
+  targetIdx: number,
+): Promise<"success" | "fallback" | "cancelled"> {
+  const targetSeq = options.targetSeq;
+  if (
+    typeof targetSeq !== "number" ||
+    !Number.isSafeInteger(targetSeq) ||
+    targetSeq < 0
+  ) return "fallback";
+  const now = options.now ?? Date.now;
+  const startedAt = now();
+  if (options.outlineRailTrace) {
+    options.outlineRailTrace.now = now;
+    options.outlineRailTrace.startedAt = startedAt;
+  }
+  const elapsedSince = (since: number): number => Math.max(0, now() - since);
+  const railDiag: ClientRailDiag = {
+    target_seq: targetSeq,
+    tick_count: 0,
+    tick_found: false,
+    mount_detected: false,
+    mount_timed_out: false,
+    mount_timeout_ms: OUTLINE_RAIL_MOUNT_TIMEOUT_MS,
+    idle_timeout_ms: OUTLINE_RAIL_IDLE_FALLBACK_MS,
+    progress_events: 0,
+    arrival_detected: false,
+    arrival_timed_out: false,
+    arrival_timeout_ms: OUTLINE_RAIL_MOUNT_TIMEOUT_MS,
+  };
+  const finish = (
+    result: ClientRailJumpResult,
+    outcome: "success" | "fallback" | "cancelled",
+  ): "success" | "fallback" | "cancelled" => {
+    const railPhaseMs = elapsedSince(startedAt);
+    if (options.outlineRailTrace) {
+      options.outlineRailTrace.diag = {
+        ...railDiag,
+        result,
+        rail_phase_ms: railPhaseMs,
+        total_ms: railPhaseMs,
+      };
+    }
+    return outcome;
+  };
+
+  const rail = scopedOutlineRail(root);
+  if (!rail) return finish("rail-no-rail-fallback", "fallback");
+  const ticks = outlineRailTicks(rail);
+  railDiag.tick_count = ticks.length;
+  const tick = pickOutlineTick(ticks, targetSeq);
+  railDiag.tick_found = Boolean(tick);
+  if (!tick) return finish("rail-no-tick-fallback", "fallback");
+  railDiag.tick_seq = tick.seq;
+  const exactPromptTick = row.kind === "user" && tick.seq === targetSeq;
+  const tickActiveInitially = exactPromptTick && outlineTickNodeIsActive(tick.node);
+  const useActiveTickArrival = exactPromptTick && !tickActiveInitially;
+  railDiag.target_exact_tick = exactPromptTick;
+  if (exactPromptTick) railDiag.tick_active_initially = tickActiveInitially;
+  railDiag.arrival_mode = useActiveTickArrival ? "active-tick" : "row-mount";
+  const doc = options.document ?? (globalThis as unknown as { document?: any }).document;
+  const deadline = startedAt + OUTLINE_RAIL_MOUNT_TIMEOUT_MS;
+  const wait = options.afterLoad ?? (() => waitForMutationOrFrame(doc, root));
+  railDiag.click_at_ms = elapsedSince(startedAt);
+  const observeRailProgress = createRailProgressObserver(root);
+  try { tick.node.click(); } catch { return finish("rail-click-error-fallback", "fallback"); }
+  let lastProgressAt = now();
+  let activeTickSettled = false;
+  for (;;) {
+    if (version !== navigationVersion) return finish("rail-cancelled", "cancelled");
+
+    const targetMounted = railTargetMounted(root, rows, row, targetIdx);
+    if (useActiveTickArrival && !targetMounted && !activeTickSettled) {
+      if (outlineRailTickIsActive(rail, targetSeq)) {
+        const detectedAtMs = elapsedSince(startedAt);
+        lastProgressAt = now();
+        railDiag.progress_events = (railDiag.progress_events ?? 0) + 1;
+        const settleStartedAt = now();
+        const settle = options.afterLoad ?? (() => waitForAnimationFrames(doc, 3, Math.min(150, deadline - now())));
+        if (!(await navigationDelay(settle, options.cancellation))) {
+          railDiag.settle_ms = elapsedSince(settleStartedAt);
+          return finish("rail-cancelled", "cancelled");
+        }
+        railDiag.settle_ms = elapsedSince(settleStartedAt);
+        if (version !== navigationVersion) return finish("rail-cancelled", "cancelled");
+        if (now() >= deadline) {
+          railDiag.arrival_timed_out = true;
+          railDiag.arrival_timeout_at_ms = elapsedSince(startedAt);
+          return finish("rail-timeout-fallback", "fallback");
+        }
+        if (!outlineRailTickIsActive(rail, targetSeq)) continue;
+        activeTickSettled = true;
+        railDiag.active_tick_observed = true;
+        railDiag.active_tick_observed_at_ms = detectedAtMs;
+      }
+    } else if (targetMounted) {
+      const detectedAtMs = elapsedSince(startedAt);
+      railDiag.mount_detected = true;
+      railDiag.mount_detected_at_ms = detectedAtMs;
+      railDiag.arrival_detected = true;
+      railDiag.arrival_detected_at_ms = detectedAtMs;
+      const settleStartedAt = now();
+      const settle = options.afterLoad ?? (() => waitForAnimationFrames(doc, 3, Math.min(150, deadline - now())));
+      if (!(await navigationDelay(settle, options.cancellation))) {
+        railDiag.settle_ms = elapsedSince(settleStartedAt);
+        return finish("rail-cancelled", "cancelled");
+      }
+      railDiag.settle_ms = elapsedSince(settleStartedAt);
+      if (version !== navigationVersion) return finish("rail-cancelled", "cancelled");
+      if (now() >= deadline) {
+        const timeoutAtMs = elapsedSince(startedAt);
+        railDiag.mount_timed_out = true;
+        railDiag.mount_timeout_at_ms = timeoutAtMs;
+        railDiag.arrival_timed_out = true;
+        railDiag.arrival_timeout_at_ms = timeoutAtMs;
+        return finish("rail-timeout-fallback", "fallback");
+      }
+      const navigateStartedAt = now();
+      const navigated = await navigateLoaded(row, rows, root, version, options);
+      railDiag.navigate_ms = elapsedSince(navigateStartedAt);
+      return navigated
+        ? finish("rail-success", "success")
+        : finish("rail-navigate-fallback", "fallback");
+    }
+
+    if (now() >= deadline) {
+      const timeoutAtMs = elapsedSince(startedAt);
+      if (!useActiveTickArrival) {
+        railDiag.mount_timed_out = true;
+        railDiag.mount_timeout_at_ms = timeoutAtMs;
+      }
+      railDiag.arrival_timed_out = true;
+      railDiag.arrival_timeout_at_ms = timeoutAtMs;
+      return finish("rail-timeout-fallback", "fallback");
+    }
+    if (observeRailProgress()) {
+      lastProgressAt = now();
+      railDiag.progress_events = (railDiag.progress_events ?? 0) + 1;
+    }
+    if (elapsedSince(lastProgressAt) >= OUTLINE_RAIL_IDLE_FALLBACK_MS) {
+      railDiag.idle_fallback = true;
+      railDiag.idle_fallback_at_ms = elapsedSince(startedAt);
+      return finish("rail-idle-fallback", "fallback");
+    }
+    if (!(await navigationDelay(wait, options.cancellation))) return finish("rail-cancelled", "cancelled");
+  }
+}
+
+const CHAT_NAVIGATION_TIMEOUT_MS = 30000;
+const CHAT_NAVIGATION_CANCEL_KEYS = new Set(["PageUp", "PageDown", "ArrowUp", "ArrowDown", "Home", "End", " "]);
+
 let navigationVersion = 0;
 
+type NavigationCancellation = {
+  cancelled: boolean;
+  promise: Promise<void>;
+  cancel: () => void;
+};
+
+function createNavigationCancellation(): NavigationCancellation {
+  let resolveCancel!: () => void;
+  const promise = new Promise<void>((resolve) => { resolveCancel = resolve; });
+  const cancellation: NavigationCancellation = {
+    cancelled: false,
+    promise,
+    cancel: () => {
+      if (cancellation.cancelled) return;
+      cancellation.cancelled = true;
+      resolveCancel();
+    },
+  };
+  return cancellation;
+}
+
+let activeNavigationCancellation: NavigationCancellation | null = null;
+
+async function navigationDelay(
+  wait: () => Promise<void>,
+  cancellation?: NavigationCancellation,
+): Promise<boolean> {
+  if (cancellation?.cancelled) return false;
+  if (!cancellation) {
+    await wait();
+    return true;
+  }
+  return await Promise.race([
+    wait().then(() => true),
+    cancellation.promise.then(() => false),
+  ]);
+}
+
 export function cancelChatNavigation(): void {
+  activeNavigationCancellation?.cancel();
   navigationVersion++;
   clearChatHighlight();
 }
+
+export type ChatNavigationFailure = {
+  kind: "unknown" | "unavailable" | "not_in_history" | "cutoff" | "timeout";
+  cutoff?: string;
+  deepSeek: boolean;
+  paginationObserved: boolean;
+};
 
 type NavigationOptions = {
   visibleOnly?: boolean;
@@ -885,14 +1342,20 @@ type NavigationOptions = {
   afterLoad?: () => Promise<void>;
   now?: () => number;
   onStart?: () => void;
-  onNotFound?: () => void;
+  onDeepSeekStart?: () => void;
+  onNotFound?: (failure: ChatNavigationFailure) => void;
+  reportSeekDiagnostic?: (entry: ClientJumpDiagnostic) => void | Promise<unknown>;
   getHistory?: () => Promise<TimelineHistory>;
   historyTimeoutMs?: number;
   noProgressTimeoutMs?: number;
+  deepJumpTimeLimitMs?: number;
   timeoutMs?: number;
   turnExpanded?: boolean;
   accentColor?: string;
   isDark?: boolean;
+  cancellation?: NavigationCancellation;
+  targetSeq?: number;
+  outlineRailTrace?: OutlineRailTrace;
 };
 
 function chatScroller(root: any): any {
@@ -903,6 +1366,13 @@ function chatScroller(root: any): any {
 function emitScroll(scrollable: any, doc: any, type: "scroll" | "wheel", deltaY = -1): void {
   const Constructor = doc?.defaultView?.[type === "wheel" ? "WheelEvent" : "Event"];
   if (Constructor) scrollable.dispatchEvent?.(new Constructor(type, { bubbles: true, deltaY }));
+}
+
+function writeScrollPosition(scrollable: any, doc: any, top: number, deltaY: number): void {
+  emitScroll(scrollable, doc, "wheel", deltaY);
+  if (typeof scrollable.scrollTo === "function") scrollable.scrollTo({ top, behavior: "instant" });
+  else scrollable.scrollTop = top;
+  emitScroll(scrollable, doc, "scroll", deltaY);
 }
 
 type SearchBounds = {
@@ -916,81 +1386,114 @@ type SearchBounds = {
   // mixed old/new text). Force upward sweep for a few calls so a spurious
   // freshly-mounted text match cannot flip direction downward.
   forceUpCalls?: number;
+  olderEdgeReached?: boolean;
 };
 
 type SeekOutcome = "moved" | "needOlder" | "atNewerEdge" | "unknown";
 
-function mountedRowIndices(root: any, rows: Row[]): { indices: number[]; virtual: any[] } {
-  const virtual = Array.from(root.querySelectorAll("[data-history-row-id][data-index]")) as any[];
-  const nodes = virtual.length ? virtual : (Array.from(root.querySelectorAll(ROW)) as any[]);
-  const collected = new Set<number>();
+const HOST_HISTORY_START_THRESHOLD_PX = 96;
 
+type MountedRowScan = {
+  indices: number[];
+  virtual: any[];
+};
+
+// Identify the outline rows a single mounted node anchors to. Identity attributes
+// (own, then tool-ish descendants) outrank text; a strong (>8 char) unique-longest
+// text needle is the fallback. Returns every distinct id-matched row plus the
+// unique text-matched row so callers can judge ambiguity themselves.
+function scanMountedRowNode(node: any, rows: Row[]): { idRows: number[]; textRow: number | null } {
+  const idRows: number[] = [];
   const collectUniqueIdMatch = (value: string): boolean => {
-    const idMatches: number[] = [];
+    let hit = -1;
+    let count = 0;
     for (let i = 0; i < rows.length; i++) {
       if (rowIdentityIds(rows[i]).some((id) => identityMatches(value, id))) {
-        idMatches.push(i);
-        if (idMatches.length > 1) return false;
+        hit = i;
+        count++;
+        if (count > 1) return false;
       }
     }
-    if (idMatches.length === 1) {
-      collected.add(idMatches[0]);
+    if (count === 1) {
+      if (!idRows.includes(hit)) idRows.push(hit);
       return true;
     }
     return false;
   };
 
+  const ownValues = IDENTITY_ATTRIBUTES.map((attr) => node.getAttribute(attr)).filter(Boolean) as string[];
+  let matchedById = false;
+  for (const value of ownValues) {
+    if (collectUniqueIdMatch(value)) matchedById = true;
+  }
+  if (!matchedById && typeof node.querySelectorAll === "function") {
+    const descAttrs = ["data-tool-call-id", "data-call-id", "data-item-id"];
+    for (const desc of Array.from(node.querySelectorAll(descAttrs.map((a) => `[${a}]`).join(", "))) as any[]) {
+      for (const attr of descAttrs) {
+        const val = desc.getAttribute?.(attr);
+        if (val && collectUniqueIdMatch(val)) matchedById = true;
+      }
+    }
+  }
+  if (matchedById) return { idRows, textRow: null };
+  if (domNodeIsToolCall(node) || domNodeIsThought(node)) return { idRows, textRow: null };
+  // Never treat Paseo's 40-item virtualizer `data-index` as an index into Outline `rows`.
+  const raw = node.textContent ?? "";
+  let longest = 0;
+  let matched: number[] = [];
+  rows.forEach((candidate, candidateIndex) => {
+    if (candidate.kind === "tool" || paseoSystemMessageId(candidate)) return;
+    const needles = textNeedles(messageHints(candidate), MESSAGE_TEXT_NEEDLE_MAX_LEN);
+    const needle = needles.filter((value) => matchesNeedle(raw, value)).sort((x, y) => y.length - x.length)[0];
+    // Short (<=8 char) needles like "수정 결과" false-match unrelated chats and
+    // poison seek direction (older target misread as newer). Only long needles
+    // may establish the mounted window; ID matches above are unaffected.
+    if (needle && needle.length > 8) {
+      if (needle.length > longest) {
+        longest = needle.length;
+        matched = [candidateIndex];
+      } else if (needle.length === longest) {
+        matched.push(candidateIndex);
+      }
+    }
+  });
+  return { idRows, textRow: matched.length === 1 ? matched[0] : null };
+}
+
+function mountedRowIndices(root: any, rows: Row[]): MountedRowScan {
+  const virtual = Array.from(root.querySelectorAll("[data-history-row-id][data-index]")) as any[];
+  const nodes = virtual.length ? virtual : (Array.from(root.querySelectorAll(ROW)) as any[]);
+  const collected = new Set<number>();
+
+  const collectStandaloneIdMatch = (value: string): void => {
+    let hit = -1;
+    let count = 0;
+    for (let i = 0; i < rows.length; i++) {
+      if (rowIdentityIds(rows[i]).some((id) => identityMatches(value, id))) {
+        hit = i;
+        count++;
+        if (count > 1) return;
+      }
+    }
+    if (count === 1) collected.add(hit);
+  };
+
   for (const node of nodes) {
-    const ownValues = IDENTITY_ATTRIBUTES.map((attr) => node.getAttribute(attr)).filter(Boolean) as string[];
-    let matchedById = false;
-    for (const value of ownValues) {
-      if (collectUniqueIdMatch(value)) matchedById = true;
-    }
-    if (!matchedById && typeof node.querySelectorAll === "function") {
-      const descAttrs = ["data-tool-call-id", "data-call-id", "data-item-id"];
-      for (const desc of Array.from(node.querySelectorAll(descAttrs.map((a) => `[${a}]`).join(", "))) as any[]) {
-        for (const attr of descAttrs) {
-          const val = desc.getAttribute?.(attr);
-          if (val && collectUniqueIdMatch(val)) matchedById = true;
-        }
-      }
-    }
-    if (matchedById) continue;
-    if (domNodeIsToolCall(node) || domNodeIsThought(node)) continue;
-    // Never treat Paseo's 40-item virtualizer `data-index` as an index into Outline `rows`.
-    const raw = node.textContent ?? "";
-    let longest = 0;
-    let matched: number[] = [];
-    rows.forEach((candidate, candidateIndex) => {
-      if (candidate.kind === "tool" || paseoSystemMessageId(candidate)) return;
-      const needles = textNeedles(messageHints(candidate), MESSAGE_TEXT_NEEDLE_MAX_LEN);
-      const needle = needles.filter((value) => matchesNeedle(raw, value)).sort((x, y) => y.length - x.length)[0];
-      // Short (<=8 char) needles like "수정 결과" false-match unrelated chats and
-      // poison seek direction (older target misread as newer). Only long needles
-      // may establish the mounted window; ID matches above are unaffected.
-      if (needle && needle.length > 8) {
-        if (needle.length > longest) {
-          longest = needle.length;
-          matched = [candidateIndex];
-        } else if (needle.length === longest) {
-          matched.push(candidateIndex);
-        }
-      }
-    });
-    if (matched.length === 1) {
-      collected.add(matched[0]);
-    }
+    const scan = scanMountedRowNode(node, rows);
+    for (const rowIdx of scan.idRows) collected.add(rowIdx);
+    if (scan.textRow !== null) collected.add(scan.textRow);
   }
 
   if (virtual.length === 0 && typeof root.querySelectorAll === "function") {
     for (const toolNode of Array.from(root.querySelectorAll("[data-tool-call-id]")) as any[]) {
       const val = toolNode.getAttribute?.("data-tool-call-id");
-      if (val) collectUniqueIdMatch(val);
+      if (val) collectStandaloneIdMatch(val);
     }
   }
 
   return { indices: [...collected], virtual };
 }
+
 
 function scrollPositionMetrics(scrollable: any, doc: any): {
   extent: number;
@@ -1010,20 +1513,16 @@ function scrollPositionMetrics(scrollable: any, doc: any): {
   return { extent, position, negative, inverted };
 }
 
-function computeScrollEdges(
-  root: any,
-  scrollable: any,
-  doc: any,
-  virtual: any[],
-): { atOlderEdge: boolean; atNewerEdge: boolean } {
-  const { extent, position } = scrollPositionMetrics(scrollable, doc);
-  const virtualAtTop =
-    virtual.length === 0 || virtual.some((node) => node.getAttribute?.("data-index") === "0");
-  const spinnerActive = Boolean(root?.querySelector?.('[data-testid="load-older-history-spinner"]'));
-  return {
-    atOlderEdge: !spinnerActive && virtualAtTop && position <= 2,
-    atNewerEdge: extent <= 0 || position >= extent - 2,
-  };
+// Monotonic travel coordinate for commanded movement. Unlike the normalized
+// edge distance, this excludes scrollExtent so streaming growth cannot create
+// phantom movement in negative/inverted scrollers. Larger means newer; smaller
+// means older. The inverted-transform axis is the one host layout whose raw
+// coordinate runs the other way.
+function scrollTravelCoordinate(scrollable: any, doc: any): number | null {
+  const top = scrollable?.scrollTop;
+  if (typeof top !== "number") return null;
+  const { inverted } = scrollPositionMetrics(scrollable, doc);
+  return inverted ? -top : top;
 }
 
 function seekMountedWindow(
@@ -1036,7 +1535,7 @@ function seekMountedWindow(
   const targetIndex = rowPositionIndex(rows, target);
   if (targetIndex < 0) return "needOlder";
   const targetOrder = rowOrder(rows, targetIndex);
-  const { indices: mounted, virtual } = mountedRowIndices(root, rows);
+  const { indices: mounted } = mountedRowIndices(root, rows);
   const scrollable = chatScroller(root);
   const { extent, position, negative, inverted } = scrollPositionMetrics(scrollable, doc);
   if (!(extent > 0)) return targetIndex < rows.length / 2 ? "needOlder" : "unknown";
@@ -1101,10 +1600,8 @@ function seekMountedWindow(
     older = bounds.sweepDirection !== "down";
   }
 
-  if (older && position <= 1) {
-    if (virtual.length > 0 && !virtual.some((node) => node.getAttribute("data-index") === "0")) {
-      return "moved";
-    }
+  if (older && position <= HOST_HISTORY_START_THRESHOLD_PX) {
+    bounds.olderEdgeReached = true;
     if (!bounds.triedUpEdge) {
       bounds.triedUpEdge = true;
     }
@@ -1120,10 +1617,7 @@ function seekMountedWindow(
         ? extent
         : Math.min(extent, position + step);
     const top = negative ? next - extent : inverted ? extent - next : next;
-    emitScroll(scrollable, doc, "wheel", older ? -1 : 1);
-    if (typeof scrollable.scrollTo === "function") scrollable.scrollTo({ top, behavior: "instant" });
-    else scrollable.scrollTop = top;
-    emitScroll(scrollable, doc, "scroll", older ? -1 : 1);
+    writeScrollPosition(scrollable, doc, top, older ? -1 : 1);
     return "moved";
   }
   const minMountedOrder = Math.min(...mountedOrders);
@@ -1147,9 +1641,7 @@ function seekMountedWindow(
         ? (bounds.low + bounds.high) / 2
         : Math.max(0, Math.min(extent, position + (older ? -step : step)));
   const top = negative ? next - extent : inverted ? extent - next : next;
-  if (typeof scrollable.scrollTo === "function") scrollable.scrollTo({ top, behavior: "instant" });
-  else scrollable.scrollTop = top;
-  emitScroll(scrollable, doc, "scroll", older ? -1 : 1);
+  writeScrollPosition(scrollable, doc, top, older ? -1 : 1);
   return "moved";
 }
 
@@ -1170,13 +1662,9 @@ function loadOlder(root: any, doc: any): void {
   // Paseo latches pagination at the edge. Leave its 96px threshold before re-entering.
   scroll(top + Math.min(extent, 192));
   emit("wheel");
-  const edge = root.querySelector('[data-testid="older-history-slot"]') ?? root.querySelector(ROW);
-  edge?.scrollIntoView?.({ behavior: "instant", block: "start" });
-  if (!root.querySelector('[data-testid="older-history-slot"]')) {
-    scroll(top);
-  } else {
-    emit("scroll");
-  }
+  const slot = root.querySelector('[data-testid="older-history-slot"]');
+  slot?.scrollIntoView?.({ behavior: "instant", block: "start" });
+  scroll(top);
   // Upward wheel intent also rearms a latched/dormant paginator already at scrollTop=0.
   emit("wheel");
 }
@@ -1186,29 +1674,86 @@ export async function scrollToMessageInChat(
   rows: Row[],
   options: NavigationOptions = {},
 ): Promise<boolean> {
+  activeNavigationCancellation?.cancel();
+  const cancellation = createNavigationCancellation();
+  activeNavigationCancellation = cancellation;
   const version = ++navigationVersion;
   let found = false;
   const restoreRef: { fn?: () => void } = {};
+  const failure: ChatNavigationFailure = {
+    kind: "unknown",
+    deepSeek: false,
+    paginationObserved: false,
+  };
+  let navigationPromise: Promise<boolean> | undefined;
+  const outlineRailTrace: OutlineRailTrace = {};
   try {
     options.onStart?.();
-    found = await withTimeout(navigate(row, rows, version, options, restoreRef), options.timeoutMs ?? 60000);
+    navigationPromise = navigate(row, rows, version, { ...options, cancellation, outlineRailTrace }, restoreRef, failure);
+    found = await withTimeout(
+      navigationPromise,
+      options.timeoutMs ?? CHAT_NAVIGATION_TIMEOUT_MS,
+    );
     return found;
-  } catch {
+  } catch (error) {
+    if (error instanceof ChatNavigationTimeoutError && failure.kind === "unknown") {
+      failure.kind = "timeout";
+    }
     return false;
   } finally {
+    const finalResult: ClientJumpFinalResult = found
+      ? "jump-success"
+      : cancellation.cancelled
+        ? "jump-cancelled"
+        : "jump-failure";
+    cancellation.cancel();
+    // Do not consider timeout/cancellation complete until the underlying
+    // navigation has observed the cancellation and run its listener cleanup.
+    // The cancellation races below make this settlement bounded even when the
+    // host-supplied load/expand callback never resolves.
+    if (navigationPromise) {
+      try { await navigationPromise; } catch { /* The outer race already owns error reporting. */ }
+    }
+    const railDiag = outlineRailTrace.diag;
+    if (
+      railDiag &&
+      outlineRailTrace.now &&
+      typeof outlineRailTrace.startedAt === "number"
+    ) {
+      try {
+        const totalMs = Math.max(0, outlineRailTrace.now() - outlineRailTrace.startedAt);
+        const fallbackMs = railDiag.result.endsWith("-fallback")
+          ? Math.max(0, totalMs - railDiag.rail_phase_ms)
+          : undefined;
+        emitOutlineRailDiagnostic({
+          rows,
+          ok: finalResult === "jump-success",
+          rail: {
+            ...railDiag,
+            ...(fallbackMs !== undefined ? { fallback_ms: fallbackMs } : {}),
+            final_result: finalResult,
+            total_ms: totalMs,
+          },
+          report: options.reportSeekDiagnostic,
+        });
+      } catch {}
+    }
+    if (activeNavigationCancellation === cancellation) activeNavigationCancellation = null;
     if (!found && version === navigationVersion) {
       restoreRef.fn?.();
       navigationVersion++;
-      options.onNotFound?.();
+      options.onNotFound?.({ ...failure });
     }
   }
 }
+
+class ChatNavigationTimeoutError extends Error {}
 
 async function withTimeout<T>(promise: Promise<T>, milliseconds: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([promise, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("Chat navigation timed out")), milliseconds);
+      timer = setTimeout(() => reject(new ChatNavigationTimeoutError("Chat navigation timed out")), milliseconds);
     })]);
   } finally {
     clearTimeout(timer);
@@ -1221,9 +1766,13 @@ async function navigate(
   version: number,
   options: NavigationOptions,
   restoreRef?: { fn?: () => void },
+  failure?: ChatNavigationFailure,
 ): Promise<boolean> {
   const doc = options.document ?? (globalThis as unknown as { document?: any }).document;
-  if (!doc || typeof doc.querySelectorAll !== "function") return false;
+  if (!doc || typeof doc.querySelectorAll !== "function") {
+    if (failure) failure.kind = "unavailable";
+    return false;
+  }
   if (options.openAgent) {
     options.openAgent.open();
     for (;;) {
@@ -1231,155 +1780,575 @@ async function navigate(
       const tab = focusedSessionTab(doc);
       if (tab?.kind === "agent" && tab.agentId === options.openAgent.agentId &&
         (Array.from(doc?.querySelectorAll?.('[data-testid="agent-chat-scroll"]') ?? []) as any[]).some(visible)) break;
-      await (options.afterLoad ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 100))))();
+      if (!(await navigationDelay(
+        options.afterLoad ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 100))),
+        options.cancellation,
+      ))) return false;
     }
   }
   const root = pickChatRoot(doc, rows.length > 0 ? rows : [row], row, options.visibleOnly);
-  if (!root) return false;
-  const initialScroller = chatScroller(root);
-  const initialScrollTop =
-    typeof initialScroller?.scrollTop === "number" ? initialScroller.scrollTop : undefined;
-  const restoreInitialScroll = () => {
-    if (
-      version === navigationVersion &&
-      initialScrollTop !== undefined &&
-      (rows.length > 0 || initialScrollTop >= 0)
-    ) {
-      const currentScroller = chatScroller(root);
-      if (
-        typeof currentScroller?.scrollTop === "number" &&
-        currentScroller.scrollTop !== initialScrollTop
-      ) {
-        if (typeof currentScroller.scrollTo === "function") {
-          currentScroller.scrollTo({ top: initialScrollTop, behavior: "instant" });
-        } else {
-          currentScroller.scrollTop = initialScrollTop;
-        }
-      }
-    }
+  if (!root || !visible(root)) {
+    if (failure) failure.kind = "unavailable";
+    return false;
+  }
+  const cancelForUserIntent = (event: any): void => {
+    if (event?.isTrusted === true && version === navigationVersion) cancelChatNavigation();
   };
-  if (restoreRef) restoreRef.fn = restoreInitialScroll;
-
-  const targetIdx = rowPositionIndex(rows, row);
-  const targetOrder = targetIdx >= 0 ? rowOrder(rows, targetIdx) : -1;
-  if (findIdentity(root, row)) {
-    if (await navigateLoaded(row, rows, root, version, options)) return true;
-  } else if (paseoSystemMessageId(row)) {
-    if (await navigateLoaded(row, rows, root, version, options)) return true;
-  } else {
-    const { indices: mounted, virtual } = mountedRowIndices(root, rows);
-    const edges = computeScrollEdges(root, initialScroller, doc, virtual);
-    if (findRowMessageNode(root, rows, targetIdx, row, mounted, edges)) {
-      const mountedOrders = mounted.map((idx) => rowOrder(rows, idx));
-      const windowCoversTarget =
-        mountedOrders.length === 0 ||
-        targetIdx < 0 ||
-        (targetOrder >= Math.min(...mountedOrders) - 3 &&
-          targetOrder <= Math.max(...mountedOrders) + 3) ||
-        (edges.atOlderEdge && targetOrder < Math.min(...mountedOrders)) ||
-        (edges.atNewerEdge && targetOrder > Math.max(...mountedOrders));
-      if (windowCoversTarget && (await navigateLoaded(row, rows, root, version, options))) return true;
-    }
-  }
-  const history = options.getHistory
-    ? await withTimeout(options.getHistory(), options.historyTimeoutMs ?? 3000) : undefined;
-  if (version !== navigationVersion) return false;
-  if (history?.complete && !historyContainsRow(history, row)) return false;
-  const now = options.now ?? Date.now;
-  const deadline = now() + 60000;
-  const wait = options.afterLoad ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
-  let lastAttempt = -Infinity;
-  const bounds: SearchBounds = {};
-  const signature = () => JSON.stringify((Array.from(root.querySelectorAll(ROW)) as any[]).map((node) =>
-    [node.getAttribute("data-history-row-id"), node.getAttribute("data-message-id"), node.getAttribute("data-index")]));
-  let previousSignature = signature(), lastProgress = now();
-  let lastRowCount = Array.from(root.querySelectorAll(ROW)).length;
-  let lastScrollHeight = 0;
-  try {
-    lastScrollHeight = chatScroller(root)?.scrollHeight ?? 0;
-  } catch {
-    lastScrollHeight = 0;
-  }
-  const noProgressCutoff = history?.complete
-    ? 4000
-    : (options.getHistory === undefined && targetIdx >= 0) || options.noProgressTimeoutMs !== undefined
-      ? (options.noProgressTimeoutMs ?? 2500)
-      : null;
-  // Older-history pagination is slow (relay + virtualizer settle take seconds per
-  // page). Only extend the cutoff while pagination is visibly in flight: spinner
-  // mounted, row count growing, or scroll extent growing. A bare repeated
-  // "needOlder" with a frozen DOM is a stall, not progress.
-  const paginationCutoff = noProgressCutoff === null ? null : Math.max(noProgressCutoff, 15000);
-  let lastOutcome: SeekOutcome | null = null;
-  let pagingInFlight = false;
-  let lastMovedTop: number | null = null;
-  let movedStreakDir = 0;
-  let movedStreakCount = 0;
-  while (version === navigationVersion) {
-    if (await navigateLoaded(row, rows, root, version, options)) return true;
-    if (version !== navigationVersion) return false;
-    if (now() >= deadline) break;
-    const currentSignature = signature();
-    if (currentSignature !== previousSignature) { previousSignature = currentSignature; lastProgress = now(); }
-    const rowCount = Array.from(root.querySelectorAll(ROW)).length;
-    if (rowCount !== lastRowCount) { lastRowCount = rowCount; lastProgress = now(); pagingInFlight = true; }
-    let scrollHeight = lastScrollHeight;
-    try {
-      scrollHeight = chatScroller(root)?.scrollHeight ?? lastScrollHeight;
-    } catch {
-      scrollHeight = lastScrollHeight;
-    }
-    if (scrollHeight !== lastScrollHeight) { lastScrollHeight = scrollHeight; lastProgress = now(); pagingInFlight = true; }
-    if (lastOutcome === "moved") {
-      // Virtualized chats reuse row nodes: signature/row count can stay frozen
-      // while seek visibly advances. Steady movement in one direction refreshes
-      // the short no-progress clock a few times; beyond that a frozen signature
-      // means the seek is lost. Never escalate to the 15s pagination cutoff.
-      let top: number | null = null;
-      try {
-        const t = chatScroller(root)?.scrollTop;
-        top = typeof t === "number" ? t : null;
-      } catch {
-        top = null;
-      }
-      if (top === null) {
-        lastProgress = now();
-      } else if (lastMovedTop === null || Math.abs(top - lastMovedTop) >= 2) {
-        const dir = lastMovedTop === null ? 0 : Math.sign(top - lastMovedTop);
-        if (dir !== 0 && dir !== movedStreakDir) {
-          movedStreakDir = dir;
-          movedStreakCount = 0;
-        }
-        if (movedStreakCount < 3) {
-          movedStreakCount++;
-          lastProgress = now();
-        }
-        lastMovedTop = top;
-      }
-    }
-    if (root.querySelector('[data-testid="load-older-history-spinner"]')) pagingInFlight = true;
-    else if (lastOutcome !== "needOlder" && lastOutcome !== "moved") pagingInFlight = false;
-    const cutoff = pagingInFlight ? paginationCutoff : noProgressCutoff;
+  const cancelForKeyIntent = (event: any): void => {
+    if (!CHAT_NAVIGATION_CANCEL_KEYS.has(event?.key)) return;
+    const target = event?.target;
+    const tagName = typeof target?.tagName === "string" ? target.tagName.toUpperCase() : "";
     if (
-      cutoff !== null &&
-      now() - lastProgress >= cutoff &&
-      !root.querySelector('[data-testid="load-older-history-spinner"]')
-    ) break;
-    lastOutcome = null;
-    if (!root.querySelector('[data-testid="load-older-history-spinner"]') && now() - lastAttempt >= 100) {
-      const outcome = seekMountedWindow(root, doc, rows, row, bounds);
-      lastOutcome = outcome;
-      if (outcome === "moved" || outcome === "atNewerEdge") {
-        lastAttempt = now();
-      } else if (outcome === "needOlder" && now() - lastAttempt >= 250) {
-        loadOlder(root, doc);
-        lastAttempt = now();
+      target?.isContentEditable === true ||
+      tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT" ||
+      (typeof target?.closest === "function" && target.closest("input, textarea, select, [contenteditable]"))
+    ) return;
+    cancelForUserIntent(event);
+  };
+  const removals: Array<() => void> = [];
+  if (typeof root.addEventListener === "function") {
+    for (const type of ["wheel", "touchstart", "pointerdown"]) {
+      root.addEventListener(type, cancelForUserIntent, { passive: true });
+      removals.push(() => root.removeEventListener(type, cancelForUserIntent));
+    }
+  }
+  if (typeof doc.addEventListener === "function") {
+    doc.addEventListener("keydown", cancelForKeyIntent);
+    removals.push(() => doc.removeEventListener("keydown", cancelForKeyIntent));
+  }
+  try {
+    const initialScroller = chatScroller(root);
+    const initialScrollTop =
+      typeof initialScroller?.scrollTop === "number" ? initialScroller.scrollTop : undefined;
+    const restoreInitialScroll = () => {
+      if (
+        version === navigationVersion &&
+        initialScrollTop !== undefined &&
+        (rows.length > 0 || initialScrollTop >= 0)
+      ) {
+        const currentScroller = chatScroller(root);
+        if (
+          typeof currentScroller?.scrollTop === "number" &&
+          currentScroller.scrollTop !== initialScrollTop
+        ) {
+          const deltaY = initialScrollTop < currentScroller.scrollTop ? -1 : 1;
+          emitScroll(currentScroller, doc, "wheel", deltaY);
+          if (typeof currentScroller.scrollTo === "function") {
+            currentScroller.scrollTo({ top: initialScrollTop, behavior: "instant" });
+          } else {
+            currentScroller.scrollTop = initialScrollTop;
+          }
+          emitScroll(currentScroller, doc, "scroll", deltaY);
+        }
+      }
+    };
+    // Gap progress is tracked from the first known-order measurement: if the
+    // seek ever closes the target gap below its initial value, a failure leaves
+    // the scroll where the seek left it (the user is closer to the target than
+    // when they clicked). With zero measurable progress the initial position is
+    // restored exactly as before.
+    const seekGap = { initial: null as number | null, best: Infinity };
+    const restoreUnlessProgress = () => {
+      const madeProgress = seekGap.initial !== null && seekGap.best < seekGap.initial;
+      if (!madeProgress) restoreInitialScroll();
+    };
+    if (restoreRef) restoreRef.fn = restoreUnlessProgress;
+
+    const targetIdx = rowPositionIndex(rows, row);
+    const targetOrder = targetIdx >= 0 ? rowOrder(rows, targetIdx) : -1;
+    if (findIdentity(root, row)) {
+      if (await navigateLoaded(row, rows, root, version, options)) return true;
+    } else if (paseoSystemMessageId(row)) {
+      if (await navigateLoaded(row, rows, root, version, options)) return true;
+    } else {
+      const { indices: mounted } = mountedRowIndices(root, rows);
+      if (
+        findRowMessageNode(root, rows, targetIdx, row, mounted) &&
+        (await navigateLoaded(row, rows, root, version, options))
+      ) {
+        return true;
       }
     }
-    await wait();
+    const railOutcome = await tryOutlineRailJump(row, rows, root, version, options, targetIdx);
+    if (railOutcome === "success") return true;
+    if (railOutcome === "cancelled") return false;
+    const history = options.getHistory
+      ? await withTimeout(options.getHistory(), options.historyTimeoutMs ?? 3000) : undefined;
+    if (version !== navigationVersion) return false;
+    if (history?.complete && !historyContainsRow(history, row)) {
+      if (failure) failure.kind = "not_in_history";
+      return false;
+    }
+    const now = options.now ?? Date.now;
+    const deadline = now() + CHAT_NAVIGATION_TIMEOUT_MS;
+    const wait = options.afterLoad ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
+    let lastAttempt = -Infinity;
+    const bounds: SearchBounds = {};
+    const signature = () => JSON.stringify((Array.from(root.querySelectorAll(ROW)) as any[]).map((node) =>
+      [node.getAttribute("data-history-row-id"), node.getAttribute("data-message-id"), node.getAttribute("data-index")]));
+    // Classify structural mutations by where the stable row-key sequence changed.
+    // Pure tail growth is streaming noise even when it increases row count or
+    // scrollHeight; only evidence of older rows entering at the leading edge is
+    // pagination progress. Virtualized windows can drop rows at the opposite end
+    // while sliding, so after the exact prefix/suffix cases fall back to a
+    // two-key overlap shift in either direction. Ambiguous or full replacements
+    // are deliberately not progress: host virtualization makes them impossible
+    // to distinguish from a rewrite, and a safe stall is preferable to a live
+    // stream masquerading as pagination.
+    const mutationDirection = (
+      beforeSignature: string,
+      afterSignature: string,
+    ): "prepend" | "append" | "replace" | null => {
+      if (beforeSignature === afterSignature) return null;
+      let beforeRaw: unknown;
+      let afterRaw: unknown;
+      try {
+        beforeRaw = JSON.parse(beforeSignature);
+        afterRaw = JSON.parse(afterSignature);
+      } catch {
+        return "replace";
+      }
+      if (!Array.isArray(beforeRaw) || !Array.isArray(afterRaw)) return "replace";
+      const keyOf = (parts: unknown) => Array.isArray(parts) ? parts.map((part) => String(part ?? "")).join("\u0000") : "";
+      const before = beforeRaw.map(keyOf);
+      const after = afterRaw.map(keyOf);
+      if (after.length > before.length) {
+        if (before.every((key, idx) => after[idx] === key)) return "append";
+        if (before.every((key, idx) => after[after.length - before.length + idx] === key)) return "prepend";
+      }
+      const positions = new Map<string, number[]>();
+      after.forEach((key, idx) => {
+        const list = positions.get(key) ?? [];
+        if (list.length < 4) list.push(idx);
+        positions.set(key, list);
+      });
+      const shifts = new Map<number, number>();
+      before.forEach((key, beforeIdx) => {
+        for (const afterIdx of positions.get(key) ?? []) {
+          const shift = afterIdx - beforeIdx;
+          if (shift !== 0) shifts.set(shift, (shifts.get(shift) ?? 0) + 1);
+        }
+      });
+      let prependScore = 0;
+      let appendScore = 0;
+      for (const [shift, count] of shifts) {
+        if (shift > 0) prependScore = Math.max(prependScore, count);
+        else appendScore = Math.max(appendScore, count);
+      }
+      if (prependScore >= 2 && prependScore > appendScore) return "prepend";
+      if (appendScore >= 2 && appendScore > prependScore) return "append";
+      return "replace";
+    };
+    let previousSignature = signature(), lastProgress = now();
+    let lastRowCount = Array.from(root.querySelectorAll(ROW)).length;
+    let lastScrollHeight = 0;
+    try {
+      lastScrollHeight = chatScroller(root)?.scrollHeight ?? 0;
+    } catch {
+      lastScrollHeight = 0;
+    }
+    const noProgressCutoff = history?.complete
+      ? 4000
+      : (options.getHistory === undefined && targetIdx >= 0) || options.noProgressTimeoutMs !== undefined
+        ? (options.noProgressTimeoutMs ?? 2500)
+        : null;
+    // Older-history pagination is slow (relay + virtualizer settle take seconds per
+    // page). With a known mounted order, only a decreasing target gap refreshes
+    // progress; streaming-tail DOM churn does not. Once loadOlder has been issued,
+    // pagination remains pending for cutoff purposes even between spinner frames:
+    // the relay can legitimately leave the DOM frozen for longer than the idle
+    // cutoff before the first page arrives. A mounted spinner still marks
+    // pagination in flight. Unknown-order windows use leading-edge signature
+    // evidence plus bounded commanded movement below; tail growth is not progress.
+    const paginationCutoff = noProgressCutoff === null ? null : Math.max(noProgressCutoff, 15000);
+    let lastOutcome: SeekOutcome | null = null;
+    // Set only by an iteration that actually issued a movement command. A stale
+    // "moved" outcome must not reinterpret host layout drift while later
+    // iterations are suppressed by the pagination spinner.
+    let movementEvidencePending = false;
+    let pagingInFlight = false;
+    let paginationPending = false;
+    let paginationObserved = false;
+    let olderRequests = 0;
+    let lastMovedTop: number | null = null;
+    let movedStreakDir = 0;
+    let movedStreakCount = 0;
+    let travelReference: number | null = null;
+    let travelDirection: "up" | "down" | null = null;
+    let failureCutoff: string | null = null;
+    const seekStartedAt = now();
+    const deepJumpTimeLimitMs =
+      typeof options.deepJumpTimeLimitMs === "number" &&
+      Number.isFinite(options.deepJumpTimeLimitMs) &&
+      options.deepJumpTimeLimitMs > 0
+        ? options.deepJumpTimeLimitMs
+        : null;
+    let deepSeekStartedAt: number | null = null;
+    const markDeepSeek = () => {
+      if (deepSeekStartedAt !== null) return;
+      deepSeekStartedAt = now();
+      if (failure) failure.deepSeek = true;
+      options.onDeepSeekStart?.();
+    };
+    while (version === navigationVersion) {
+      if (await navigateLoaded(row, rows, root, version, options)) return true;
+      if (version !== navigationVersion) return false;
+      if (now() >= deadline) {
+        failureCutoff = "deadline";
+        break;
+      }
+      if (
+        deepSeekStartedAt !== null &&
+        deepJumpTimeLimitMs !== null &&
+        now() - deepSeekStartedAt >= deepJumpTimeLimitMs
+      ) {
+        failureCutoff = "deep_jump_time_limit";
+        break;
+      }
+      const movementEvidence = movementEvidencePending;
+      movementEvidencePending = false;
+      const mountedNow = mountedRowIndices(root, rows).indices;
+      const mountedNowOrders = mountedNow.map((idx) => rowOrder(rows, idx));
+      const knownOrderWindow = targetOrder >= 0 && mountedNowOrders.length > 0;
+      let gapImproved = false;
+      if (knownOrderWindow) {
+        const minMounted = Math.min(...mountedNowOrders);
+        const maxMounted = Math.max(...mountedNowOrders);
+        const gap = targetOrder < minMounted ? minMounted - targetOrder : targetOrder > maxMounted ? targetOrder - maxMounted : 0;
+        if (seekGap.initial === null) seekGap.initial = gap;
+        if (gap < seekGap.best) {
+          seekGap.best = gap;
+          lastProgress = now();
+          pagingInFlight = true;
+          gapImproved = true;
+        }
+        // Travel phase: while the target is outside the recognized window, net
+        // displacement in the commanded direction is itself progress. This is a
+        // high-watermark comparison, not a count of arbitrary scroll deltas:
+        // reverse follow-output snaps do not refresh the clock, direction changes
+        // reset the reference, and unchanged writes still fail as stuck. Once the
+        // target enters the window this signal is disabled and arrival remains
+        // identity/position based.
+        if (targetOrder < minMounted || targetOrder > maxMounted) {
+          const direction = targetOrder < minMounted ? "up" : "down";
+          if (movementEvidence) {
+            const coordinate = scrollTravelCoordinate(chatScroller(root), doc);
+            if (coordinate !== null) {
+              if (travelReference === null || travelDirection !== direction) {
+                travelReference = coordinate;
+                travelDirection = direction;
+              } else {
+                const advance = direction === "up"
+                  ? travelReference - coordinate
+                  : coordinate - travelReference;
+                if (advance >= 2) {
+                  travelReference = coordinate;
+                  lastProgress = now();
+                }
+              }
+            }
+          } else {
+            // The reference belongs to one issued command only. Keeping it across
+            // spinner-suppressed iterations would count host/layout drift that
+            // accumulated while this loop issued no command at all.
+            travelReference = null;
+            travelDirection = null;
+          }
+          // A page can arrive without exposing any usable identity anchor when
+          // collapseTurns hides most of its rows inside a turn summary. Once an
+          // older-page request is genuinely pending, structural pagination
+          // mutations therefore count as travel progress too. Before that latch
+          // these same signals remain deliberately ignored so streaming-tail
+          // churn cannot keep an older seek alive.
+          if (
+            paginationPending ||
+            Boolean(root.querySelector('[data-testid="load-older-history-spinner"]'))
+          ) {
+            let observed = false;
+            const currentSignature = signature();
+            if (currentSignature !== previousSignature) {
+              const direction = mutationDirection(previousSignature, currentSignature);
+              previousSignature = currentSignature;
+              if (direction === "prepend") {
+                // A real leading-edge page satisfies the request that armed the
+                // latch. Without this reset every later tail append would look
+                // like another page and keep the seek alive until the deadline.
+                paginationPending = false;
+                observed = true;
+              }
+            }
+            const rowCount = Array.from(root.querySelectorAll(ROW)).length;
+            if (rowCount !== lastRowCount) lastRowCount = rowCount;
+            let scrollHeight = lastScrollHeight;
+            try {
+              scrollHeight = chatScroller(root)?.scrollHeight ?? lastScrollHeight;
+            } catch {
+              scrollHeight = lastScrollHeight;
+            }
+            if (scrollHeight !== lastScrollHeight) lastScrollHeight = scrollHeight;
+            if (observed) {
+              paginationObserved = true;
+              if (failure) failure.paginationObserved = true;
+              pagingInFlight = true;
+              lastProgress = now();
+            }
+          }
+        } else {
+          travelReference = null;
+          travelDirection = null;
+        }
+      } else {
+        travelReference = null;
+        travelDirection = null;
+        const currentSignature = signature();
+        if (currentSignature !== previousSignature) {
+          const direction = mutationDirection(previousSignature, currentSignature);
+          previousSignature = currentSignature;
+          if (direction === "prepend") {
+            lastProgress = now();
+            pagingInFlight = true;
+          }
+        }
+        const rowCount = Array.from(root.querySelectorAll(ROW)).length;
+        if (rowCount !== lastRowCount) lastRowCount = rowCount;
+        let scrollHeight = lastScrollHeight;
+        try {
+          scrollHeight = chatScroller(root)?.scrollHeight ?? lastScrollHeight;
+        } catch {
+          scrollHeight = lastScrollHeight;
+        }
+        if (scrollHeight !== lastScrollHeight) lastScrollHeight = scrollHeight;
+        if (movementEvidence) {
+          // Virtualized chats reuse row nodes: signature/row count can stay frozen
+          // while seek visibly advances. Steady movement in one direction refreshes
+          // the short no-progress clock a few times; beyond that a frozen signature
+          // means the seek is lost. Never escalate to the 15s pagination cutoff.
+          let top: number | null = null;
+          try {
+            const t = chatScroller(root)?.scrollTop;
+            top = typeof t === "number" ? t : null;
+          } catch {
+            top = null;
+          }
+          if (top === null) {
+            lastProgress = now();
+          } else if (lastMovedTop === null || Math.abs(top - lastMovedTop) >= 2) {
+            const dir = lastMovedTop === null ? 0 : Math.sign(top - lastMovedTop);
+            if (dir !== 0 && dir !== movedStreakDir) {
+              movedStreakDir = dir;
+              movedStreakCount = 0;
+            }
+            if (movedStreakCount < 3) {
+              movedStreakCount++;
+              lastProgress = now();
+            }
+            lastMovedTop = top;
+          }
+        }
+      }
+      if (root.querySelector('[data-testid="load-older-history-spinner"]')) {
+        pagingInFlight = true;
+        paginationObserved = true;
+        if (failure) failure.paginationObserved = true;
+      } else if (knownOrderWindow) {
+        if (
+          !gapImproved &&
+          (!paginationObserved || (lastOutcome !== "needOlder" && lastOutcome !== "moved"))
+        ) pagingInFlight = false;
+      } else if (lastOutcome !== "needOlder" && lastOutcome !== "moved") pagingInFlight = false;
+      if (!root.querySelector('[data-testid="load-older-history-spinner"]') && now() - lastAttempt >= 100) {
+        lastOutcome = null;
+        movementEvidencePending = false;
+        const outcome = seekMountedWindow(root, doc, rows, row, bounds);
+        lastOutcome = outcome;
+        if (outcome === "moved") movementEvidencePending = true;
+        if (outcome === "needOlder") markDeepSeek();
+        if (outcome === "moved" || outcome === "atNewerEdge") {
+          lastAttempt = now();
+        } else if (outcome === "needOlder" && now() - lastAttempt >= 250) {
+          loadOlder(root, doc);
+          olderRequests++;
+          const scrollable = chatScroller(root);
+          const scrollExtent = Math.max(0, (scrollable?.scrollHeight ?? 0) - (scrollable?.clientHeight ?? 0));
+          // A non-scrollable chat cannot relay older pages. The long silent-page
+          // grace belongs to Paseo's real pagination surface; without its slot the
+          // prod is only a fallback and must not turn a missing row into a long wait.
+          const paginationSlotMounted = Boolean(root.querySelector('[data-testid="older-history-slot"]'));
+          if (scrollExtent > 0 && paginationSlotMounted) {
+            paginationPending = true;
+            // Start the mutation baseline at the request, not at seek start:
+            // otherwise ordinary travel churn is misreported as a page arrival.
+            previousSignature = signature();
+            lastRowCount = Array.from(root.querySelectorAll(ROW)).length;
+            try {
+              lastScrollHeight = scrollable?.scrollHeight ?? lastScrollHeight;
+            } catch {
+              // Keep the previous baseline when the scroller is detached.
+            }
+          }
+          lastAttempt = now();
+        }
+      }
+      // Evaluate cutoffs only after the edge transition above: the same pass
+      // that first reaches the loaded window's older edge and issues loadOlder
+      // must already use the pagination grace cutoff, even if the pre-edge
+      // sweep consumed most of the shorter idle clock.
+      const paginationCutoffActive = pagingInFlight || paginationPending;
+      const cutoff = paginationCutoffActive ? paginationCutoff : noProgressCutoff;
+      if (
+        cutoff !== null &&
+        now() - lastProgress >= cutoff &&
+        !root.querySelector('[data-testid="load-older-history-spinner"]')
+      ) {
+        failureCutoff = paginationCutoffActive ? "pagination_stall" : "no_progress";
+        break;
+      }
+      if (!(await navigationDelay(wait, options.cancellation))) return false;
+    }
+    if (version === navigationVersion && failureCutoff !== null) {
+      if (failure) {
+        failure.kind = "cutoff";
+        failure.cutoff = failureCutoff;
+        failure.deepSeek = failure.deepSeek || deepSeekStartedAt !== null;
+        failure.paginationObserved = failure.paginationObserved || paginationObserved;
+      }
+      emitSeekFailureDiagnostic({
+        root,
+        doc,
+        row,
+        rows,
+        targetOrder,
+        bestGap: seekGap.best,
+        elapsedMs: now() - seekStartedAt,
+        cutoff: failureCutoff,
+        olderEdgeReached: Boolean(bounds.olderEdgeReached),
+        olderRequests,
+        paginationPending,
+        paginationObserved,
+        spinnerMounted: Boolean(root.querySelector('[data-testid="load-older-history-spinner"]')),
+        pagingInFlight,
+        report: options.reportSeekDiagnostic,
+      });
+    }
+    restoreUnlessProgress();
+    return false;
+  } finally {
+    for (const remove of removals.splice(0)) remove();
   }
-  restoreInitialScroll();
-  return false;
+}
+
+// One structural diagnostic entry per failed seek. Structural facts only —
+// counts, positions, booleans — never message text, needles, or id values, so
+// the entry is safe to keep in the client perf ring and stderr mirror.
+function emitSeekFailureDiagnostic(input: {
+  root: any;
+  doc: any;
+  row: Row;
+  rows: Row[];
+  targetOrder: number;
+  bestGap: number;
+  elapsedMs: number;
+  cutoff: string;
+  olderEdgeReached: boolean;
+  olderRequests: number;
+  paginationPending: boolean;
+  paginationObserved: boolean;
+  spinnerMounted: boolean;
+  pagingInFlight: boolean;
+  report?: (entry: ClientJumpDiagnostic) => void | Promise<unknown>;
+}): void {
+  try {
+    const rowNodes = Array.from(input.root.querySelectorAll(ROW)) as any[];
+    let withHistoryRowId = 0;
+    let withMessageId = 0;
+    for (const node of rowNodes) {
+      if (node?.getAttribute?.("data-history-row-id")) withHistoryRowId++;
+      if (node?.getAttribute?.("data-message-id")) withMessageId++;
+    }
+    // "Rendered but invisible to the matcher": needle text exists in a node that
+    // is not inside any ROW candidate and does not merely wrap ROW descendants.
+    let needleOutsideRows = false;
+    const needles = rowNeedles(input.row);
+    if (needles.length > 0 && typeof input.root.querySelectorAll === "function") {
+      for (const node of Array.from(input.root.querySelectorAll("*")) as any[]) {
+        if (!node || typeof node.closest !== "function") continue;
+        if (node.closest(ROW)) continue;
+        if (typeof node.querySelector === "function" && node.querySelector(ROW)) continue;
+        const raw = node.textContent ?? "";
+        if (raw && needles.some((needle) => matchesNeedle(raw, needle))) {
+          needleOutsideRows = true;
+          break;
+        }
+      }
+    }
+    let userInside = 0;
+    let userOutside = 0;
+    let assistantInside = 0;
+    let assistantOutside = 0;
+    for (const testId of ["user-message", "assistant-message"]) {
+      for (const node of Array.from(input.root.querySelectorAll(`[data-testid="${testId}"]`)) as any[]) {
+        const insideRow = typeof node?.closest === "function" && Boolean(node.closest(ROW));
+        if (testId === "user-message") {
+          if (insideRow) userInside++;
+          else userOutside++;
+        } else if (insideRow) assistantInside++;
+        else assistantOutside++;
+      }
+    }
+    const scanNow = mountedRowIndices(input.root, input.rows);
+    const ordersNow = scanNow.indices.map((idx) => rowOrder(input.rows, idx));
+    const scrollable = chatScroller(input.root);
+    const scrollMetrics = scrollPositionMetrics(scrollable, input.doc);
+    const virtualIndexZeroMounted = scanNow.virtual.length > 0
+      ? scanNow.virtual.some((node) => node.getAttribute?.("data-index") === "0")
+      : undefined;
+    const entry = recordClientPerf({
+      op: "chatJump.seek",
+      duration_ms: Math.max(0, input.elapsedMs),
+      ok: false,
+      error_code: input.cutoff,
+      row_count: input.rows.length,
+      candidate_count: rowNodes.length,
+      seek: {
+        target_kind: typeof input.row.kind === "string" ? input.row.kind : undefined,
+        target_order: input.targetOrder >= 0 ? input.targetOrder : undefined,
+        row_candidates: rowNodes.length,
+        with_history_row_id: withHistoryRowId,
+        with_message_id: withMessageId,
+        needle_outside_rows: needleOutsideRows,
+        user_message_inside: userInside,
+        user_message_outside: userOutside,
+        assistant_message_inside: assistantInside,
+        assistant_message_outside: assistantOutside,
+        mounted_min_order: ordersNow.length > 0 ? Math.min(...ordersNow) : undefined,
+        mounted_max_order: ordersNow.length > 0 ? Math.max(...ordersNow) : undefined,
+        best_gap: Number.isFinite(input.bestGap) ? input.bestGap : undefined,
+        scroll_position: scrollMetrics.position,
+        scroll_extent: scrollMetrics.extent,
+        older_edge_reached: input.olderEdgeReached,
+        virtual_index_zero_mounted: virtualIndexZeroMounted,
+        pagination_slot_mounted: Boolean(input.root.querySelector('[data-testid="older-history-slot"]')),
+        older_requests: input.olderRequests,
+        pagination_pending: input.paginationPending,
+        pagination_observed: input.paginationObserved,
+        spinner_mounted: input.spinnerMounted,
+        paging_inflight: input.pagingInFlight,
+        cutoff: input.cutoff,
+      },
+    });
+    const report = clientSeekDiagnosticReport(entry);
+    if (report && input.report) {
+      try {
+        void Promise.resolve(input.report(report)).catch(() => {
+          // Diagnostics are best-effort and must never affect navigation.
+        });
+      } catch {
+        // Diagnostics are best-effort and must never affect navigation.
+      }
+    }
+  } catch {
+    // Diagnostics must never break navigation.
+  }
 }
 
 async function navigateLoaded(row: Row, rows: Row[], root: any, version: number, options: NavigationOptions): Promise<boolean> {
@@ -1400,20 +2369,17 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
   const isToolTarget = row.kind === "tool" || Boolean(sysMsgId);
   if (!isToolTarget) {
     if (direct) return highlightAndScroll(direct, hlOpts);
-    const { indices: mounted, virtual } = mountedRowIndices(root, rows);
-    const scrollable = chatScroller(root);
-    const edges = computeScrollEdges(root, scrollable, doc, virtual);
+    const { indices: mounted } = mountedRowIndices(root, rows);
     const targetOrder = targetIdx >= 0 ? rowOrder(rows, targetIdx) : -1;
     const mountedOrders = mounted.map((idx) => rowOrder(rows, idx));
-    if (
+    const outsideMountedWindow =
       mountedOrders.length > 0 &&
       targetIdx >= 0 &&
-      ((targetOrder < Math.min(...mountedOrders) - 3 && !edges.atOlderEdge) ||
-        (targetOrder > Math.max(...mountedOrders) + 3 && !edges.atNewerEdge))
-    ) {
-      return false;
-    }
-    const matchedNode = findRowMessageNode(root, rows, targetIdx, row, mounted, edges);
+      (targetOrder < Math.min(...mountedOrders) - 3 ||
+        targetOrder > Math.max(...mountedOrders) + 3);
+    const matchedNode = outsideMountedWindow
+      ? null
+      : findRowMessageNode(root, rows, targetIdx, row, mounted);
     if (matchedNode) return highlightAndScroll(matchedNode, hlOpts);
     if ((row.kind === "assistant" || row.kind === "agent") && targetIdx >= 0 && !options.turnExpanded) {
       const turn = findTurn(root, rows, targetIdx, targetIdx + 1);
@@ -1424,7 +2390,7 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
           try { button.click(); } catch { return highlightAndScroll(summary, hlOpts); }
           const wait = options.afterExpand ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
           for (let attempt = 0; attempt < 4; attempt++) {
-            await wait();
+            if (!(await navigationDelay(wait, options.cancellation))) return false;
             if (version !== navigationVersion) return false;
             if (!turnCollapsed(root, turn)) break;
           }
@@ -1518,7 +2484,14 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
         return preferLast ? matchingBadges[matchingBadges.length - 1] : matchingBadges[0];
       }
     }
-    if (badges.length === members.length) return badges[members.indexOf(row)] ?? null;
+    if (badges.length === members.length) {
+      const corroborated = members.some((member, index) => {
+        const needles = textNeedles([toolHint(member), member.summary_line, ...messageHints(member)]);
+        const raw = badges[index]?.textContent ?? "";
+        return needles.some((needle) => matchesNeedle(raw, needle));
+      });
+      if (corroborated) return badges[members.indexOf(row)] ?? null;
+    }
     return null;
   };
   if (!group && !direct && !options.turnExpanded) {
@@ -1527,10 +2500,10 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
       const { summary } = turn;
       if (turnCollapsed(root, turn)) {
         const button = summary.querySelector?.('button, [role="button"]') ?? summary;
-        try { button.click(); } catch { return highlightAndScroll(summary, groupHlOpts); }
+        try { button.click(); } catch { return false; }
         const wait = options.afterExpand ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
         for (let attempt = 0; attempt < 4; attempt++) {
-          await wait();
+          if (!(await navigationDelay(wait, options.cancellation))) return false;
           if (version !== navigationVersion) return false;
           if (!turnCollapsed(root, turn)) break;
         }
@@ -1546,16 +2519,14 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
       const badges = turnNodes(root, turn, BADGE);
       const matched = pickMemberBadge(badges);
       if (matched) return highlightAndScroll(matched, groupHlOpts);
-      return highlightAndScroll(summary, groupHlOpts);
+      return false;
     }
   }
   if (!group) {
     if (sysMsgId) return highlightAndScroll(direct, groupHlOpts);
-    const { indices: mounted, virtual } = mountedRowIndices(root, rows);
-    const scrollable = chatScroller(root);
-    const edges = computeScrollEdges(root, scrollable, doc, virtual);
+    const { indices: mounted } = mountedRowIndices(root, rows);
     return highlightAndScroll(
-      direct ?? findRowMessageNode(root, rows, targetIdx, row, mounted, edges),
+      direct ?? findRowMessageNode(root, rows, targetIdx, row, mounted),
       groupHlOpts,
     );
   }
@@ -1563,15 +2534,13 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
   const toggle = group.querySelector('[role="button"][aria-expanded]');
   const collapsed = toggle?.getAttribute("aria-expanded") === "false";
   const viewportWidth = doc?.defaultView?.innerWidth;
-  if (collapsed && typeof viewportWidth === "number" && viewportWidth < 600) {
-    return highlightAndScroll(group, groupHlOpts);
-  }
+  if (collapsed && typeof viewportWidth === "number" && viewportWidth < 600) return false;
   if (collapsed) {
-    try { toggle.click(); } catch { return highlightAndScroll(group, groupHlOpts); }
+    try { toggle.click(); } catch { return false; }
   }
   const afterExpand = options.afterExpand ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
   for (let attempt = 0; attempt < (collapsed ? 4 : 1); attempt++) {
-    if (collapsed) await afterExpand();
+    if (collapsed && !(await navigationDelay(afterExpand, options.cancellation))) return false;
     if (version !== navigationVersion) return false;
     const target = findIdentity(root, row);
     if (target && !target.querySelector?.(GROUP)) {
@@ -1589,5 +2558,5 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
     const matched = pickMemberBadge(badges);
     if (matched) return highlightAndScroll(matched, groupHlOpts);
   }
-  return highlightAndScroll(group, groupHlOpts);
+  return false;
 }
