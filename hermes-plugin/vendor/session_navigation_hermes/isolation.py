@@ -140,7 +140,3 @@ def navigation_has_background_review_denial(api_mode: str, request: dict[str, An
         is_background_review_denial(output)
         for output in _navigation_outputs(api_mode, request, after_index, is_navigation_call)
     )
-
-
-def turn_denied(api_mode: str, request: dict[str, Any], after_index: int, is_navigation_call: Callable[[str, str], bool]) -> bool:
-    return navigation_stop_reason(api_mode, request, after_index, is_navigation_call) == "denied"
