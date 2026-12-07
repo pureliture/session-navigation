@@ -325,12 +325,10 @@ export function acquireFallbackTimelineObservation(
   watcher.queryClients.add(queryClient);
   // A failed observation has already released itself. Restarting here keeps the
   // retry in the next consumer/scan lifecycle instead of looping in the event callback.
-  let synchronousStartError: unknown;
   let synchronousStartFailed = false;
   try {
     startFallbackTimelineWatcher(watcher);
   } catch (error) {
-    synchronousStartError = error;
     synchronousStartFailed = true;
     failFallbackTimelineWatcher(watcher, error);
   }
