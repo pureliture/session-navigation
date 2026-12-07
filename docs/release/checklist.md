@@ -9,8 +9,8 @@ packages, opened a release PR, or contacted either registry/catalog.
 - [ ] Merge the reviewed release-preparation changes first; use an up-to-date,
   clean checkout of that merged commit, not a disposable task branch.
 - [ ] Use `npm whoami` only to confirm the publishing identity. Separately confirm
-  publish permission for the `@tkdgur1756` scope, any required 2FA/security-key
-  challenge, and whether `@tkdgur1756/manage-context-omp` conflicts with an
+  publish permission for the `@pureliture` scope, any required 2FA/security-key
+  challenge, and whether `@pureliture/manage-context-omp` conflicts with an
   existing private package; `npm whoami` alone proves none of those. Do not paste
   tokens into logs, save them in artifacts, or commit npm credentials.
 - [ ] Requirements: Bun >=1.4.4; Node >=22.13; verified hosts OMP 18.18.3 and
@@ -80,18 +80,18 @@ hermes plugins validate --install-deps "$PWD/hermes-plugin"
 Publish the exact inspected tarballs, not a second uninspected build:
 
 ```sh
-npm publish "$RELEASE_DIR/tkdgur1756-manage-context-omp-0.1.1.tgz" --access public
-npm publish "$RELEASE_DIR/tkdgur1756-session-navigation-paseo-0.1.0.tgz" --access public
-npm view @tkdgur1756/manage-context-omp@0.1.1 dist.integrity
-npm view @tkdgur1756/session-navigation-paseo@0.1.0 dist.integrity
-omp plugin install @tkdgur1756/manage-context-omp@0.1.1
+npm publish "$RELEASE_DIR/pureliture-manage-context-omp-0.1.1.tgz" --access public
+npm publish "$RELEASE_DIR/pureliture-session-navigation-paseo-0.1.0.tgz" --access public
+npm view @pureliture/manage-context-omp@0.1.1 dist.integrity
+npm view @pureliture/session-navigation-paseo@0.1.0 dist.integrity
+omp plugin install @pureliture/manage-context-omp@0.1.1
 ```
 
 Restart OMP and confirm `omp plugin list` and the five tools. In the disposable
 Paseo daemon configuration set top-level `pluginsEnabled: true`, restart, then:
 
 ```sh
-paseo plugin add npm:@tkdgur1756/session-navigation-paseo@0.1.0
+paseo plugin add npm:@pureliture/session-navigation-paseo@0.1.0
 paseo plugin ls
 ```
 

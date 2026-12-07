@@ -1,11 +1,11 @@
 {
-  "name": "@tkdgur1756/session-navigation-paseo",
+  "name": "@pureliture/session-navigation-paseo",
   "version": "0.1.0",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
-      "name": "@tkdgur1756/session-navigation-paseo",
+      "name": "@pureliture/session-navigation-paseo",
       "version": "0.1.0",
       "license": "MIT",
       "devDependencies": {
