@@ -70,8 +70,8 @@
   판단하고 hard timeout을 30초로 낮췄으며, trusted user
   wheel/touch/pointer/key scrolling은 즉시 탐색을 취소하고 plugin의 untrusted
   synthetic scroll event는 무시한다.
-- OMP npm package renamed `@tkdgur1756/session-navigation-omp` →
-  `@tkdgur1756/manage-context-omp`; OMP overlay command renamed
+- OMP npm package renamed `@pureliture/session-navigation-omp` →
+  `@pureliture/manage-context-omp`; OMP overlay command renamed
   `/session-navigation` → `/manage-context`.
 - Hermes plugin renamed `session-navigation` → `manage-context`
   (`plugin.yaml`, catalog draft, install commands). Paseo keeps managing
@@ -91,8 +91,8 @@ Publication and registry/catalog approval are separate steps; see
 
 ### Distribution and migration
 
-- Prepare public npm packages `@tkdgur1756/session-navigation-omp` and
-  `@tkdgur1756/session-navigation-paseo`, both version 0.1.0.
+- Prepare public npm packages `@pureliture/session-navigation-omp` and
+  `@pureliture/session-navigation-paseo`, both version 0.1.0.
 - Prepare Paseo reviewed-registry slug `pureliture/session-navigation` and
   the Hermes `session-navigation` catalog entry, pinned to a reviewed full SHA
   with `subdir: hermes-plugin`.

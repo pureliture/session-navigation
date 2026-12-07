@@ -552,7 +552,7 @@ test("scope counts are real and include zero-item registrations; absent/disabled
   const { call, store, register } = fixture(toolMessages(), false);
   const listed = await call("list");
   expect(listed.capabilities.state).toBe("adapter_not_detected");
-  expect(listed.capabilities.hint).toContain("@tkdgur1756/manage-context-omp");
+  expect(listed.capabilities.hint).toContain("@pureliture/manage-context-omp");
   expect((await call("scopes")).scopes).toEqual([]);
   for (const status of ["absent", "disabled", "incompatible", "bits"]) {
     if (status === "disabled") register(scope, undefined, 1, false);
@@ -590,7 +590,7 @@ test("scope counts are real and include zero-item registrations; absent/disabled
     (row: any) => row.scope_key === "pi:default:sid:default",
   );
   expect(legacyScope?.capabilities.state).toBe("adapter_not_detected");
-  expect(legacyScope?.capabilities.hint).toContain("@tkdgur1756/manage-context-omp");
+  expect(legacyScope?.capabilities.hint).toContain("@pureliture/manage-context-omp");
   expect(
     (
       await call("hide", {
