@@ -109,10 +109,10 @@ paseo plugin add pureliture/session-navigation
 
 현재 registry listing은 이미 게시된 plugin을 가리킨다. 이 working tree의 변경이
 npm에 publish되었거나 registry approval을 새로 받았다는 뜻은 아니다. npm channel
-`@pureliture/session-navigation-paseo@0.1.0`은 게시된 버전용 경로로만 설명한다:
+`@pureliterature/session-navigation-paseo@0.1.0`은 게시된 버전용 경로로만 설명한다:
 
 ```bash
-paseo plugin add npm:@pureliture/session-navigation-paseo@0.1.0
+paseo plugin add npm:@pureliterature/session-navigation-paseo@0.1.0
 ```
 
 검토된 source checkout이나 개발 checkout에서는 의존성을 설치한 뒤 plugin directory를
@@ -151,7 +151,7 @@ Tested with `@oh-my-pi/pi-coding-agent` **18.18.3** and **Bun 1.4.4**.
 Requires Bun **>=1.4.4**, the oldest verified Bun runtime. After npm publication:
 
 ```bash
-omp plugin install @pureliture/manage-context-omp@0.1.1
+omp plugin install @pureliterature/manage-context-omp@0.1.1
 ```
 
 Before publication or for development, build and install the checkout:
@@ -169,7 +169,7 @@ omp --extension "$PWD/packages/omp"
 ```
 
 For a packed local archive, run `bun pm pack` in `packages/omp`, then
-`bun add /absolute/path/to/pureliture-manage-context-omp-0.1.1.tgz` in `~/.omp/plugins` (create
+`bun add /absolute/path/to/pureliterature-manage-context-omp-0.1.1.tgz` in `~/.omp/plugins` (create
 that directory first). Restart OMP and check `omp plugin list`. OMP 18.18.3
 does **not** accept local tarballs via `omp plugin install`. No npm publication
 is claimed by these preparation instructions.
@@ -322,8 +322,8 @@ There is no automated GitHub Actions publishing workflow.
 
 | Host | 현재 공개 경로 또는 release candidate channel | 설치 명령 |
 | --- | --- | --- |
-| OMP | Public npm `@pureliture/manage-context-omp@0.1.1` | `omp plugin install @pureliture/manage-context-omp@0.1.1` |
-| Paseo | Public npm `@pureliture/session-navigation-paseo@0.1.0`, then reviewed registry slug `pureliture/session-navigation` | `paseo plugin add pureliture/session-navigation` |
+| OMP | Public npm `@pureliterature/manage-context-omp@0.1.1` | `omp plugin install @pureliterature/manage-context-omp@0.1.1` |
+| Paseo | Public npm `@pureliterature/session-navigation-paseo@0.1.0`, then reviewed registry slug `pureliture/session-navigation` | `paseo plugin add pureliture/session-navigation` |
 | Hermes | Official plugin catalog, `subdir: hermes-plugin` at a full 40-character SHA | `hermes plugins install manage-context` |
 
 Both npm packages bundle their worker/core and include MIT LICENSE. The core

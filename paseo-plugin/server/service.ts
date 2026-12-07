@@ -65,7 +65,7 @@ import {
 } from "./diagnostics.ts";
 
 const OMP_INSTALL_HINT =
-  "Install and enable @pureliture/manage-context-omp in the session host.";
+  "Install and enable @pureliterature/manage-context-omp in the session host.";
 
 export interface Capabilities {
   display: boolean;

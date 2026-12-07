@@ -43,14 +43,14 @@ test("packed OMP package projects original, hidden, restored and summarized outg
     return stdout;
   }
   await command([process.execPath, "pm", "pack", "--destination", dir], packageDirectory);
-  const tarball = join(dir, "pureliture-manage-context-omp-0.1.1.tgz");
+  const tarball = join(dir, "pureliterature-manage-context-omp-0.1.1.tgz");
   expect(existsSync(tarball)).toBe(true);
   await command([process.execPath, "add", "--ignore-scripts", tarball], pluginsDirectory);
-  const installed = join(pluginsDirectory, "node_modules/@pureliture/manage-context-omp");
+  const installed = join(pluginsDirectory, "node_modules/@pureliterature/manage-context-omp");
   expect(existsSync(join(installed, "dist/worker.js"))).toBe(true);
   expect(existsSync(join(installed, "src"))).toBe(false);
   const registered = await command([omp!, "plugin", "list", "--json"], dir);
-  expect(registered).toContain("@pureliture/manage-context-omp");
+  expect(registered).toContain("@pureliterature/manage-context-omp");
   const summaryText = "Rows 0 through 99 contain output details.";
   const requests: any[] = [];
   const requestPaths: string[] = [];
