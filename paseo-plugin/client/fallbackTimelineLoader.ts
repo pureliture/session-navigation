@@ -1,4 +1,4 @@
-import { CancelledError, type QueryClient } from "@tanstack/react-query";
+import { CancelledError, notifyManager, type QueryClient } from "@tanstack/react-query";
 import type { Row } from "../shared/sessionNav";
 import { buildFallbackTimelineRows } from "./fallbackTimeline";
 import { scopedCountLabel } from "./outlineGrouping";
@@ -28,8 +28,16 @@ export type FallbackTimelineSnapshot = {
   older_status: FallbackOlderStatus;
   refresh_error?: boolean;
   preserved_complete?: boolean;
+  revalidating?: boolean;
   epoch?: string;
   scan_id?: string;
+};
+
+export type FallbackTimelineDisplayState = {
+  complete: boolean;
+  olderStatus: FallbackOlderStatus | undefined;
+  olderMessage: string | null;
+  partial: boolean;
 };
 
 export function fallbackOlderStatusMessage(
@@ -45,6 +53,51 @@ export function fallbackOlderStatusMessage(
   }
   if (status === "incomplete") return "Older activity completeness is uncertain — showing loaded history.";
   return null;
+}
+
+/**
+ * Resolves consumer-facing completeness and warning copy without flashing
+ * `"incomplete"` during an in-flight revalidation of previously complete data.
+ */
+export function resolveFallbackTimelineDisplay({
+  enabled,
+  snapshot,
+  isFetching,
+  fetchStatus,
+  isInvalidated = false,
+  pendingRevalidation = false,
+}: {
+  enabled: boolean;
+  snapshot: FallbackTimelineSnapshot | undefined;
+  isFetching: boolean;
+  fetchStatus?: "fetching" | "paused" | "idle";
+  isInvalidated?: boolean;
+  pendingRevalidation?: boolean;
+}): FallbackTimelineDisplayState {
+  if (!enabled) {
+    return {
+      complete: snapshot?.complete === true,
+      olderStatus: undefined,
+      olderMessage: null,
+      partial: false,
+    };
+  }
+  const suppressTransientIncomplete =
+    snapshot?.revalidating === true &&
+    snapshot.older_status === "incomplete" &&
+    fetchStatus !== "paused" &&
+    (isFetching || isInvalidated || pendingRevalidation);
+  const complete = snapshot?.complete === true || suppressTransientIncomplete;
+  const olderStatus: FallbackOlderStatus | undefined = suppressTransientIncomplete
+    ? "complete"
+    : snapshot?.older_status;
+  const olderMessage = fallbackOlderStatusMessage(olderStatus, {
+    complete,
+    hasRows: (snapshot?.rows.length ?? 0) > 0,
+    preservedComplete: snapshot?.preserved_complete === true,
+  });
+  const partial = snapshot !== undefined && !complete;
+  return { complete, olderStatus, olderMessage, partial };
 }
 
 export function fallbackEmptyRowsMessage({
@@ -204,14 +257,66 @@ function timelineSubscriptionError(event: unknown): boolean {
   return Boolean(value && typeof value === "object" && (value as { type?: unknown }).type === "error");
 }
 
-function markFallbackSnapshotTimelineChanged(queryClient: QueryClient, agentId: string): void {
+function withoutRevalidating(value: FallbackTimelineSnapshot): FallbackTimelineSnapshot {
+  if (!("revalidating" in value)) return value;
+  const { revalidating: _ignored, ...rest } = value;
+  return rest;
+}
+
+const fallbackPendingInvalidations = new WeakMap<QueryClient, Map<string, number>>();
+
+function beginPendingFallbackRevalidation(queryClient: QueryClient, agentId: string): void {
+  let counts = fallbackPendingInvalidations.get(queryClient);
+  if (!counts) {
+    counts = new Map();
+    fallbackPendingInvalidations.set(queryClient, counts);
+  }
+  counts.set(agentId, (counts.get(agentId) ?? 0) + 1);
+}
+
+function endPendingFallbackRevalidation(queryClient: QueryClient, agentId: string): void {
+  const counts = fallbackPendingInvalidations.get(queryClient);
+  if (!counts) return;
+  const next = (counts.get(agentId) ?? 0) - 1;
+  if (next > 0) counts.set(agentId, next);
+  else counts.delete(agentId);
+}
+
+/** Returns true while an in-flight scan cancellation is awaiting re-invalidation. */
+export function hasPendingFallbackRevalidation(queryClient: QueryClient, agentId: string): boolean {
+  return (fallbackPendingInvalidations.get(queryClient)?.get(agentId) ?? 0) > 0;
+}
+
+function markFallbackSnapshotTimelineChanged(
+  queryClient: QueryClient,
+  agentId: string,
+  options?: { revalidating?: boolean },
+): void {
   const rowsKey = fallbackTimelineRowsQueryKey(agentId);
   const current = queryClient.getQueryData<FallbackTimelineSnapshot>(rowsKey);
-  if (!current || (!current.complete && current.older_status === "incomplete")) return;
+  if (!current) return;
+  const nextOlderStatus: FallbackOlderStatus =
+    current.older_status === "error" ? "error" : "incomplete";
+  const nextPreservedComplete =
+    current.complete === true || current.preserved_complete === true;
+  const nextRevalidating =
+    options?.revalidating === true &&
+    nextPreservedComplete &&
+    nextOlderStatus === "incomplete";
+  if (
+    !current.complete &&
+    current.older_status === nextOlderStatus &&
+    Boolean(current.preserved_complete) === nextPreservedComplete &&
+    Boolean(current.revalidating) === nextRevalidating
+  ) {
+    return;
+  }
   queryClient.setQueryData(rowsKey, {
-    ...current,
+    ...withoutRevalidating(current),
     complete: false,
-    older_status: current.older_status === "error" ? "error" as const : "incomplete" as const,
+    older_status: nextOlderStatus,
+    ...(nextPreservedComplete ? { preserved_complete: true } : {}),
+    ...(nextRevalidating ? { revalidating: true } : {}),
   });
 }
 
@@ -242,17 +347,45 @@ function releaseTimelineSubscription(subscription: TimelineSubscriptionLike | un
   }
 }
 
+function invalidateRevalidatingFallbackKeys(queryClient: QueryClient, agentId: string): void {
+  const innerKey = fallbackTimelineHistoryQueryKey(agentId);
+  const rowsKey = fallbackTimelineRowsQueryKey(agentId);
+  beginPendingFallbackRevalidation(queryClient, agentId);
+  try {
+    notifyManager.batch(() => {
+      markFallbackSnapshotTimelineChanged(queryClient, agentId, { revalidating: true });
+      void queryClient.invalidateQueries({ queryKey: innerKey, exact: true });
+      void queryClient.invalidateQueries({ queryKey: rowsKey, exact: true });
+    });
+  } finally {
+    endPendingFallbackRevalidation(queryClient, agentId);
+  }
+}
+
 function invalidateFallbackTimelineCaches(watcher: FallbackTimelineWatcher): void {
+  const innerKey = fallbackTimelineHistoryQueryKey(watcher.agentId);
+  const rowsKey = fallbackTimelineRowsQueryKey(watcher.agentId);
   for (const queryClient of watcher.queryClients) {
-    markFallbackSnapshotTimelineChanged(queryClient, watcher.agentId);
-    const innerKey = fallbackTimelineHistoryQueryKey(watcher.agentId);
-    const rowsKey = fallbackTimelineRowsQueryKey(watcher.agentId);
-    void queryClient
-      .cancelQueries({ queryKey: innerKey, exact: true }, { revert: false })
-      .finally(() => {
-        void queryClient.invalidateQueries({ queryKey: innerKey, exact: true });
-        void queryClient.invalidateQueries({ queryKey: rowsKey, exact: true });
+    if (queryClient.isFetching({ queryKey: innerKey, exact: true }) > 0) {
+      beginPendingFallbackRevalidation(queryClient, watcher.agentId);
+      // Mark rows incomplete+revalidating before invalidating so setQueryData does not
+      // clear isInvalidated, and defer refetch until the superseded scan settles.
+      notifyManager.batch(() => {
+        markFallbackSnapshotTimelineChanged(queryClient, watcher.agentId, { revalidating: true });
+        void queryClient.invalidateQueries({ queryKey: rowsKey, exact: true, refetchType: "none" });
       });
+      void queryClient
+        .cancelQueries({ queryKey: innerKey, exact: true }, { revert: false })
+        .finally(() => {
+          notifyManager.batch(() => {
+            void queryClient.invalidateQueries({ queryKey: innerKey, exact: true });
+            void queryClient.invalidateQueries({ queryKey: rowsKey, exact: true });
+            endPendingFallbackRevalidation(queryClient, watcher.agentId);
+          });
+        });
+    } else {
+      invalidateRevalidatingFallbackKeys(queryClient, watcher.agentId);
+    }
   }
 }
 
@@ -264,10 +397,12 @@ function failFallbackTimelineWatcher(watcher: FallbackTimelineWatcher, error: un
   watcher.readyPromise = undefined;
   advanceFallbackTimelineMutationGeneration(watcher.agentId);
   for (const queryClient of watcher.queryClients) {
-    markFallbackSnapshotTimelineChanged(queryClient, watcher.agentId);
-    void queryClient.invalidateQueries({
-      queryKey: fallbackTimelineHistoryQueryKey(watcher.agentId),
-      exact: true,
+    notifyManager.batch(() => {
+      markFallbackSnapshotTimelineChanged(queryClient, watcher.agentId, { revalidating: false });
+      void queryClient.invalidateQueries({
+        queryKey: fallbackTimelineHistoryQueryKey(watcher.agentId),
+        exact: true,
+      });
     });
   }
 }
@@ -351,9 +486,7 @@ export function acquireFallbackTimelineObservation(
       // the next consumer instead of reusing complete history.
       advanceFallbackTimelineMutationGeneration(agentId);
       for (const client of current.queryClients) {
-        markFallbackSnapshotTimelineChanged(client, agentId);
-        void client.invalidateQueries({ queryKey: fallbackTimelineHistoryQueryKey(agentId), exact: true });
-        void client.invalidateQueries({ queryKey: fallbackTimelineRowsQueryKey(agentId), exact: true });
+        invalidateRevalidatingFallbackKeys(client, agentId);
       }
       releaseTimelineSubscription(current.subscription);
       fallbackTimelineWatchers.delete(agentId);
@@ -401,6 +534,35 @@ export async function restartFallbackTimelineHistory(
     { queryKey: fallbackTimelineHistoryQueryKey(agentId), exact: true },
     { revert: false },
   );
+}
+
+function resolveCancelledFallbackSnapshot(
+  queryClient: QueryClient,
+  agentId: string,
+  rowsKey: ReturnType<typeof fallbackTimelineRowsQueryKey>,
+  current: FallbackTimelineSnapshot | undefined,
+  ownershipEnded: boolean,
+): FallbackTimelineSnapshot {
+  if (!ownershipEnded) {
+    return current ?? snapshot([], false, "incomplete");
+  }
+  if (current?.complete) return current;
+  if (
+    current?.revalidating &&
+    (queryClient.getQueryState(rowsKey)?.fetchStatus === "fetching" ||
+      hasPendingFallbackRevalidation(queryClient, agentId))
+  ) {
+    return current;
+  }
+  const cancelledSnapshot = current && current.rows.length > 0
+    ? {
+        ...withoutRevalidating(current),
+        complete: false,
+        older_status: current.older_status === "error" ? "error" as const : "incomplete" as const,
+      }
+    : snapshot([], false, "incomplete");
+  queryClient.setQueryData(rowsKey, cancelledSnapshot);
+  return cancelledSnapshot;
 }
 
 export async function loadFallbackTimelineRows({
@@ -483,19 +645,7 @@ export async function loadFallbackTimelineRows({
       const current = queryClient.getQueryData<FallbackTimelineSnapshot>(rowsKey);
       const ownershipEnded = consumerCancellation || signal?.aborted === true ||
         (respectConsumers && !hasActiveFallbackHistoryConsumer(agentId));
-      if (ownershipEnded) {
-        if (current?.complete) return current;
-        const cancelledSnapshot = current && current.rows.length > 0
-          ? {
-              ...current,
-              complete: false,
-              older_status: current.older_status === "error" ? "error" as const : "incomplete" as const,
-            }
-          : snapshot([], false, "incomplete");
-        queryClient.setQueryData(rowsKey, cancelledSnapshot);
-        return cancelledSnapshot;
-      }
-      return current ?? snapshot([], false, "incomplete");
+      return resolveCancelledFallbackSnapshot(queryClient, agentId, rowsKey, current, ownershipEnded);
     }
     const currentComplete = history.complete && observationReady && history.observation_ready === true;
     const finalSnapshot = snapshot(
@@ -512,23 +662,11 @@ export async function loadFallbackTimelineRows({
     const current = queryClient.getQueryData<FallbackTimelineSnapshot>(rowsKey);
     if (error instanceof CancelledError) {
       const ownershipEnded = consumerCancellation || signal?.aborted === true;
-      if (ownershipEnded) {
-        if (current?.complete) return current;
-        const cancelledSnapshot = current && current.rows.length > 0
-          ? {
-              ...current,
-              complete: false,
-              older_status: current.older_status === "error" ? "error" as const : "incomplete" as const,
-            }
-          : snapshot([], false, "incomplete");
-        queryClient.setQueryData(rowsKey, cancelledSnapshot);
-        return cancelledSnapshot;
-      }
-      return current ?? snapshot([], false, "incomplete");
+      return resolveCancelledFallbackSnapshot(queryClient, agentId, rowsKey, current, ownershipEnded);
     }
     const errorSnapshot = current && current.rows.length > 0
       ? {
-          ...current,
+          ...withoutRevalidating(current),
           complete: false,
           older_status: "error" as const,
           refresh_error: true,

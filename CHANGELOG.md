@@ -2,6 +2,11 @@
 
 ## Unreleased — manage-context rename (OMP/Hermes)
 
+- Session navigation 패널이 완료된 이력을 재검증하는 동안 `Older activity
+  completeness is uncertain — showing loaded history.` 경고와 `loaded entries`
+  표시가 1프레임 번쩍이던 문제를 고쳤다. 재검증 중에는 마지막 완료 상태를
+  유지하고, 재조회가 실제로 불완전/오류로 확정될 때만 경고를 표시한다.
+
 - Hermes background review fork는 검증된 호스트 prefix와 tool-policy trailer가
   모두 있는 생성 문장에서 proactive하게 격리하고, 알 수 없는/custom prompt에서는
   확인된 navigation 도구 거부 출력만 fallback으로 사용한다. 제한된 요청은
