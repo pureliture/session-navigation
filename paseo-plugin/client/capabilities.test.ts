@@ -62,11 +62,11 @@ test("UI capability gates retain display and offline Unhide, and distinguish ada
         summarize: false,
         unhide: true,
         state: "adapter_not_detected",
-        hint: "Install and enable @pureliture/manage-context-omp in the session host.",
+        hint: "Install and enable @pureliterature/manage-context-omp in the session host.",
       },
       { provider: "omp", scopeKey: "omp:default:sid:default", rowCount: 2 },
     ),
-  ).toBe("Install and enable @pureliture/manage-context-omp in the session host.");
+  ).toBe("Install and enable @pureliterature/manage-context-omp in the session host.");
   expect(capabilityNotice("db_error", undefined, { provider: "claude", rowCount: 0 })).toContain("Database error");
   expect(
     capabilityNotice(undefined, {

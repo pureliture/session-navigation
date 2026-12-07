@@ -19,7 +19,7 @@ https://bun.sh/docs/runtime/sqlite 를 참조하세요.
 After npm publication:
 
 ```sh
-omp plugin install @pureliture/manage-context-omp@0.1.1
+omp plugin install @pureliterature/manage-context-omp@0.1.1
 ```
 
 This release preparation does not claim npm publication has occurred.
@@ -46,7 +46,7 @@ into OMP's plugin dependency directory, then restart OMP:
 ```sh
 mkdir -p "$HOME/.omp/plugins"
 cd "$HOME/.omp/plugins"
-bun add /absolute/path/to/pureliture-manage-context-omp-0.1.1.tgz
+bun add /absolute/path/to/pureliterature-manage-context-omp-0.1.1.tgz
 omp plugin list
 ```
 
@@ -60,13 +60,13 @@ directories, not local tarball specifications directly.
    `~/.omp/agent/extensions/session-navigation.ts` in every affected profile.
 2. In the same OMP profile, check `omp plugin list` and the profile's plugin
    dependency directory for local, linked, or npm-installed copies named
-   `@pureliture/manage-context-omp` or `@pureliture/session-navigation-omp`.
+   `@pureliterature/manage-context-omp` or `@pureliterature/session-navigation-omp`.
    Disable/remove those old copies before enabling the new package; the old and
    new package names must not be enabled together in one profile.
 3. Install the package and restart OMP. The Python daemon is not launched;
    `SESSION_NAVIGATION_DAEMON` is no longer read.
 4. After switching, run `omp plugin list` for that profile and verify that
-   `@pureliture/manage-context-omp` is the only enabled Manage Context package.
+   `@pureliterature/manage-context-omp` is the only enabled Manage Context package.
 5. Keep the same `SESSION_NAVIGATION_STATE_PATH` (or XDG/default state path).
    Never delete the existing database or host history. Python remains necessary
    only for Hermes; Paseo also uses the bundled TS core. If the standalone tool
