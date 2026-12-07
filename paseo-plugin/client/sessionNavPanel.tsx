@@ -59,7 +59,7 @@ import {
   type OutlineRow,
 } from "./outlineGrouping";
 import { mergeHermesTimelineRows, mergeLinkedParentRows } from "./fallbackTimeline";
-import { acquireFallbackTimelineObservation, fallbackEntriesCountLabel, fallbackOlderStatusMessage as fallbackOlderStatusText, fallbackTimelineRowsQueryKey, loadFallbackTimelineRows, registerFallbackTimelineConsumer, restartFallbackTimelineHistory } from "./fallbackTimelineLoader";
+import { acquireFallbackTimelineObservation, fallbackEntriesCountLabel, fallbackTimelineRowsQueryKey, hasPendingFallbackRevalidation, loadFallbackTimelineRows, registerFallbackTimelineConsumer, resolveFallbackTimelineDisplay, restartFallbackTimelineHistory } from "./fallbackTimelineLoader";
 import { SessionNavEmptyRowsText } from "./fallbackEmptyState";
 import { MemoOutlineRowItem, OutlineEmptyState } from "./outlineRows";
 import { outlineListInput } from "./outlineListInput";
@@ -1103,12 +1103,13 @@ export function SessionNavPanel({
       driver.preparePrepend(listRef.current);
     }
   }, []);
+  const paseoAgents = paseo?.agents;
   useEffect(() => {
-    if (!fallbackTimelineEnabled || !agentId || !paseo?.agents) return;
+    if (!fallbackTimelineEnabled || !agentId || !paseoAgents) return;
     const observation = acquireFallbackTimelineObservation(
       queryClient,
       agentId,
-      paseo.agents.ref(agentId).timeline,
+      paseoAgents.ref(agentId).timeline,
     );
     const unregisterConsumer = registerFallbackTimelineConsumer(agentId, {
       isActive: () => {
@@ -1123,7 +1124,7 @@ export function SessionNavPanel({
       unregisterConsumer();
       observation.release();
     };
-  }, [agentId, fallbackTimelineEnabled, prepareFallbackPrepend, paseo, queryClient]);
+  }, [agentId, fallbackTimelineEnabled, prepareFallbackPrepend, paseoAgents, queryClient]);
 
   const fallbackTimelineQuery = useQuery({
     queryKey: fallbackTimelineRowsQueryKey(agentId),
@@ -1146,14 +1147,21 @@ export function SessionNavPanel({
   }, [scopeKey, queryClient]);
 
   const serverRows = listQuery.data?.items ?? [];
-  const fallbackComplete = fallbackTimelineQuery.data?.complete === true;
   const fallbackRows = fallbackTimelineQuery.data?.rows ?? [];
-  const fallbackOlderStatus = fallbackTimelineEnabled ? fallbackTimelineQuery.data?.older_status : undefined;
-  const fallbackOlderMessage = fallbackOlderStatusText(fallbackOlderStatus, {
-    complete: fallbackTimelineQuery.data?.complete === true,
-    hasRows: fallbackRows.length > 0,
-    preservedComplete: fallbackTimelineQuery.data?.preserved_complete === true,
+  const fallbackRowsInvalidated = Boolean(
+    agentId && queryClient.getQueryState(fallbackTimelineRowsQueryKey(agentId))?.isInvalidated,
+  );
+  const fallbackDisplay = resolveFallbackTimelineDisplay({
+    enabled: fallbackTimelineEnabled,
+    snapshot: fallbackTimelineQuery.data,
+    isFetching: fallbackTimelineQuery.isFetching,
+    fetchStatus: fallbackTimelineQuery.fetchStatus,
+    isInvalidated: fallbackRowsInvalidated,
+    pendingRevalidation: Boolean(agentId && hasPendingFallbackRevalidation(queryClient, agentId)),
   });
+  const fallbackComplete = fallbackDisplay.complete;
+  const fallbackOlderStatus = fallbackDisplay.olderStatus;
+  const fallbackOlderMessage = fallbackDisplay.olderMessage;
 
   // Linked in-flight parent rows (task/delegate_task without a toolResult
   // yet) merge on top of the server list even when the server owns a
@@ -1254,7 +1262,7 @@ export function SessionNavPanel({
     serverTotals && !needsHermesFallbackMerge
       ? serverTotals.total_rows
       : rows.length;
-  const fallbackPartial = fallbackTimelineEnabled && fallbackTimelineQuery.data !== undefined && !fallbackComplete;
+  const fallbackPartial = fallbackDisplay.partial;
   const hiddenRows = rows.filter((r) => r.status === "hidden");
   const savedTokens =
     hiddenRows.length > 0 &&

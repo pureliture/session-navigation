@@ -1,15 +1,18 @@
 import { expect, test } from "bun:test";
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { outlineRowKey } from "./outlineGrouping";
 import {
   fallbackEmptyRowsMessage,
   fallbackEntriesCountLabel,
   fallbackOlderStatusMessage,
   fallbackTimelineRowsQueryKey,
+  hasPendingFallbackRevalidation,
   loadFallbackTimelineRows,
   acquireFallbackTimelineObservation,
   registerFallbackTimelineConsumer,
+  resolveFallbackTimelineDisplay,
   restartFallbackTimelineHistory,
+  type FallbackTimelineDisplayState,
   type FallbackTimelineSnapshot,
 } from "./fallbackTimelineLoader";
 
@@ -1250,5 +1253,493 @@ test("synchronous timeline subscribe failure still scans rows without trusting c
   } finally {
     panelLease.release();
     client.clear();
+  }
+});
+
+type ObservedDisplayTransition = FallbackTimelineDisplayState & {
+  rawComplete: boolean | undefined;
+  rawOlderStatus: string | undefined;
+  revalidating: boolean | undefined;
+  isFetching: boolean;
+  fetchStatus: "fetching" | "paused" | "idle";
+  isInvalidated: boolean;
+};
+
+function createObservedFallbackQuery(
+  client: QueryClient,
+  agentId: string,
+  timeline: any,
+) {
+  const rowsKey = fallbackTimelineRowsQueryKey(agentId);
+  const transitions: ObservedDisplayTransition[] = [];
+  const record = (result: {
+    data: FallbackTimelineSnapshot | undefined;
+    isFetching: boolean;
+    fetchStatus: "fetching" | "paused" | "idle";
+  }) => {
+    const state = client.getQueryState(rowsKey);
+    const display = resolveFallbackTimelineDisplay({
+      enabled: true,
+      snapshot: result.data,
+      isFetching: result.isFetching,
+      fetchStatus: result.fetchStatus,
+      isInvalidated: Boolean(state?.isInvalidated),
+      pendingRevalidation: hasPendingFallbackRevalidation(client, agentId),
+    });
+    transitions.push({
+      ...display,
+      rawComplete: result.data?.complete,
+      rawOlderStatus: result.data?.older_status,
+      revalidating: result.data?.revalidating,
+      isFetching: result.isFetching,
+      fetchStatus: result.fetchStatus,
+      isInvalidated: Boolean(state?.isInvalidated),
+    });
+  };
+  const observer = new QueryObserver<FallbackTimelineSnapshot>(client, {
+    queryKey: rowsKey,
+    queryFn: ({ signal }) =>
+      loadFallbackTimelineRows({
+        queryClient: client,
+        agentId,
+        timeline,
+        signal,
+      }),
+    retry: false,
+  });
+  const unsubscribe = observer.subscribe((result) => {
+    record(result);
+  });
+  record(observer.getCurrentResult());
+  return {
+    observer,
+    transitions,
+    currentDisplay: () => {
+      const result = observer.getCurrentResult();
+      const state = client.getQueryState(rowsKey);
+      return resolveFallbackTimelineDisplay({
+        enabled: true,
+        snapshot: result.data,
+        isFetching: result.isFetching,
+        fetchStatus: result.fetchStatus,
+        isInvalidated: Boolean(state?.isInvalidated),
+        pendingRevalidation: hasPendingFallbackRevalidation(client, agentId),
+      });
+    },
+    dispose: () => {
+      unsubscribe();
+      observer.destroy();
+    },
+  };
+}
+
+async function waitForIdleResult(
+  observer: QueryObserver<FallbackTimelineSnapshot>,
+  predicate?: (data: FallbackTimelineSnapshot | undefined) => boolean,
+) {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const current = observer.getCurrentResult();
+    if (!current.isFetching && (!predicate || predicate(current.data))) {
+      return current;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  throw new Error("Timed out waiting for fallback QueryObserver to settle");
+}
+
+test("steady-state polling on a complete session never toggles warning or partial state", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const agentId = "agent-steady-poll";
+  const { timeline, subscription } = subscribableTimeline(async (): Promise<any> => ({
+    entries: [userEntry("steady row", 1)],
+    hasOlder: false,
+  }));
+  subscription.ready.resolve();
+  const panelLease = acquireFallbackTimelineObservation(client, agentId, timeline);
+  const observed = createObservedFallbackQuery(client, agentId, timeline);
+  try {
+    await waitForIdleResult(observed.observer, (data) => data?.complete === true);
+    observed.transitions.length = 0;
+
+    await observed.observer.refetch();
+    await waitForIdleResult(observed.observer, (data) => data?.complete === true);
+
+    expect(observed.transitions.length).toBeGreaterThan(0);
+    for (const step of observed.transitions) {
+      expect(step.olderMessage).toBeNull();
+      expect(step.olderStatus).toBe("complete");
+      expect(step.complete).toBe(true);
+      expect(step.partial).toBe(false);
+    }
+  } finally {
+    observed.dispose();
+    panelLease.release();
+    client.clear();
+  }
+});
+
+for (const invalidatingEvent of ["replacement", "rewind", "subscription_restored"] as const) {
+  test(`live ${invalidatingEvent} revalidation preserves cache safety without flashing the incomplete warning`, async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const agentId = `agent-no-flash-${invalidatingEvent}`;
+    const rowsKey = fallbackTimelineRowsQueryKey(agentId);
+    let scan = 0;
+    let rescanTail: ReturnType<typeof deferred<any>> | null = null;
+    const { timeline, subscription } = subscribableTimeline(async (): Promise<any> => {
+      scan += 1;
+      if (scan === 1) {
+        return { entries: [userEntry("initial complete", 1)], hasOlder: false };
+      }
+      return rescanTail!.promise;
+    });
+    subscription.ready.resolve();
+    const panelLease = acquireFallbackTimelineObservation(client, agentId, timeline);
+    const observed = createObservedFallbackQuery(client, agentId, timeline);
+    try {
+      await waitForIdleResult(observed.observer, (data) => data?.complete === true);
+      observed.transitions.length = 0;
+
+      rescanTail = deferred<any>();
+      subscription.emit({
+        agentId,
+        ...(invalidatingEvent === "subscription_restored" ? { subscriptionId: "sub-2" } : {}),
+        event:
+          invalidatingEvent === "rewind"
+            ? { type: "rewind", epoch: "e", seq: 10, retireFromSeq: 5 }
+            : invalidatingEvent === "replacement"
+              ? { type: "replacement", epoch: "e-next" }
+              : { type: "subscription_restored" },
+      });
+      await flushMicrotasks(6);
+
+      const midCache = client.getQueryData<FallbackTimelineSnapshot>(rowsKey);
+      expect(midCache?.complete).toBe(false);
+      expect(midCache?.older_status).toBe("incomplete");
+      expect(midCache?.preserved_complete).toBe(true);
+      expect(midCache?.revalidating).toBe(true);
+
+      const midDisplay = observed.currentDisplay();
+      expect(midDisplay.olderMessage).toBeNull();
+      expect(midDisplay.olderStatus).toBe("complete");
+      expect(midDisplay.complete).toBe(true);
+      expect(midDisplay.partial).toBe(false);
+
+      rescanTail.resolve({ entries: [userEntry("updated complete", 2)], hasOlder: false });
+      const settled = await waitForIdleResult(observed.observer, (data) => data?.complete === true);
+      expect(texts(settled.data)).toEqual(["updated complete"]);
+      expect(settled.data?.revalidating).toBeUndefined();
+
+      expect(observed.transitions.length).toBeGreaterThan(0);
+      for (const step of observed.transitions) {
+        expect(step.olderMessage).toBeNull();
+        expect(step.olderStatus).toBe("complete");
+        expect(step.complete).toBe(true);
+        expect(step.partial).toBe(false);
+      }
+    } finally {
+      observed.dispose();
+      panelLease.release();
+      client.clear();
+    }
+  });
+}
+
+test("back-to-back timeline invalidations while a scan is in flight never flash the incomplete warning", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const agentId = "agent-back-to-back";
+  let scan = 0;
+  const secondScanTail = deferred<any>();
+  const thirdScanTail = deferred<any>();
+  const { timeline, subscription } = subscribableTimeline(async (): Promise<any> => {
+    scan += 1;
+    if (scan === 1) return { entries: [userEntry("initial complete", 1)], hasOlder: false };
+    if (scan === 2) return secondScanTail.promise;
+    return thirdScanTail.promise;
+  });
+  subscription.ready.resolve();
+  const panelLease = acquireFallbackTimelineObservation(client, agentId, timeline);
+  const observed = createObservedFallbackQuery(client, agentId, timeline);
+  try {
+    await waitForIdleResult(observed.observer, (data) => data?.complete === true);
+    observed.transitions.length = 0;
+
+    subscription.emit({ agentId, event: { type: "replacement", epoch: "e2" } });
+    await flushMicrotasks(6);
+    expect(scan).toBe(2);
+
+    subscription.emit({ agentId, event: { type: "replacement", epoch: "e3" } });
+    await flushMicrotasks(6);
+    secondScanTail.resolve({ entries: [userEntry("stale scan 2", 2)], hasOlder: false });
+    await flushMicrotasks(8);
+
+    thirdScanTail.resolve({ entries: [userEntry("fresh scan 3", 3)], hasOlder: false });
+    const settled = await waitForIdleResult(observed.observer, (data) => data?.complete === true && texts(data)[0] === "fresh scan 3");
+    expect(texts(settled.data)).toEqual(["fresh scan 3"]);
+
+    for (const step of observed.transitions) {
+      expect(step.olderMessage).toBeNull();
+      expect(step.olderStatus).toBe("complete");
+      expect(step.complete).toBe(true);
+      expect(step.partial).toBe(false);
+    }
+  } finally {
+    observed.dispose();
+    panelLease.release();
+    client.clear();
+  }
+});
+
+test("revalidation settling as genuinely incomplete clears revalidating and shows the warning stably", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const agentId = "agent-settles-incomplete";
+  let scan = 0;
+  const rescanTail = deferred<any>();
+  const { timeline, subscription } = subscribableTimeline(async (): Promise<any> => {
+    scan += 1;
+    if (scan === 1) return { entries: [userEntry("initial complete", 1)], hasOlder: false };
+    return { entries: [userEntry("partial after reset", 2)], hasOlder: false, reset: true };
+  });
+  subscription.ready.resolve();
+  const panelLease = acquireFallbackTimelineObservation(client, agentId, timeline);
+  const observed = createObservedFallbackQuery(client, agentId, timeline);
+  try {
+    await waitForIdleResult(observed.observer, (data) => data?.complete === true);
+    observed.transitions.length = 0;
+
+    // Defer scan 2 so mid-flight state is observed before settlement.
+    const originalRefetch = timeline.refetch;
+    timeline.refetch = async (input: any) => {
+      scan += 1;
+      if (scan === 2) return rescanTail.promise;
+      return originalRefetch(input);
+    };
+    scan = 1;
+
+    subscription.emit({ agentId, event: { type: "replacement", epoch: "e2" } });
+    await flushMicrotasks(6);
+
+    const midDisplay = observed.currentDisplay();
+    expect(midDisplay.olderMessage).toBeNull();
+    expect(midDisplay.partial).toBe(false);
+
+    rescanTail.resolve({ entries: [userEntry("partial after reset", 2)], hasOlder: false, reset: true });
+    const settled = await waitForIdleResult(
+      observed.observer,
+      (data) => data?.older_status === "incomplete" && !data.revalidating,
+    );
+    expect(settled.data?.complete).toBe(false);
+    expect(settled.data?.revalidating).toBeUndefined();
+
+    const settledDisplay = observed.currentDisplay();
+    expect(settledDisplay.olderMessage).toBe("Older activity completeness is uncertain — showing loaded history.");
+    expect(settledDisplay.olderStatus).toBe("incomplete");
+    expect(settledDisplay.partial).toBe(true);
+
+    // Subsequent poll that remains incomplete must keep the warning stably ON.
+    observed.transitions.length = 0;
+    await observed.observer.refetch();
+    await waitForIdleResult(observed.observer, (data) => data?.older_status === "incomplete");
+    for (const step of observed.transitions) {
+      expect(step.olderMessage).toBe("Older activity completeness is uncertain — showing loaded history.");
+      expect(step.olderStatus).toBe("incomplete");
+      expect(step.partial).toBe(true);
+    }
+  } finally {
+    observed.dispose();
+    panelLease.release();
+    client.clear();
+  }
+});
+
+test("revalidation error preserves last complete history notice and clears revalidating", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const agentId = "agent-revalidate-error";
+  let scan = 0;
+  const { timeline, subscription } = subscribableTimeline(async (): Promise<any> => {
+    scan += 1;
+    if (scan === 1) return { entries: [userEntry("complete before error", 1)], hasOlder: false };
+    throw new Error("network down");
+  });
+  subscription.ready.resolve();
+  const panelLease = acquireFallbackTimelineObservation(client, agentId, timeline);
+  const observed = createObservedFallbackQuery(client, agentId, timeline);
+  try {
+    await waitForIdleResult(observed.observer, (data) => data?.complete === true);
+
+    subscription.emit({ agentId, event: { type: "replacement", epoch: "e2" } });
+    const settled = await waitForIdleResult(observed.observer, (data) => data?.older_status === "error");
+    expect(settled.data?.preserved_complete).toBe(true);
+    expect(settled.data?.revalidating).toBeUndefined();
+
+    const display = observed.currentDisplay();
+    expect(display.olderStatus).toBe("error");
+    expect(display.olderMessage).toBe("Older activity refresh failed — showing the last complete history.");
+    expect(display.partial).toBe(true);
+  } finally {
+    observed.dispose();
+    panelLease.release();
+    client.clear();
+  }
+});
+
+test("releasing and re-acquiring the panel observation lease does not flash the incomplete warning", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const agentId = "agent-lease-churn";
+  let scan = 0;
+  const secondTail = deferred<any>();
+  const { timeline, subscription } = subscribableTimeline(async (): Promise<any> => {
+    scan += 1;
+    if (scan === 1) return { entries: [userEntry("first", 1)], hasOlder: false };
+    return secondTail.promise;
+  });
+  subscription.ready.resolve();
+  let panelLease = acquireFallbackTimelineObservation(client, agentId, timeline);
+  const observed = createObservedFallbackQuery(client, agentId, timeline);
+  try {
+    await waitForIdleResult(observed.observer, (data) => data?.complete === true);
+    observed.transitions.length = 0;
+
+    panelLease.release();
+    panelLease = acquireFallbackTimelineObservation(client, agentId, timeline);
+    await flushMicrotasks(6);
+
+    secondTail.resolve({ entries: [userEntry("second", 2)], hasOlder: false });
+    await waitForIdleResult(observed.observer, (data) => data?.complete === true && texts(data)[0] === "second");
+
+    for (const step of observed.transitions) {
+      expect(step.olderMessage).toBeNull();
+      expect(step.olderStatus).toBe("complete");
+      expect(step.complete).toBe(true);
+      expect(step.partial).toBe(false);
+    }
+  } finally {
+    observed.dispose();
+    panelLease.release();
+    client.clear();
+  }
+});
+
+test("paused query, subscription error during revalidation, and never-complete sessions show uncertainty honestly", async () => {
+  const pausedDisplay = resolveFallbackTimelineDisplay({
+    enabled: true,
+    snapshot: {
+      rows: [{ item_id: "r1", tool_call_id: "", status: "visible", version: 1, tokens_display: "—" } as any],
+      complete: false,
+      older_status: "incomplete",
+      preserved_complete: true,
+      revalidating: true,
+    },
+    isFetching: false,
+    fetchStatus: "paused",
+    isInvalidated: true,
+  });
+  expect(pausedDisplay.complete).toBe(false);
+  expect(pausedDisplay.olderStatus).toBe("incomplete");
+  expect(pausedDisplay.olderMessage).toBe("Older activity completeness is uncertain — showing loaded history.");
+  expect(pausedDisplay.partial).toBe(true);
+
+  const stalledDisplay = resolveFallbackTimelineDisplay({
+    enabled: true,
+    snapshot: {
+      rows: [{ item_id: "r1", tool_call_id: "", status: "visible", version: 1, tokens_display: "—" } as any],
+      complete: false,
+      older_status: "incomplete",
+      preserved_complete: true,
+      revalidating: true,
+    },
+    isFetching: false,
+    fetchStatus: "idle",
+    isInvalidated: false,
+    pendingRevalidation: false,
+  });
+  expect(stalledDisplay.complete).toBe(false);
+  expect(stalledDisplay.olderStatus).toBe("incomplete");
+  expect(stalledDisplay.olderMessage).toBe("Older activity completeness is uncertain — showing loaded history.");
+  expect(stalledDisplay.partial).toBe(true);
+
+  const disabledDisplay = resolveFallbackTimelineDisplay({
+    enabled: false,
+    snapshot: {
+      rows: [{ item_id: "r1", tool_call_id: "", status: "visible", version: 1, tokens_display: "—" } as any],
+      complete: false,
+      older_status: "incomplete",
+    },
+    isFetching: false,
+    fetchStatus: "idle",
+  });
+  expect(disabledDisplay.olderStatus).toBeUndefined();
+  expect(disabledDisplay.olderMessage).toBeNull();
+  expect(disabledDisplay.partial).toBe(false);
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const agentId = "agent-error-mid-revalidate";
+  const rowsKey = fallbackTimelineRowsQueryKey(agentId);
+  let scan = 0;
+  const rescanTail = deferred<any>();
+  const { timeline, subscription } = subscribableTimeline(async (): Promise<any> => {
+    scan += 1;
+    if (scan === 1) return { entries: [userEntry("complete 1", 1)], hasOlder: false };
+    return rescanTail.promise;
+  });
+  subscription.ready.resolve();
+  const panelLease = acquireFallbackTimelineObservation(client, agentId, timeline);
+  const observed = createObservedFallbackQuery(client, agentId, timeline);
+  try {
+    await waitForIdleResult(observed.observer, (data) => data?.complete === true);
+    subscription.emit({ agentId, event: { type: "replacement", epoch: "e2" } });
+    await flushMicrotasks(6);
+    expect(client.getQueryData<FallbackTimelineSnapshot>(rowsKey)?.revalidating).toBe(true);
+
+    subscription.emit({ agentId, event: { type: "error", error: "socket lost" } });
+    await flushMicrotasks(6);
+    const afterSubError = client.getQueryData<FallbackTimelineSnapshot>(rowsKey);
+    expect(afterSubError?.revalidating).toBeUndefined();
+    expect(afterSubError?.older_status).toBe("incomplete");
+    expect(observed.currentDisplay().olderMessage).toBe(
+      "Older activity completeness is uncertain — showing loaded history.",
+    );
+
+    rescanTail.resolve({ entries: [userEntry("resolved after error", 2)], hasOlder: false });
+    await waitForIdleResult(observed.observer);
+  } finally {
+    observed.dispose();
+    panelLease.release();
+    client.clear();
+  }
+
+  // Already-incomplete (never complete) session receiving replacement keeps warning stably ON.
+  const incompleteClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const incompleteAgentId = "agent-never-complete";
+  let incScan = 0;
+  const incRescan = deferred<any>();
+  const incTimeline = subscribableTimeline(async (): Promise<any> => {
+    incScan += 1;
+    if (incScan === 1) return { entries: [userEntry("incomplete 1", 1)], hasOlder: false, reset: true };
+    return incRescan.promise;
+  });
+  incTimeline.subscription.ready.resolve();
+  const incLease = acquireFallbackTimelineObservation(incompleteClient, incompleteAgentId, incTimeline.timeline);
+  const incObserved = createObservedFallbackQuery(incompleteClient, incompleteAgentId, incTimeline.timeline);
+  try {
+    await waitForIdleResult(incObserved.observer, (data) => data?.older_status === "incomplete");
+    incObserved.transitions.length = 0;
+
+    incTimeline.subscription.emit({ agentId: incompleteAgentId, event: { type: "replacement", epoch: "e2" } });
+    await flushMicrotasks(6);
+    expect(
+      incompleteClient.getQueryData<FallbackTimelineSnapshot>(fallbackTimelineRowsQueryKey(incompleteAgentId))?.revalidating,
+    ).toBeUndefined();
+
+    incRescan.resolve({ entries: [userEntry("incomplete 2", 2)], hasOlder: false, reset: true });
+    await waitForIdleResult(incObserved.observer, (data) => texts(data)[0] === "incomplete 2");
+    for (const step of incObserved.transitions) {
+      expect(step.olderMessage).toBe("Older activity completeness is uncertain — showing loaded history.");
+      expect(step.olderStatus).toBe("incomplete");
+      expect(step.partial).toBe(true);
+    }
+  } finally {
+    incObserved.dispose();
+    incLease.release();
+    incompleteClient.clear();
   }
 });
