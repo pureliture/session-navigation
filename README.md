@@ -1,79 +1,54 @@
-<div align="center">
+# Session Navigation
 
-<img src="https://capsule-render.vercel.app/api?type=waving&amp;color=0:38bdf8,50:2563eb,100:312e81&amp;height=220&amp;section=header&amp;text=Session%20Navigation&amp;fontSize=52&amp;fontColor=ffffff&amp;animation=fadeIn&amp;fontAlignY=40" alt="Session Navigation" width="100%" />
+**Find that answer again.**
 
-<h3>Navigate long AI agent sessions,<br/>hide context you no longer need, and restore it when needed</h3>
+Session Navigation puts a list of replies and tool runs beside your Paseo chat. Pick an earlier item and open **Preview** to read it without scrolling back. No adapter needed.
 
-<p>
-  <img src="https://img.shields.io/badge/Paseo-0.15.3-2563eb?style=for-the-badge" alt="Tested with Paseo 0.15.3" />
-  <img src="https://img.shields.io/badge/Node-22.13%2B-0e7490?style=for-the-badge&amp;logo=node.js&amp;logoColor=white" alt="Node 22.13 or later for Paseo" />
-  <img src="https://img.shields.io/badge/license-MIT-312e81?style=for-the-badge" alt="MIT license" />
-</p>
+[Install in Paseo](#paseo-plugin) · [OMP and Hermes](#installation)
 
-<p><b>English</b> · <a href="docs/README.ko.md">한국어</a></p>
-
-<p>
-  <a href="#demo">Demo</a> ·
-  <a href="#features">Features</a> ·
-  <a href="#installation">Installation</a> ·
-  <a href="#usage">Usage</a> ·
-  <a href="#data-and-safety">Data and safety</a> ·
-  <a href="#architecture">Architecture</a> ·
-  <a href="#distribution-and-publication">Distribution</a>
-</p>
-
-</div>
-
-<img src="https://capsule-render.vercel.app/api?type=rect&amp;color=0:38bdf8,50:2563eb,100:312e81&amp;height=3" width="100%" alt="" />
-
-## What is Session Navigation?
-
-Session Navigation is a host-neutral engine for hiding, summarizing, and restoring context in long AI agent sessions. It works through Paseo's Explorer panel, an OMP (oh-my-pi) extension, and a Hermes plugin. It changes **only the outgoing request copy**; original host history is not deleted.
-
-Install from a source checkout. This does not imply that a release is available on npm, PyPI, or an official plugin catalog. Use a reviewed commit or release tag for reproducible source checkouts.
-
-| Problem | How Session Navigation helps |
-| --- | --- |
-| Finding a message in a long session | Browse messages and tool results in an outline, preview them, and jump to identifiable items in the loaded chat range |
-| Completed tool results occupy context in the next request | Hide or summarize supported results and inspect the estimated change |
-| Hidden details are needed again | Preview the original and replacement, then restore the original |
-
-## Demo
-
-A synthetic Paseo session showing matching chat messages and tool groups beside the current four-button outline header. The sample contains no real conversation data.
-
-![Session navigator outline beside the chat](docs/media/01-outline-hero.png)
-
-**Jump through the loaded conversation:** select an outline row with a usable ID/identity to return to its message when the row is mounted or reachable in the currently loaded chat range. Deep older-history jumps are best-effort and time-limited; see the [jump-to-chat contract](#jump-to-chat-contract). [Watch MP4](docs/media/outline-jump.mp4).
-
-https://github.com/user-attachments/assets/c62c89f8-5fa4-42bb-9558-c8e1d401f289
-
-**Hide and restore a completed tool group:** the footer estimates the reduction in the next request. Unhide restores originals without rerunning tools. `next ≈` is an estimate, not a new measured context reading. [Watch MP4](docs/media/hide-restore.mp4).
-
-https://github.com/user-attachments/assets/2150dbbb-d2a3-433e-8b30-c31101646183
+![A Paseo chat beside the Session Navigation list, with an earlier test result open in Preview.](docs/media/session-navigation-hero.en.jpg)
 
 <details>
-<summary>More screenshots: Hide, Preview, and the empty state</summary>
+<summary>Watch the 23-second demo</summary>
 
-**Selected group after Hide:** the footer estimates `next ≈ −3.9K` tokens.
-
-![Selected hidden group and its next-request estimate](docs/media/02-hide-estimate.png)
-
-**Hidden rows:** the group is collapsed and the saved-context indicator is visible.
-
-![Hidden tool group with its saved-context indicator](docs/media/03-hide-applied.png)
-
-**Read-only Preview:** inspect what stays in context and the preserved original content. [Original tool-output detail](docs/media/06-preview-output.png).
-
-![Preview of a hidden synthetic message, its preserved original, and the Unhide control](docs/media/04-preview-original.png)
-
-**No session in view:** open a session and the outline follows the visible chat.
-
-![Unbound navigator beside a new agent tab](docs/media/05-unbound-empty.png)
+![In Explorer, expand the tool group, select a result, and open Preview to read its output.](docs/media/session-navigation-demo.gif)
 
 </details>
 
+[See the full Preview panel](paseo-plugin/assets/preview-original.png)
+
+## Paseo plugin
+
+On the machine running Paseo, use **Paseo 0.15.3+** and **Node.js 22.13+**. No Python installation is needed.
+
+In Paseo **Settings**, select **Plugins** under **Host**. Open the **⋯** menu at the top right of the Plugins page and choose **Turn on plugins**. If the menu says **Turn off plugins**, they’re already on.
+
+```bash
+paseo plugin add pureliture/session-navigation
+```
+
+1. If Paseo asks whether to allow the plugin, choose **Allow**.
+2. Open an existing chat. In the right-hand **Explorer**, choose **+ → Session navigation**.
+3. Expand the tool group if needed, select an item and open **Preview** at the bottom if it is closed. For a test run, look under **Output**.
+
+You don't need an adapter to browse or read results. **Hide** and **Summarize** require a compatible OMP or Hermes adapter and an eligible item. You can also open the panel from **Cmd/Ctrl+K → Open session navigation**, or with **/nav**.
+
+The command installs the reviewed version from the [official Paseo listing](https://paseo.sh/plugins/pureliture/session-navigation), not the latest source checkout. See the [Paseo technical guide](docs/paseo-plugin.md) for advanced behavior and troubleshooting.
+
 ## Features
+
+### Find and read earlier items
+
+Open the list next to your chat in **Explorer**. Expand grouped tool runs if needed, then open **Preview** to see a reply, command, or result. For example, choose **Test: cart** and look under **Output** to see why it failed.
+
+### Hide long output without losing it
+
+With a compatible adapter, **Hide** shortens what goes to the AI next. **Preview** shows both the shorter text and the original output, which stays in your chat history. Choose **Unhide** to restore the original without rerunning the tool.
+
+[![Preview compares the text sent to the model with the preserved original output.](paseo-plugin/assets/compare-hidden-output.jpg)](paseo-plugin/assets/compare-hidden-output.jpg)
+
+<details>
+<summary>Engine and adapter details</summary>
 
 - Hide, Summarize, and Unhide tool results, with state persisted in SQLite.
 - Open **+ → Session navigation** in Paseo Explorer; follow the visible session or pin an agent.
@@ -85,6 +60,10 @@ https://github.com/user-attachments/assets/2150dbbb-d2a3-433e-8b30-c31101646183
 - Rule-based Hide retains key assignments and evidence. Use `manage_context(action=hide, keep_lines=[...])` to select original lines to retain. See [behavior and measurement limits](docs/evaluation/improvements.md).
 - Show usage supplied by the host, or `—` when unavailable. Estimated changes to the next request are distinct from measured usage.
 
+[Korean documentation](docs/README.ko.md)
+
+</details>
+
 ## Installation
 
 Paseo and OMP use the bundled TypeScript engine; neither requires Python. The Python
@@ -92,47 +71,15 @@ engine remains available for Hermes. The former `session-navigation` CLI and
 `session-navigation-daemon` entry points have been retired; upgrade host packages
 instead of installing standalone CLI executables.
 
-### Paseo plugin
+### Install from a source checkout (development)
 
-The SDK and runtime were tested with **Paseo 0.15.3**. The manifest requires `>=0.15.3`; other host versions have not been separately verified. The daemon must run **Node >=22.13**. An embedded Node worker ships the core and SQLite driver; no Python package or unpublished workspace dependency is needed.
-
-Install only the Paseo plugin on the daemon host; do not install a Python CLI.
-Display works without a host adapter. Hide/Summarize require the OMP extension
-or Hermes plugin in the session host. Set top-level `pluginsEnabled: true` in the
-Paseo daemon configuration and restart the daemon before installing.
-
-**Outline / Jump / Preview**는 공개 [registry listing](https://paseo.sh/plugins/pureliture/session-navigation)에 올라 있는 Paseo plugin으로 사용할 수 있다:
-
-```bash
-paseo plugin add pureliture/session-navigation
-```
-
-현재 registry listing은 이미 게시된 plugin을 가리킨다. 이 working tree의 변경이
-npm에 publish되었거나 registry approval을 새로 받았다는 뜻은 아니다. npm channel
-`@pureliterature/session-navigation-paseo@0.1.0`은 게시된 버전용 경로로만 설명한다:
-
-```bash
-paseo plugin add npm:@pureliterature/session-navigation-paseo@0.1.0
-```
-
-검토된 source checkout이나 개발 checkout에서는 의존성을 설치한 뒤 plugin directory를
-직접 추가한다. Direct Git-folder installation은 필요한 `yaml` runtime dependency를
-설치하지 않으므로 지원하지 않는다.
+From a reviewed checkout, install the development dependencies and add the local plugin directory:
 
 ```bash
 (cd paseo-plugin && npm ci)
 paseo plugin add "$PWD/paseo-plugin"
 paseo plugin ls
 ```
-
-Choose **+ → Session navigation** in Explorer to follow the visible chat session across desktop, compact mobile web, and Paseo 0.15.3 mobile clients, or pin an agent with the selector. When no session is focused on native clients (or on untested host versions), the panel presents a bound-session chooser; selecting an outline row on native clients opens **Preview** directly. Empty, unmatched, or non-session web screens show **No session in view**. **Cmd/Ctrl+K → Open session navigation** and **/nav** are also available. Paseo restores open panel layouts; a panel closed by the user is not forcibly reopened. If an old page remains after a plugin reload, refresh the entire page.
-
-| Provider / host | 현재 지원 수준 |
-| --- | --- |
-| Paseo supported session, host adapter 없음 | Outline / Jump / Preview는 display-only다. Hide/Summarize/Restore mutation은 연결된 host adapter가 있어야 한다. |
-| Hermes >=0.20.1 + `hermes-plugin` | 적격 대상에 대해 reversible Hide/Summarize/Restore를 제공한다. |
-| OMP + extension + Bun >=1.4.4 | 적격 대상에 대해 reversible Hide/Summarize/Restore를 제공한다. |
-| Paseo 0.19.1 | 설치된 runtime에서 관찰했지만 별도 compatibility test는 하지 않았다. |
 
 ### Jump-to-chat contract
 
@@ -323,7 +270,7 @@ There is no automated GitHub Actions publishing workflow.
 | Host | 현재 공개 경로 또는 release candidate channel | 설치 명령 |
 | --- | --- | --- |
 | OMP | Public npm `@pureliterature/manage-context-omp@0.1.1` | `omp plugin install @pureliterature/manage-context-omp@0.1.1` |
-| Paseo | Public npm `@pureliterature/session-navigation-paseo@0.1.0`, then reviewed registry slug `pureliture/session-navigation` | `paseo plugin add pureliture/session-navigation` |
+| Paseo | [Reviewed Paseo listing](https://paseo.sh/plugins/pureliture/session-navigation) | `paseo plugin add pureliture/session-navigation` |
 | Hermes | Official plugin catalog, `subdir: hermes-plugin` at a full 40-character SHA | `hermes plugins install manage-context` |
 
 Both npm packages bundle their worker/core and include MIT LICENSE. The core
@@ -342,12 +289,12 @@ still produces dangerous scanner findings; no strings were concealed or scanner
 rules bypassed to obtain the subdirectory result. A passing validator does not guarantee catalog admission.
 
 See [the release checklist](docs/release/checklist.md),
-[Paseo submission draft](docs/release/paseo-submission.md),
+[Paseo listing update guide](docs/release/paseo-submission.md),
 [Hermes catalog entry](docs/release/hermes-catalog.yaml),
 [Hermes review disclosure](docs/release/hermes-pr-body.md), and
 [Hermes installation details](docs/hermes-plugin.md).
-Paseo requires a current UI image for listing review; the submission draft links
-existing repository screenshots for the reviewer to check.
+Paseo requires a current UI image for listing review. The plugin package includes
+the Preview screenshot and demo used above.
 
 Official policies: [Paseo publishing](https://paseo.sh/docs/plugins/publishing),
 [Paseo review](https://github.com/getpaseo/plugins/blob/main/REVIEW.md),
