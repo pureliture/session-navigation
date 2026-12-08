@@ -4,7 +4,7 @@
 
 Session Navigation puts a list of replies and tool runs beside your Paseo chat. Pick an earlier item and open **Preview** to read it without scrolling back. No adapter needed.
 
-**English** · [한국어](docs/README.ko.md) · [Install in Paseo](#paseo-plugin) · [OMP and Hermes](#installation)
+[Install in Paseo](#paseo-plugin) · [OMP and Hermes](#installation)
 
 ![A Paseo chat beside the Session Navigation list, with an earlier test result open in Preview.](docs/media/session-navigation-hero.en.jpg)
 
@@ -59,6 +59,8 @@ With a compatible adapter, **Hide** shortens what goes to the AI next. **Preview
 - Append a bounded full-candidate ID note strictly after non-mutation tool execution once >=32 KiB of newly added eligible output has accumulated (re-arming on cleanup or +100 KiB intra-turn growth, never on user/chat-only requests or context-occupancy %, and suppressing post-Unhide growth). The note is not saved to history; the agent batch-cleans unneeded IDs directly without a preliminary `list_context_items` call.
 - Rule-based Hide retains key assignments and evidence. Use `manage_context(action=hide, keep_lines=[...])` to select original lines to retain. See [behavior and measurement limits](docs/evaluation/improvements.md).
 - Show usage supplied by the host, or `—` when unavailable. Estimated changes to the next request are distinct from measured usage.
+
+[Korean documentation](docs/README.ko.md)
 
 </details>
 

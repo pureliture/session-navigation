@@ -9,11 +9,6 @@
     "assets/preview-original.png",
     "assets/compare-hidden-output.jpg"
   ],
-  "translations": {
-    "ko": {
-      "description": "Paseo 채팅을 거슬러 올라가지 않고도 앞서 본 답변과 도구 실행 결과를 다시 찾으세요. 채팅 옆 목록에서 바로 열 수 있습니다."
-    }
-  },
   "requirements": {
     "paseo": ">=0.15.3"
   }
