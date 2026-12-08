@@ -1,28 +1,34 @@
-<div align="center">
+# Session Navigation
 
-<h1>Session Navigation</h1>
+**Find an earlier answer or test result in your Paseo chat.**
 
-<h3>Find an earlier answer or test result in your Paseo chat</h3>
+Use the list beside the chat instead of scrolling back. Choose an item and open **Preview** to read it. No adapter needed.
 
-<p><b>English</b> · <a href="docs/README.ko.md">한국어</a></p>
+**English** · [한국어](docs/README.ko.md) · [Install in Paseo](#paseo-plugin) · [OMP and Hermes](#installation)
 
-<p><a href="#demo">See how it works</a> · <a href="#paseo-plugin">Install in Paseo</a> · <a href="#installation">OMP and Hermes</a></p>
+[![Find that failed test: select Test: cart and read its assertion error in Preview.](paseo-plugin/assets/failed-test-cover.png)](paseo-plugin/assets/list-to-preview.mp4)
 
-</div>
+[Watch the 24-second demo](paseo-plugin/assets/list-to-preview.mp4) · [See the full panel](paseo-plugin/assets/failed-test-preview.png)
 
-## What is Session Navigation?
+## Paseo plugin
 
-Instead of scrolling back through a long chat, use the list next to it. Pick an earlier answer or test run, then open **Preview** to read it. You can do this without an adapter.
+On the machine running your Paseo daemon, use **Paseo 0.15.3+** and **Node.js 22.13+**. Turn on **Settings → Plugins → Enable plugins** for that host. No Python installation is needed.
 
-With the Oh My Pi (OMP) or Hermes adapter, you can also shorten a long result in the next request to the AI. The original stays in your history, and you can put it back without running the tool again.
+```bash
+paseo plugin add pureliture/session-navigation
+```
 
-## Demo
+1. If Paseo asks whether to allow the plugin, choose **Allow**.
+2. Open an existing chat. In the right-hand **Explorer**, choose **+ → Session navigation**.
+3. Expand the tool group if needed, select an item and open **Preview** at the bottom if it is closed. For a test run, look under **Output**.
 
-**Find out why a test failed.** In this sample chat, select **Test: cart** and open **Preview** to see the assertion error under **Output**. [Watch the short demo](paseo-plugin/assets/list-to-preview.mp4).
+You don't need an adapter to browse or read results. **Hide** and **Summarize** require a compatible OMP or Hermes adapter and an eligible item. You can also open the panel from **Cmd/Ctrl+K → Open session navigation**, or with **/nav**.
 
-<img src="paseo-plugin/assets/failed-test-preview.png" width="520" alt="The Test: cart result in the Session navigation list and its original assertion error in Preview." />
+The command installs the reviewed version from the [official Paseo listing](https://paseo.sh/plugins/pureliture/session-navigation), not the latest source checkout. See the [Paseo technical guide](docs/paseo-plugin.md) for advanced behavior and troubleshooting.
 
-**Hide and restore a long result (adapter required).** **Hide** shortens what goes to the AI next; it does not delete the original. [Compare the shorter text with the original in Preview](paseo-plugin/assets/hide-preview.png), then **Unhide** to restore it. [Watch Hide and Unhide](docs/media/hide-restore.mp4).
+## Hide and restore a long result
+
+With a compatible adapter, **Hide** shortens what goes to the AI next; it does not delete the original. [Compare the shorter text with the original in Preview](paseo-plugin/assets/hide-preview.png), then **Unhide** to restore it. [Watch Hide and Unhide](docs/media/hide-restore.mp4).
 
 ## Features
 
@@ -43,23 +49,7 @@ engine remains available for Hermes. The former `session-navigation` CLI and
 `session-navigation-daemon` entry points have been retired; upgrade host packages
 instead of installing standalone CLI executables.
 
-### Paseo plugin
-
-On the machine running your Paseo daemon, use **Paseo 0.15.3+** and **Node.js 22.13+**. Turn on **Settings → Plugins → Enable plugins** for that host. No Python installation is needed.
-
-```bash
-paseo plugin add pureliture/session-navigation
-```
-
-1. If Paseo asks whether to allow the plugin, choose **Allow**.
-2. Open an existing chat. In the right-hand **Explorer**, choose **+ → Session navigation**.
-3. Expand the tool group if needed, select an item and open **Preview** at the bottom if it is closed. For a test run, look under **Output**.
-
-You don't need an adapter to browse or read results. **Hide** and **Summarize** require a compatible OMP or Hermes adapter and an eligible item. You can also open the panel from **Cmd/Ctrl+K → Open session navigation**, or with **/nav**.
-
-The command installs the reviewed version from the [official Paseo listing](https://paseo.sh/plugins/pureliture/session-navigation), not the latest source checkout. See the [Paseo technical guide](docs/paseo-plugin.md) for advanced behavior and troubleshooting.
-
-#### Install from a source checkout (development)
+### Install from a source checkout (development)
 
 From a reviewed checkout, install the development dependencies and add the local plugin directory:
 

@@ -1,28 +1,34 @@
-<div align="center">
+# Session Navigation
 
-<h1>Session Navigation</h1>
+**Paseo에서 전에 본 답변이나 테스트 결과를 다시 찾으세요.**
 
-<h3>Paseo 채팅에서 전에 본 답변이나 테스트 결과를 다시 찾으세요</h3>
+긴 채팅을 위로 계속 올릴 필요 없이, 채팅 옆 목록에서 항목을 고르고 **Preview**를 열어 내용을 읽으세요. 미리보기에 별도 어댑터는 필요 없습니다.
 
-<p><a href="../README.md">English</a> · <b>한국어</b></p>
+[English](../README.md) · **한국어** · [Paseo에 설치](#paseo-플러그인) · [OMP와 Hermes](#설치)
 
-<p><a href="#demo">사용 장면 보기</a> · <a href="#paseo-플러그인">Paseo에 설치</a> · <a href="#설치">OMP와 Hermes</a></p>
+[![실패한 테스트 찾기: Test: cart를 선택하고 Preview에서 오류를 확인합니다.](../paseo-plugin/assets/failed-test-cover.png)](../paseo-plugin/assets/list-to-preview.mp4)
 
-</div>
+[24초 시연 보기](../paseo-plugin/assets/list-to-preview.mp4) · [패널 전체 화면 보기](../paseo-plugin/assets/failed-test-preview.png)
 
-## Session Navigation은 무엇인가요?
+## Paseo 플러그인
 
-긴 채팅을 위로 계속 올리는 대신 채팅 옆 목록을 열어 보세요. 답변이나 테스트 결과를 고르고 **Preview**를 열면 내용을 읽을 수 있습니다. 미리보기에는 별도 어댑터가 필요하지 않습니다.
+Paseo를 실행하는 컴퓨터에 **Paseo 0.15.3 이상**과 **Node.js 22.13 이상**이 필요합니다. 해당 호스트의 **Settings → Plugins → Enable plugins**를 켜세요. Python은 설치하지 않아도 됩니다.
 
-Oh My Pi(OMP) 또는 Hermes 어댑터를 쓰면 긴 결과를 줄여서 다음번 AI에게 보낼 수 있습니다. 원본은 기록에 남으며, 도구를 다시 실행하지 않고 되돌릴 수 있습니다.
+```bash
+paseo plugin add pureliture/session-navigation
+```
 
-## Demo
+1. Paseo에서 플러그인을 허용할지 묻는다면 **Allow**를 누르세요.
+2. 기존 채팅을 열고 오른쪽 **Explorer**에서 **+ → Session navigation**을 선택하세요.
+3. 필요하면 도구 묶음을 펼치고 항목을 고르세요. 아래쪽 **Preview**가 닫혀 있으면 여세요. 테스트 결과는 **Output**에서 확인할 수 있습니다.
 
-**테스트가 왜 실패했는지 찾기.** 예시 채팅에서 **Test: cart**를 고른 뒤 **Preview**를 열면 **Output**에서 오류를 읽을 수 있습니다. [짧은 시연 보기](../paseo-plugin/assets/list-to-preview.mp4).
+목록을 보거나 결과를 읽을 때는 어댑터가 필요하지 않습니다. **Hide**와 **Summarize**는 호환되는 OMP 또는 Hermes 어댑터와 지원되는 항목이 필요합니다. **Cmd/Ctrl+K → Open session navigation** 또는 **/nav**로도 목록을 열 수 있습니다.
 
-<img src="../paseo-plugin/assets/failed-test-preview.png" width="520" alt="Session navigation 목록에서 고른 Test: cart 항목과 Preview에 표시된 원래 테스트 오류." />
+이 명령은 최신 소스가 아니라 [Paseo 공식 목록](https://paseo.sh/plugins/pureliture/session-navigation)의 검토된 버전을 설치합니다. 다른 설정이나 문제 해결 방법은 [Paseo 기술 안내](paseo-plugin.md)를 참고하세요.
 
-**긴 결과 숨기고 복원하기(어댑터 필요).** **Hide**는 다음번 AI에게 보낼 내용을 줄이며 원본은 삭제하지 않습니다. [Preview에서 원본과 AI에게 보낼 내용을 비교](../paseo-plugin/assets/hide-preview.png)한 다음, **Unhide**로 되돌리세요. [숨기기와 복원 시연 보기](media/hide-restore.mp4).
+## 긴 결과 숨기고 되돌리기
+
+호환 어댑터를 쓰면 **Hide**로 다음번 AI에게 보낼 내용을 줄일 수 있습니다. 원본은 삭제하지 않습니다. [Preview에서 원본과 AI에게 보낼 내용을 비교](../paseo-plugin/assets/hide-preview.png)한 다음, **Unhide**로 되돌리세요. [숨기기와 복원 시연 보기](media/hide-restore.mp4).
 
 ## 주요 기능
 
@@ -45,23 +51,7 @@ Paseo와 OMP는 번들에 포함된 **공통 TypeScript 엔진**을 사용하므
 Hermes는 **Python 엔진과 어댑터를 포함한 Python 플러그인**을 사용합니다.
 이전 독립 CLI/데몬 실행 파일은 폐기됐으며 새 설치에는 공통 CLI를 설치하지 않습니다.
 
-### Paseo 플러그인
-
-Paseo를 실행하는 컴퓨터에 **Paseo 0.15.3 이상**과 **Node.js 22.13 이상**이 필요합니다. 해당 호스트의 **Settings → Plugins → Enable plugins**를 켜세요. Python은 설치하지 않아도 됩니다.
-
-```bash
-paseo plugin add pureliture/session-navigation
-```
-
-1. Paseo에서 플러그인을 허용할지 묻는다면 **Allow**를 누르세요.
-2. 기존 채팅을 열고 오른쪽 **Explorer**에서 **+ → Session navigation**을 선택하세요.
-3. 필요하면 도구 묶음을 펼치고 항목을 고르세요. 아래쪽 **Preview**가 닫혀 있으면 여세요. 테스트 결과는 **Output**에서 확인할 수 있습니다.
-
-목록을 보거나 결과를 읽을 때는 어댑터가 필요하지 않습니다. **Hide**와 **Summarize**는 호환되는 OMP 또는 Hermes 어댑터와 지원되는 항목이 필요합니다. **Cmd/Ctrl+K → Open session navigation** 또는 **/nav**로도 목록을 열 수 있습니다.
-
-이 명령은 최신 소스가 아니라 [Paseo 공식 목록](https://paseo.sh/plugins/pureliture/session-navigation)의 검토된 버전을 설치합니다. 다른 설정이나 문제 해결 방법은 [Paseo 기술 안내](paseo-plugin.md)를 참고하세요.
-
-#### 개발용 소스 설치
+### 개발용 소스 설치
 
 검토한 소스에서 개발 의존성을 설치한 뒤 로컬 플러그인 디렉터리를 추가하세요.
 
