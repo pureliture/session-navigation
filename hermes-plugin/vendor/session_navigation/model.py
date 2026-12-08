@@ -199,11 +199,19 @@ class MutationResult:
 
 
 @dataclass(frozen=True)
+class ExcerptLinePreview:
+    """Bounded exact fragments selected from one overlong source line."""
+    line_index: int
+    spans: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True)
 class SpanChoice:
     """Selected excerpt lines and optional summary payload."""
     lines: tuple[str, ...]
     source: str
     summary_text: dict[str, Any] | None = None
+    previews: tuple[ExcerptLinePreview, ...] = ()
 
 
 @dataclass(frozen=True)

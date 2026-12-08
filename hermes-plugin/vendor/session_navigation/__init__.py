@@ -6,6 +6,7 @@ from session_navigation.engine import SessionNavigationEngine
 from session_navigation.model import (
     ContextItem,
     EngineConfig,
+    ExcerptLinePreview,
     ItemMetadata,
     MutationResult,
     ReplacementPlan,
@@ -54,6 +55,7 @@ __all__ = [
     "SessionNavigationEngine",
     "ContextItem",
     "EngineConfig",
+    "ExcerptLinePreview",
     "ItemMetadata",
     "LFMUnavailable",
     "MemoryContextStore",
