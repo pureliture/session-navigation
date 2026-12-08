@@ -5,6 +5,7 @@
   "engines": { "node": ">=22.13" },
   "icon": "assets/icon.png",
   "media": [
+    "assets/failed-test-cover.png",
     "assets/failed-test-preview.png",
     "assets/list-to-preview.mp4",
     "assets/hide-preview.png"
