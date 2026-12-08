@@ -12,6 +12,6 @@ Paseo 채팅에서 앞서 본 답변이나 도구 실행 결과를 다시 찾으
 
 ## 설치 조건과 데이터
 
-Paseo 데몬에 Paseo 0.15.3 이상과 Node.js 22.13 이상이 필요합니다. 설치 전 해당 호스트의 플러그인 기능을 켜세요. 미리보기에 별도의 CLI, Python, API 키는 필요하지 않습니다. 설정이 막히면 [설치 안내](https://github.com/pureliture/session-navigation/blob/main/docs/README.ko.md#paseo-플러그인)를 참고하세요.
+Paseo 데몬에 Paseo 0.15.3 이상과 Node.js 22.13 이상이 필요합니다. 설치 전 Paseo **Settings**에서 **Host** 아래 **Plugins**로 이동한 뒤, Plugins 페이지의 **⋯** 메뉴에서 **Turn on plugins**를 누르세요. 미리보기에 별도의 CLI, Python, API 키는 필요하지 않습니다. 도움이 필요하면 [설치 안내](https://github.com/pureliture/session-navigation/blob/main/docs/README.ko.md#paseo-플러그인)를 참고하세요.
 
 로컬 대화 기록을 읽고 원본, 줄인 텍스트, 숨김 상태를 로컬 데이터베이스에 저장합니다. 호스트 간에는 동기화하지 않습니다. **Summarize**를 누르면 어댑터가 선택한 원본을 해당 세션의 모델 제공자에게 보낼 수 있습니다.

@@ -19,7 +19,9 @@ Paseo 채팅 옆에 답변과 도구 실행 결과가 목록으로 표시됩니�
 
 ## Paseo 플러그인
 
-Paseo를 실행하는 컴퓨터에 **Paseo 0.15.3 이상**과 **Node.js 22.13 이상**이 필요합니다. 해당 호스트의 **Settings → Plugins → Enable plugins**를 켜세요. Python은 설치하지 않아도 됩니다.
+Paseo를 실행하는 컴퓨터에 **Paseo 0.15.3 이상**과 **Node.js 22.13 이상**이 필요합니다. Python은 설치하지 않아도 됩니다.
+
+Paseo의 **Settings**에서 **Host** 아래 **Plugins**로 이동하세요. Plugins 페이지 오른쪽 위 **⋯**를 열고 **Turn on plugins**를 누르세요. **Turn off plugins**가 보이면 이미 켜져 있습니다.
 
 ```bash
 paseo plugin add pureliture/session-navigation

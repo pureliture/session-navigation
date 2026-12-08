@@ -12,6 +12,6 @@ With a compatible Oh My Pi or Hermes adapter, you can **Hide** or **Summarize** 
 
 ## Requirements and data
 
-The daemon needs Paseo 0.15.3 or later and Node.js 22.13 or later. Turn on plugins for your Paseo host before installing. No separate CLI, Python runtime or API key is needed for Preview. See the [installation guide](https://github.com/pureliture/session-navigation#paseo-plugin) for help with setup.
+The daemon needs Paseo 0.15.3 or later and Node.js 22.13 or later. Before installing, go to Paseo **Settings**, select **Plugins** under **Host**, and choose **Turn on plugins** from the **⋯** menu on the Plugins page. No separate CLI, Python runtime or API key is needed for Preview. See the [installation guide](https://github.com/pureliture/session-navigation#paseo-plugin) for help with setup.
 
 Session navigation reads local session history and stores originals, shortened text and hide state in a local database. It does not sync that data between hosts. If you choose **Summarize**, the adapter may send the selected original to the model provider configured for that session.

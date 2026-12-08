@@ -19,7 +19,9 @@ Session Navigation puts a list of replies and tool runs beside your Paseo chat. 
 
 ## Paseo plugin
 
-On the machine running your Paseo daemon, use **Paseo 0.15.3+** and **Node.js 22.13+**. Turn on **Settings → Plugins → Enable plugins** for that host. No Python installation is needed.
+On the machine running Paseo, use **Paseo 0.15.3+** and **Node.js 22.13+**. No Python installation is needed.
+
+In Paseo **Settings**, select **Plugins** under **Host**. Open the **⋯** menu at the top right of the Plugins page and choose **Turn on plugins**. If the menu says **Turn off plugins**, they’re already on.
 
 ```bash
 paseo plugin add pureliture/session-navigation
