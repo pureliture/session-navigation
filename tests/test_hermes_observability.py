@@ -4,6 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from datetime import datetime
+
+import pytest
 from types import SimpleNamespace
 
 from _adapter_loader import hermes_adapter
@@ -282,3 +285,205 @@ def test_intent_cache_is_scoped_to_prevent_cross_session_reuse():
     assert state.intent_llm.count == 2
     assert adapter.factories._classify_cleanup_intent(state, "Please inspect the file.", "turn-1", scope_one) == "cleanup_allowed"
     assert state.intent_llm.count == 2
+
+
+def _manage_error_event_fields(caplog):
+    lines = [record.getMessage() for record in caplog.records if "event=manage_context.error" in record.getMessage()]
+    return [
+        dict(part.split("=", 1) for part in line.split()[1:] if "=" in part)
+        for line in lines
+    ], lines
+
+
+@pytest.mark.parametrize(
+    ("raw", "normalized", "stage"),
+    [
+        ("tool_call_ids_required", "target_ids_required", "validate"),
+        ("missing_tool_call_id", "missing_target_id", "validate"),
+        ("protected_error", "protected_error", "gate"),
+        ("summary_deadline", "summary_deadline", "timeout"),
+        ("version_conflict", "version_conflict", "engine"),
+    ],
+)
+def test_manage_error_stage_and_code_mapping(raw, normalized, stage):
+    assert adapter.diagnostics.normalize_manage_error_code(raw) == normalized
+    assert adapter.diagnostics.classify_manage_error_stage(raw) == stage
+
+
+def test_manage_error_event_schema_is_bounded_and_redacted(caplog):
+    ctx, _state = _register_with_llm(None)
+    session = "raw-session-secret-001"
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    result = json.loads(ctx.tools["manage_context"]["handler"]({}, session_id=session))
+    assert result["error"] == "tool_call_ids_required"
+    events, lines = _manage_error_event_fields(caplog)
+    assert len(events) == 1
+    fields = events[0]
+    assert set(fields) == {
+        "event", "at", "code", "tool", "mode", "duration_ms", "adapter",
+        "hermes_version", "plugin_version", "session_hash", "stage",
+    }
+    assert fields["event"] == "manage_context.error"
+    datetime.fromisoformat(fields["at"].replace("Z", "+00:00"))
+    assert fields["code"] == "target_ids_required"
+    assert fields["tool"] == "manage_context"
+    assert fields["mode"] == "auto"
+    assert fields["duration_ms"].isdigit()
+    assert fields["adapter"] == "hermes"
+    assert fields["hermes_version"]
+    assert fields["plugin_version"] == "0.1.0"
+    assert fields["session_hash"] == hashlib.sha256(session.encode()).hexdigest()[:12]
+    assert fields["stage"] == "validate"
+    line = lines[0]
+    assert len(line) <= adapter.diagnostics.MAX_MANAGE_ERROR_EVENT_CHARS
+    assert session not in line
+    assert "tool_call_id" not in line
+    assert "message" not in line
+    assert "body" not in line
+
+
+def test_manage_batch_gate_error_event_has_no_call_id_or_body(caplog):
+    ctx, _state = _register_with_llm(None)
+    session = "gate-session"
+    call_id = "raw-call-001"
+    _seed(ctx, session, [(call_id, "tiny body secret")])
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    result = json.loads(ctx.tools["manage_context"]["handler"](
+        {"tool_call_ids": [call_id], "action": "hide"}, session_id=session,
+    ))
+    assert result["failed"] == 1
+    assert result["items"][0]["error"] == "not_long"
+    events, lines = _manage_error_event_fields(caplog)
+    assert len(events) == 1
+    fields = events[0]
+    assert fields["code"] == "not_long"
+    assert fields["tool"] == "batch"
+    assert fields["mode"] == "hide"
+    assert fields["stage"] == "gate"
+    line = lines[0]
+    assert call_id not in line
+    assert "tiny body secret" not in line
+    assert "tool_call_id" not in line
+    assert "message" not in line
+    assert "body" not in line
+
+
+def test_direct_hide_and_unhide_error_events_use_controlled_tool_names(caplog):
+    ctx, _state = _register_with_llm(None)
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    hide_result = json.loads(ctx.tools["hide_context"]["handler"]({}, session_id="direct-hide"))
+    unhide_result = json.loads(ctx.tools["unhide_context"]["handler"]({}, session_id="direct-unhide"))
+    assert hide_result["error"] == "missing_tool_call_id"
+    assert unhide_result["error"] == "not_found"
+    events, _lines = _manage_error_event_fields(caplog)
+    assert len(events) == 2
+    assert events[0]["tool"] == "hide"
+    assert events[0]["mode"] == "hide"
+    assert events[0]["code"] == "missing_target_id"
+    assert events[0]["stage"] == "validate"
+    assert events[1]["tool"] == "unhide"
+    assert events[1]["mode"] == "restore"
+    assert events[1]["code"] == "not_found"
+    assert events[1]["stage"] == "validate"
+
+
+def test_error_telemetry_failure_does_not_change_tool_result(monkeypatch):
+    ctx, _state = _register_with_llm(None)
+    calls = []
+
+    def broken_log_event(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise RuntimeError("logging backend unavailable")
+
+    monkeypatch.setattr(adapter.diagnostics, "log_event", broken_log_event)
+    result = json.loads(ctx.tools["manage_context"]["handler"]({}, session_id="best-effort"))
+    assert result == {"ok": False, "error": "tool_call_ids_required", "status": "failed", "retryable": False}
+    assert len(calls) == 1
+
+
+def test_tool_execution_exception_is_logged_and_rewritten_control_flow_is_preserved(monkeypatch, caplog):
+    ctx, _state = _register_with_llm(None)
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+
+    def timeout_compact(*_args, **_kwargs):
+        raise TimeoutError("sensitive timeout detail")
+
+    monkeypatch.setattr(adapter.factories, "_engine_compact", timeout_compact)
+    with pytest.raises(TimeoutError, match="sensitive timeout detail"):
+        ctx.tools["hide_context"]["handler"]({"tool_call_id": "raw-call-002"}, session_id="exception-session")
+    events, lines = _manage_error_event_fields(caplog)
+    assert len(events) == 1
+    fields = events[0]
+    assert fields["code"] == "timeout"
+    assert fields["tool"] == "hide"
+    assert fields["mode"] == "hide"
+    assert fields["stage"] == "timeout"
+    assert "sensitive timeout detail" not in lines[0]
+    assert "raw-call-002" not in lines[0]
+
+
+def test_manage_error_event_normalizes_oversized_or_invalid_fields(caplog):
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    adapter.diagnostics.log_manage_context_error(
+        adapter.factories.logger,
+        code="not a safe code " + "x" * 500,
+        tool="unexpected-tool",
+        mode="unexpected-mode",
+        duration_ms=10**30,
+        session_id="session-" + "x" * 1000,
+        adapter="a" * 100,
+        hermes_version="9" * 500,
+        plugin_version="0" * 500,
+    )
+    events, lines = _manage_error_event_fields(caplog)
+    assert len(events) == 1
+    fields = events[0]
+    assert fields["code"] == "error"
+    assert fields["tool"] == "manage_context"
+    assert fields["mode"] == "auto"
+    assert fields["duration_ms"] == "86400000"
+    assert fields["adapter"] == "hermes"
+    assert fields["hermes_version"] == "unknown"
+    assert fields["plugin_version"] == "unknown"
+    assert len(fields["session_hash"]) == 12
+    assert len(lines[0]) <= adapter.diagnostics.MAX_MANAGE_ERROR_EVENT_CHARS
+
+
+def test_manage_error_logs_tool_exception_and_reraises(monkeypatch, caplog):
+    ctx, _state = _register_with_llm(None)
+    session = "exception-secret-session"
+
+    def _raise_compact(*_args, **_kwargs):
+        raise RuntimeError("sensitive exception text")
+
+    monkeypatch.setattr(adapter.factories, "_engine_compact", _raise_compact)
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    with pytest.raises(RuntimeError):
+        ctx.tools["hide_context"]["handler"]({"tool_call_id": "secret-call-id"}, session_id=session)
+    events, lines = _manage_error_event_fields(caplog)
+    assert len(events) == 1
+    fields = events[0]
+    assert fields["code"] == "runtimeerror"
+    assert fields["tool"] == "hide"
+    assert fields["mode"] == "hide"
+    assert fields["stage"] == "unknown"
+    assert "sensitive exception text" not in lines[0]
+    assert "secret-call-id" not in lines[0]
+    assert session not in lines[0]
+
+
+def test_direct_summarize_error_maps_to_batch_tool(caplog):
+    ctx, _state = _register_with_llm(SequenceLlm())
+    session = "summarize-secret-session"
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    result = json.loads(ctx.tools["summarize_context"]["handler"]({}, session_id=session))
+    assert result["ok"] is False
+    assert result["error"] == "missing_tool_call_id"
+    events, lines = _manage_error_event_fields(caplog)
+    assert len(events) == 1
+    fields = events[0]
+    assert fields["code"] == "missing_target_id"
+    assert fields["tool"] == "batch"
+    assert fields["mode"] == "summarize"
+    assert fields["stage"] == "validate"
+    assert session not in lines[0]
