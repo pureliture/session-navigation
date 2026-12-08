@@ -38,7 +38,7 @@
     "yaml": "2.9.1",
     "zod": "^4.4.3"
   },
-  "description": "Browse, hide, summarize and restore session context from Paseo Explorer.",
+  "description": "Find an earlier answer or test result in a list next to your Paseo chat, then open Preview to read it.",
   "license": "MIT",
   "repository": {
     "type": "git",

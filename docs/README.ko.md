@@ -1,86 +1,28 @@
 <div align="center">
 
-<img src="https://capsule-render.vercel.app/api?type=waving&amp;color=0:38bdf8,50:2563eb,100:312e81&amp;height=220&amp;section=header&amp;text=Session%20Navigation&amp;fontSize=52&amp;fontColor=ffffff&amp;animation=fadeIn&amp;fontAlignY=40" alt="Session Navigation" width="100%" />
+<h1>Session Navigation</h1>
 
-<h3>긴 AI 에이전트 세션을 탐색하고,<br/>필요한 컨텍스트를 숨기고 다시 복원하는 도구</h3>
-
-<p>
-  <img src="https://img.shields.io/badge/Paseo-0.15.3-2563eb?style=for-the-badge" alt="검증한 Paseo 버전: 0.15.3" />
-  <img src="https://img.shields.io/badge/Node-22.13%2B-0e7490?style=for-the-badge&amp;logo=node.js&amp;logoColor=white" alt="Paseo용 Node 22.13 이상" />
-  <img src="https://img.shields.io/badge/license-MIT-312e81?style=for-the-badge" alt="MIT 라이선스" />
-</p>
+<h3>Paseo 채팅에서 전에 본 답변이나 테스트 결과를 다시 찾으세요</h3>
 
 <p><a href="../README.md">English</a> · <b>한국어</b></p>
 
-<p>
-  <a href="#demo">데모</a> ·
-  <a href="#주요-기능">주요 기능</a> ·
-  <a href="#설치">설치</a> ·
-  <a href="#사용법">사용법</a> ·
-  <a href="#데이터와-안전-경계">데이터와 안전</a> ·
-  <a href="#구조">구조</a> ·
-  <a href="#배포--게시-계획">배포</a>
-</p>
+<p><a href="#demo">사용 장면 보기</a> · <a href="#paseo-플러그인">Paseo에 설치</a> · <a href="#설치">OMP와 Hermes</a></p>
 
 </div>
 
-<img src="https://capsule-render.vercel.app/api?type=rect&amp;color=0:38bdf8,50:2563eb,100:312e81&amp;height=3" width="100%" alt="" />
-
 ## Session Navigation은 무엇인가요?
 
-긴 AI 에이전트 세션의 컨텍스트를 숨기고, 요약하고, 다시 복원하는 호스트 중립 엔진입니다.
-Paseo의 우측 Explorer 패널, OMP(oh-my-pi) 확장, Hermes 플러그인에서 사용합니다.
-원본 대화 기록을 삭제하지 않고 **모델에 보내는 요청 사본만** 바꿉니다.
+긴 채팅을 위로 계속 올리는 대신 채팅 옆 목록을 열어 보세요. 답변이나 테스트 결과를 고르고 **Preview**를 열면 내용을 읽을 수 있습니다. 미리보기에는 별도 어댑터가 필요하지 않습니다.
 
-현재 소스 체크아웃으로 설치할 수 있습니다. npm·PyPI·공식 플러그인 카탈로그에
-게시된 릴리스가 있다는 뜻은 아닙니다. 아래 Git 설치 예시는 이 기능이 `main`에
-병합된 뒤를 기준으로 하며, 재현 가능한 설치에는 검토한 커밋이나 릴리스 태그를 사용하세요.
-
-| 사용자가 겪는 문제 | Session Navigation의 방식 |
-| --- | --- |
-| 긴 세션에서 필요한 대화를 찾기 어려움 | 대화와 도구 결과를 outline으로 탐색·Preview하고 식별 가능한 항목은 로드된 채팅 범위의 위치로 이동 |
-| 완료한 도구 결과가 다음 요청의 컨텍스트를 차지함 | 지원하는 결과를 숨기거나 요약하고 예상 변화를 표시 |
-| 숨긴 내용을 다시 확인해야 함 | 원본과 대체문을 Preview하고 원본을 복원 |
+Oh My Pi(OMP) 또는 Hermes 어댑터를 쓰면 긴 결과를 줄여서 다음번 AI에게 보낼 수 있습니다. 원본은 기록에 남으며, 도구를 다시 실행하지 않고 되돌릴 수 있습니다.
 
 ## Demo
 
-현재 네 버튼 헤더와 채팅 메시지·도구 그룹을 보여주는 합성 Paseo 세션입니다.
-실제 대화 데이터는 포함하지 않습니다.
+**테스트가 왜 실패했는지 찾기.** 예시 채팅에서 **Test: cart**를 고른 뒤 **Preview**를 열면 **Output**에서 오류를 읽을 수 있습니다. [짧은 시연 보기](../paseo-plugin/assets/list-to-preview.mp4).
 
-![채팅과 도구 그룹 옆에 표시된 Session Navigator 아웃라인](media/01-outline-hero.png)
+<img src="../paseo-plugin/assets/failed-test-preview.png" width="520" alt="Session navigation 목록에서 고른 Test: cart 항목과 Preview에 표시된 원래 테스트 오류." />
 
-**로드된 대화 위치로 이동:** 사용 가능한 ID/identity가 있는 outline 행을 선택하면 행이 마운트됐거나 현재 로드된 채팅 범위에서 도달 가능할 때 해당 메시지로 이동합니다. 오래된 기록이 필요한 deep jump는 best-effort이며 시간 제한이 있습니다. [jump 계약](#jump-to-chat-계약)을 참고하세요.
-[MP4 보기](media/outline-jump.mp4).
-
-https://github.com/user-attachments/assets/c62c89f8-5fa4-42bb-9558-c8e1d401f289
-
-**완료한 도구 그룹 숨기기와 복원:** 하단에 다음 요청의 예상 감소량을 표시합니다.
-Unhide는 도구를 다시 실행하지 않고 원본을 복원합니다. `next ≈`는 새로 측정한
-컨텍스트 사용량이 아닌 추정치입니다. [MP4 보기](media/hide-restore.mp4).
-
-https://github.com/user-attachments/assets/2150dbbb-d2a3-433e-8b30-c31101646183
-
-<details>
-<summary>스크린샷 더 보기: Hide, Preview, 빈 상태</summary>
-
-**Hide 후 선택된 그룹:** 하단에 `next ≈ −3.9K` 토큰을 예상합니다.
-
-![Selected hidden group and its next-request estimate](media/02-hide-estimate.png)
-
-**숨긴 행:** 그룹이 접히고 절약된 컨텍스트 표시가 나타납니다.
-
-![Hidden tool group with its saved-context indicator](media/03-hide-applied.png)
-
-**읽기 전용 Preview:** 컨텍스트에 남는 내용과 보존된 원문을 확인합니다.
-[원본 출력 상세](media/06-preview-output.png).
-
-![숨긴 합성 메시지와 보존된 원문, Unhide 컨트롤이 보이는 Preview](media/04-preview-original.png)
-
-**표시 중인 세션이 없는 경우:** 세션을 열면 outline이 보이는 대화를 따라갑니다.
-
-![Unbound navigator beside a new agent tab](media/05-unbound-empty.png)
-
-</details>
+**긴 결과 숨기고 복원하기(어댑터 필요).** **Hide**는 다음번 AI에게 보낼 내용을 줄이며 원본은 삭제하지 않습니다. [Preview에서 원본과 AI에게 보낼 내용을 비교](../paseo-plugin/assets/hide-preview.png)한 다음, **Unhide**로 되돌리세요. [숨기기와 복원 시연 보기](media/hide-restore.mp4).
 
 ## 주요 기능
 
@@ -103,39 +45,31 @@ Paseo와 OMP는 번들에 포함된 **공통 TypeScript 엔진**을 사용하므
 Hermes는 **Python 엔진과 어댑터를 포함한 Python 플러그인**을 사용합니다.
 이전 독립 CLI/데몬 실행 파일은 폐기됐으며 새 설치에는 공통 CLI를 설치하지 않습니다.
 
-### Paseo 플러그인만 설치
+### Paseo 플러그인
 
-SDK와 실제 검증 대상은 **Paseo 0.15.3**이며 manifest는 `>=0.15.3`을 요구합니다.
-다른 버전은 별도로 검증하지 않았습니다. 데몬의 Node는 **22.13 이상**이어야 합니다.
-22.13에서는 Worker 빌드·테스트를 확인했지만 전체 데몬/UI acceptance는 검증하지 않았습니다.
-내장 TypeScript Worker를 사용하므로 Python은 필요하지 않습니다.
-
-Paseo 설정 최상위에 `pluginsEnabled: true`를 지정하고 데몬을 재시작하세요.
-npm 게시와 레지스트리 승인 이후의 표준 설치는 다음과 같습니다.
+Paseo를 실행하는 컴퓨터에 **Paseo 0.15.3 이상**과 **Node.js 22.13 이상**이 필요합니다. 해당 호스트의 **Settings → Plugins → Enable plugins**를 켜세요. Python은 설치하지 않아도 됩니다.
 
 ```bash
 paseo plugin add pureliture/session-navigation
 ```
 
-레지스트리 승인 전에는 게시된 npm 버전을 직접 지정합니다.
+1. Paseo에서 플러그인을 허용할지 묻는다면 **Allow**를 누르세요.
+2. 기존 채팅을 열고 오른쪽 **Explorer**에서 **+ → Session navigation**을 선택하세요.
+3. 필요하면 도구 묶음을 펼치고 항목을 고르세요. 아래쪽 **Preview**가 닫혀 있으면 여세요. 테스트 결과는 **Output**에서 확인할 수 있습니다.
 
-```bash
-paseo plugin add npm:@pureliterature/session-navigation-paseo@0.1.0
-```
+목록을 보거나 결과를 읽을 때는 어댑터가 필요하지 않습니다. **Hide**와 **Summarize**는 호환되는 OMP 또는 Hermes 어댑터와 지원되는 항목이 필요합니다. **Cmd/Ctrl+K → Open session navigation** 또는 **/nav**로도 목록을 열 수 있습니다.
 
-이 문서는 게시·승인이 완료됐다는 뜻이 아닙니다. npm 게시 전에는 소스 체크아웃에서
-의존성을 설치한 후 플러그인 디렉터리를 사용하세요. Git 폴더 직접 설치는 필요한
-`yaml` 런타임 의존성을 설치하지 않으므로 지원하지 않습니다. UI의 기존 상태를
-보존하기 위해 내부 ID는 `paseo-plugin`으로 유지합니다. Hide/Summarize에는 세션
-호스트의 어댑터가 필요합니다.
+이 명령은 최신 소스가 아니라 [Paseo 공식 목록](https://paseo.sh/plugins/pureliture/session-navigation)의 검토된 버전을 설치합니다. 다른 설정이나 문제 해결 방법은 [Paseo 기술 안내](paseo-plugin.md)를 참고하세요.
+
+#### 개발용 소스 설치
+
+검토한 소스에서 개발 의존성을 설치한 뒤 로컬 플러그인 디렉터리를 추가하세요.
 
 ```bash
 (cd paseo-plugin && npm ci)
 paseo plugin add "$PWD/paseo-plugin"
 paseo plugin ls
 ```
-
-Explorer의 **+ → Session navigation**을 선택하면 데스크톱, 모바일 컴팩트 웹, Paseo 0.15.3 모바일 클라이언트에서 **Follow visible session**으로 현재 워크스페이스의 활성 대화를 따라가거나 선택기로 에이전트를 고정할 수 있습니다. 네이티브 모바일에서 포커스된 세션이 없거나 검증되지 않은 호스트 버전인 경우 바인딩된 세션 선택기를 표시하며, 네이티브에서 행을 탭하면 채팅 스크롤 대신 **Preview**를 바로 엽니다. 웹의 비어 있거나 세션이 아닌 화면에는 **No session in view**를 표시합니다. **Cmd/Ctrl+K → Open session navigation**, **/nav**도 사용할 수 있습니다. 닫은 패널은 강제로 다시 열지 않으며 열려 있던 배치는 Paseo가 복원합니다. 갱신 뒤 이전 화면이 남으면 페이지 전체를 새로고침하세요.
 
 ### Jump-to-chat 계약
 
@@ -341,8 +275,8 @@ Python 패키지는 wheel/sdist가 빌드되지만 PyPI 게시 자동화는 아�
 OMP npm 패키지는 **0.1.1**을 대상으로 합니다. 아래 경로는 게시·승인 완료를 주장하지 않습니다.
 
 - **OMP:** npm `@pureliterature/manage-context-omp@0.1.1`.
-- **Paseo:** npm `@pureliterature/session-navigation-paseo@0.1.0` 게시 후 검토 레지스트리
-  `pureliture/session-navigation`으로 제출합니다. MIT LICENSE와 내장 Worker가 tarball에 포함됩니다.
+- **Paseo:** [공식 목록](https://paseo.sh/plugins/pureliture/session-navigation)에 검토된 Git 버전이 있습니다.
+  이 저장소에 변경 사항을 병합해도 공식 목록이나 설치 버전은 자동으로 바뀌지 않습니다.
 - **Hermes:** 공식 카탈로그에서 `subdir: hermes-plugin`과 **40자리 SHA**를 고정합니다.
   다섯 도구, `post_api_request`/`subagent_start` 훅,
   `llm_request`/`tool_request` 미들웨어 및 `>=0.20.1`을 선언합니다.
@@ -356,10 +290,10 @@ OMP npm 패키지는 **0.1.1**을 대상으로 합니다. 아래 경로는 게�
 기존 Hide를 유지합니다. Unhide는 도구 재실행 없이 정확한 원문을 복원합니다.
 
 실행 순서와 게시 명령은 [릴리스 체크리스트](release/checklist.md),
-[Paseo 제출 초안](release/paseo-submission.md), [Hermes 항목](release/hermes-catalog.yaml),
+[Paseo 목록 갱신 안내](release/paseo-submission.md), [Hermes 항목](release/hermes-catalog.yaml),
 [Hermes 심사 설명](release/hermes-pr-body.md), [Hermes 설치 안내](hermes-plugin.md)를 보세요.
-Paseo 제출에는 현재 UI 이미지가 필요합니다. 기존 `docs/media` 이미지는 심사 전에 최신 동작과
-대조해야 합니다. core 패키지는 비공개/번들 전용입니다. 자동 게시 워크플로는 없습니다.
+Paseo 제출에는 현재 UI 이미지가 필요합니다. 위 미리보기 화면과 시연은 플러그인 패키지에 포함됩니다.
+core 패키지는 비공개/번들 전용입니다. 자동 게시 워크플로는 없습니다.
 upstream pi 호환성은 검증하지 않았습니다.
 
 ## 평가

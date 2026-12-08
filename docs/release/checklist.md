@@ -98,23 +98,10 @@ paseo plugin ls
 Require `running` with no error, and verify Explorer, Hide/Summarize/Unhide and
 original restoration. A package that merely installs is not UI acceptance.
 
-## 4. Submit Paseo listing — manual form required
+## 4. Update the existing Paseo listing — manual review
 
-- [x] Replace the outdated hero and preview images with current UI captures from
-  an isolated synthetic session; verify the hidden preview and Unhide control.
-- [ ] Fill image SHA placeholders in [the submission draft](paseo-submission.md)
-  after merge. Public URLs must return HTTP 200 and image content types.
-- [ ] Open the official form so the submission label triggers intake:
-
-```sh
-open 'https://github.com/getpaseo/plugins/issues/new?template=submit-plugin.yml'
-```
-
-Paste the draft's title/source/categories, request slug
-`pureliture/session-navigation`, and provide images in the issue/review PR.
-There is no documented CLI registry-publish command to substitute for this form.
-Do not change runtime ID `paseo-plugin` merely to match the listing.
-After human approval:
+After owner approval and merge, follow the [listing update guide](paseo-submission.md).
+Once the new pin is approved by the registry:
 
 ```sh
 paseo plugin add pureliture/session-navigation

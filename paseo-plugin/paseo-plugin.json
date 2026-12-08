@@ -1,10 +1,19 @@
 {
   "id": "paseo-plugin",
   "name": "Session navigation",
-  "description": "Browse, hide, summarize and restore session context from Paseo Explorer (Node >=22.13; no Python required).",
+  "description": "Find an earlier answer or test result in a list next to your Paseo chat, then open Preview to read it.",
   "engines": { "node": ">=22.13" },
   "icon": "assets/icon.png",
-  "media": [],
+  "media": [
+    "assets/failed-test-preview.png",
+    "assets/list-to-preview.mp4",
+    "assets/hide-preview.png"
+  ],
+  "translations": {
+    "ko": {
+      "description": "Paseo 채팅 옆 목록에서 전에 본 답변이나 테스트 결과를 고르고, 미리보기로 내용을 확인하세요."
+    }
+  },
   "requirements": {
     "paseo": ">=0.15.3"
   }
