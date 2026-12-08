@@ -1,14 +1,14 @@
 # Session Navigation
 
-**Find an earlier answer or test result in your Paseo chat.**
+**Find that answer again.**
 
-Use the list beside the chat instead of scrolling back. Choose an item and open **Preview** to read it. No adapter needed.
+Session Navigation puts a list of replies and tool runs beside your Paseo chat. Pick an earlier item and open **Preview** to read it without scrolling back. No adapter needed.
 
 **English** · [한국어](docs/README.ko.md) · [Install in Paseo](#paseo-plugin) · [OMP and Hermes](#installation)
 
-[![Find that failed test: select Test: cart and read its assertion error in Preview.](paseo-plugin/assets/failed-test-cover.png)](paseo-plugin/assets/list-to-preview.mp4)
+[![A Paseo chat beside the Session Navigation list, with an earlier test result open in Preview.](docs/media/session-navigation-hero.en.jpg)](docs/media/session-navigation-demo.gif?raw=true)
 
-[Watch the 24-second demo](paseo-plugin/assets/list-to-preview.mp4) · [See the full panel](paseo-plugin/assets/failed-test-preview.png)
+[Watch the 23-second demo](docs/media/session-navigation-demo.gif?raw=true) · [See the full Preview panel](paseo-plugin/assets/preview-original.png)
 
 ## Paseo plugin
 
@@ -26,11 +26,20 @@ You don't need an adapter to browse or read results. **Hide** and **Summarize** 
 
 The command installs the reviewed version from the [official Paseo listing](https://paseo.sh/plugins/pureliture/session-navigation), not the latest source checkout. See the [Paseo technical guide](docs/paseo-plugin.md) for advanced behavior and troubleshooting.
 
-## Hide and restore a long result
-
-With a compatible adapter, **Hide** shortens what goes to the AI next; it does not delete the original. [Compare the shorter text with the original in Preview](paseo-plugin/assets/hide-preview.png), then **Unhide** to restore it. [Watch Hide and Unhide](docs/media/hide-restore.mp4).
-
 ## Features
+
+### Find and read earlier items
+
+Open the list next to your chat in **Explorer**. Expand grouped tool runs if needed, then open **Preview** to see a reply, command, or result. For example, choose **Test: cart** and look under **Output** to see why it failed.
+
+### Hide long output without losing it
+
+With a compatible adapter, **Hide** shortens what goes to the AI next. **Preview** shows both the shorter text and the original output, which stays in your chat history. Choose **Unhide** to restore the original without rerunning the tool.
+
+[![Preview compares the text sent to the model with the preserved original output.](paseo-plugin/assets/compare-hidden-output.jpg)](paseo-plugin/assets/compare-hidden-output.jpg)
+
+<details>
+<summary>Engine and adapter details</summary>
 
 - Hide, Summarize, and Unhide tool results, with state persisted in SQLite.
 - Open **+ → Session navigation** in Paseo Explorer; follow the visible session or pin an agent.
@@ -41,6 +50,8 @@ With a compatible adapter, **Hide** shortens what goes to the AI next; it does n
 - Append a bounded full-candidate ID note strictly after non-mutation tool execution once >=32 KiB of newly added eligible output has accumulated (re-arming on cleanup or +100 KiB intra-turn growth, never on user/chat-only requests or context-occupancy %, and suppressing post-Unhide growth). The note is not saved to history; the agent batch-cleans unneeded IDs directly without a preliminary `list_context_items` call.
 - Rule-based Hide retains key assignments and evidence. Use `manage_context(action=hide, keep_lines=[...])` to select original lines to retain. See [behavior and measurement limits](docs/evaluation/improvements.md).
 - Show usage supplied by the host, or `—` when unavailable. Estimated changes to the next request are distinct from measured usage.
+
+</details>
 
 ## Installation
 

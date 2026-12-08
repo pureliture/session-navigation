@@ -38,7 +38,7 @@
     "yaml": "2.9.1",
     "zod": "^4.4.3"
   },
-  "description": "Find an earlier answer or test result in a list next to your Paseo chat, then open Preview to read it.",
+  "description": "Find past replies and tool results without scrolling through your Paseo chat. Open them from a list beside the conversation.",
   "license": "MIT",
   "repository": {
     "type": "git",

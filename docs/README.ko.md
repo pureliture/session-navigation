@@ -1,14 +1,14 @@
 # Session Navigation
 
-**Paseo에서 전에 본 답변이나 테스트 결과를 다시 찾으세요.**
+**아까 본 답변을 다시 찾으세요.**
 
-긴 채팅을 위로 계속 올릴 필요 없이, 채팅 옆 목록에서 항목을 고르고 **Preview**를 열어 내용을 읽으세요. 미리보기에 별도 어댑터는 필요 없습니다.
+Paseo 채팅 옆에 답변과 도구 실행 결과가 목록으로 표시됩니다. 앞서 본 항목을 고르고 **Preview**를 열면 채팅을 거슬러 올라가지 않아도 내용을 읽을 수 있습니다. 미리보기에 별도 어댑터는 필요 없습니다.
 
 [English](../README.md) · **한국어** · [Paseo에 설치](#paseo-플러그인) · [OMP와 Hermes](#설치)
 
-[![실패한 테스트 찾기: Test: cart를 선택하고 Preview에서 오류를 확인합니다.](../paseo-plugin/assets/failed-test-cover.png)](../paseo-plugin/assets/list-to-preview.mp4)
+[![Paseo 채팅 옆 Session Navigation 목록과 Preview에 열린 이전 테스트 결과.](media/session-navigation-hero.ko.jpg)](media/session-navigation-demo.gif?raw=true)
 
-[24초 시연 보기](../paseo-plugin/assets/list-to-preview.mp4) · [패널 전체 화면 보기](../paseo-plugin/assets/failed-test-preview.png)
+[23초 시연 보기](media/session-navigation-demo.gif?raw=true) · [Preview 패널 전체 화면 보기](../paseo-plugin/assets/preview-original.png)
 
 ## Paseo 플러그인
 
@@ -26,11 +26,20 @@ paseo plugin add pureliture/session-navigation
 
 이 명령은 최신 소스가 아니라 [Paseo 공식 목록](https://paseo.sh/plugins/pureliture/session-navigation)의 검토된 버전을 설치합니다. 다른 설정이나 문제 해결 방법은 [Paseo 기술 안내](paseo-plugin.md)를 참고하세요.
 
-## 긴 결과 숨기고 되돌리기
-
-호환 어댑터를 쓰면 **Hide**로 다음번 AI에게 보낼 내용을 줄일 수 있습니다. 원본은 삭제하지 않습니다. [Preview에서 원본과 AI에게 보낼 내용을 비교](../paseo-plugin/assets/hide-preview.png)한 다음, **Unhide**로 되돌리세요. [숨기기와 복원 시연 보기](media/hide-restore.mp4).
-
 ## 주요 기능
+
+### 앞서 본 답변이나 결과 다시 읽기
+
+**Explorer**에서 채팅 옆 목록을 여세요. 필요하면 도구 실행 묶음을 펼치고 **Preview**에서 답변, 실행한 명령, 실행 결과를 확인하세요. 예를 들어 **Test: cart**를 고르면 **Output**에서 테스트가 왜 실패했는지 볼 수 있습니다.
+
+### 원본을 지우지 않고 긴 결과 숨기기
+
+호환 어댑터를 쓰면 **Hide**로 다음번 AI에게 보낼 내용을 줄일 수 있습니다. **Preview**에서 짧아진 내용과 대화 기록에 남는 원본을 비교하세요. **Unhide**를 누르면 도구를 다시 실행하지 않고 원래 내용을 되돌릴 수 있습니다.
+
+[![Preview에서 AI에게 보낼 짧은 내용과 보존된 원본을 비교하는 화면.](media/session-navigation-hide.ko.jpg)](media/session-navigation-hide.ko.jpg)
+
+<details>
+<summary>엔진과 어댑터 상세 기능</summary>
 
 - 도구 결과의 Hide / Summarize / Unhide와 SQLite 영속화.
 - Paseo Explorer의 **+ → Session navigation**, 보이는 세션 자동 추적과 선택적 고정.
@@ -44,6 +53,8 @@ paseo plugin add pureliture/session-navigation
   보존할 원문 부분을 지정할 수 있습니다. [동작·측정 한계](evaluation/improvements.md).
 - 호스트가 제공하는 사용량 표시. 측정값이 없으면 `—`를 표시하며,
   다음 요청의 예상 증감은 실제 사용량과 구분합니다.
+
+</details>
 
 ## 설치
 

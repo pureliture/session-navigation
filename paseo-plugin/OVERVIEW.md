@@ -1,8 +1,8 @@
-Find an earlier answer or test result in your Paseo chat without scrolling back through the conversation. Session navigation puts a list of messages and tool runs next to the chat. Select a result and open **Preview** to read it.
+Find an earlier reply or tool result without scrolling back through your Paseo chat. Session navigation puts a list of messages and tool runs next to the chat. Choose an item and open **Preview** to read it.
 
 ## Open your first preview
 
-After installing, allow the plugin in Paseo if prompted. Open an existing chat, then choose **+ → Session navigation** in the right-hand **Explorer**. If the result is inside a group such as **1 tool call**, expand the group. Select the result, then open **Preview** at the bottom of the panel if it is closed. For a test run, look under **Output** for the error.
+After installing, allow the plugin in Paseo if prompted. Open an existing chat, then choose **+ → Session navigation** in the right-hand **Explorer**. Expand a tool group if needed, select an item, then open **Preview** at the bottom if it is closed. For example, select an earlier test run and look under **Output** to see why it failed.
 
 Previewing does not change the chat and does not require an adapter. Text previews have a size limit; long output may be cut off. On desktop and web, you can also jump to some items in the chat. Older items may not be reachable; use **Preview** if the jump does not work.
 

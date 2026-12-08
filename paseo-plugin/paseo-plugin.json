@@ -1,17 +1,17 @@
 {
   "id": "paseo-plugin",
   "name": "Session navigation",
-  "description": "Find an earlier answer or test result in a list next to your Paseo chat, then open Preview to read it.",
+  "description": "Find past replies and tool results without scrolling through your Paseo chat. Open them from a list beside the conversation.",
   "engines": { "node": ">=22.13" },
   "icon": "assets/icon.png",
   "media": [
-    "assets/failed-test-cover.png",
-    "assets/failed-test-preview.png",
-    "assets/hide-preview.png"
+    "assets/session-navigation-cover.jpg",
+    "assets/preview-original.png",
+    "assets/compare-hidden-output.jpg"
   ],
   "translations": {
     "ko": {
-      "description": "Paseo 채팅 옆 목록에서 전에 본 답변이나 테스트 결과를 고르고, 미리보기로 내용을 확인하세요."
+      "description": "Paseo 채팅을 거슬러 올라가지 않고도 앞서 본 답변과 도구 실행 결과를 다시 찾으세요. 채팅 옆 목록에서 바로 열 수 있습니다."
     }
   },
   "requirements": {
