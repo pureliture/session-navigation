@@ -48,13 +48,15 @@ _DIAG_MODES = {
 _ERROR_ALIASES = {
     "DBFullError": "db_full",
     "DBError": "db_error",
+    "EngineProtocolError": "engine_protocol",
+    "UnsafeJournalError": "unsafe_journal_mode",
     "TimeoutError": "timeout",
 }
 
 MANAGE_CONTEXT_ERROR_EVENT = "manage_context.error"
 MAX_MANAGE_ERROR_EVENT_CHARS = 512
 _MAX_DURATION_MS = 86_400_000
-_MANAGE_ERROR_TOOLS = frozenset({"manage_context", "batch", "hide", "unhide"})
+_MANAGE_ERROR_TOOLS = frozenset({"manage_context", "batch", "hide", "unhide", "middleware"})
 _MANAGE_ERROR_MODES = frozenset({"hide", "summarize", "restore", "auto"})
 _MANAGE_ERROR_STAGES = frozenset({"validate", "gate", "engine", "timeout", "unknown"})
 _TIMEOUT_ERROR_CODES = frozenset({"timeout", "summary_deadline"})
@@ -73,7 +75,7 @@ _GATE_ERROR_CODES = frozenset({
 })
 _ENGINE_ERROR_CODES = frozenset({
     "pending_full", "in_progress", "version_conflict", "invocation_conflict", "verification_failed",
-    "db_error", "db_full", "engine_protocol_incompatible", "unsafe_journal_mode", "summarization_failed",
+    "db_error", "db_full", "engine_protocol", "engine_protocol_incompatible", "unsafe_journal_mode", "summarization_failed",
     "invalid_response", "invalid_json", "invalid_schema", "missing_text", "request_failed",
     "rate_limited", "context_length_exceeded", "authentication_failed", "permission_denied",
     "model_unavailable", "keep_lines_conflict",
