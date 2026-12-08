@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 from session_navigation.policy import (
+    MAX_EXCERPT_LINE,
     excerpts_are_exact,
+    keep_lines_retained,
+    line_previews_are_exact,
     render_compaction,
     required_evidence_lines,
+    required_evidence_retained,
     verified_facts,
 )
 from session_navigation.summary import validate_summary_text
@@ -31,6 +35,9 @@ def evaluate_compaction(
     rule_required_override: tuple[str, ...] | list[str] | None = None,
     excerpt_label: str = "Original excerpt",
     evidence_source: tuple[str, ...] | list[str] | None = None,
+    keep_lines: tuple[str, ...] | list[str] | None = None,
+    allow_truncated_previews: bool = False,
+    max_excerpt_line_length: int = MAX_EXCERPT_LINE,
 ) -> tuple[object | None, str | None, str | None]:
     """Return (final_choice, rendered, error). error None means success."""
     evidence = tuple(evidence_source) if evidence_source is not None else ()
@@ -57,36 +64,29 @@ def evaluate_compaction(
     else:
         choice = baseline
 
-    rendered = render_compaction(
-        item_id,
-        getattr(choice, "lines", ()),
-        summary_text=getattr(choice, "summary_text", None),
-        facts=verified_facts(original),
-        options_omitted=options_omitted,
-        excerpt_label=excerpt_label,
-    )
+    def render_for(selected: object) -> str:
+        return render_compaction(
+            item_id,
+            getattr(selected, "lines", ()),
+            summary_text=getattr(selected, "summary_text", None),
+            facts=verified_facts(original),
+            options_omitted=options_omitted,
+            excerpt_label=excerpt_label,
+            previews=getattr(selected, "previews", ()),
+            preview_source=rule_source,
+        )
+
+    rendered = render_for(choice)
     if getattr(choice, "source", None) == "llm" and len(rendered.encode("utf-8")) > len(original.encode("utf-8")) * 0.8:
         if not allow_fallback:
             return None, None, "compression_insufficient"
         choice = baseline
-        rendered = render_compaction(
-            item_id,
-            getattr(choice, "lines", ()),
-            facts=verified_facts(original),
-            options_omitted=options_omitted,
-            excerpt_label=excerpt_label,
-        )
+        rendered = render_for(choice)
     if len(rendered) >= len(original) and choice is not baseline:
         if not allow_fallback:
             return None, None, "compression_insufficient"
         choice = baseline
-        rendered = render_compaction(
-            item_id,
-            getattr(choice, "lines", ()),
-            facts=verified_facts(original),
-            options_omitted=options_omitted,
-            excerpt_label=excerpt_label,
-        )
+        rendered = render_for(choice)
 
     if getattr(choice, "source", None) == "llm":
         check_source, check_required = original, required
@@ -94,9 +94,41 @@ def evaluate_compaction(
     else:
         check_source, check_required = rule_source, rule_required
         evidence_for_check = ()
+    excerpt_lines = getattr(choice, "lines", ())
+    previews = getattr(choice, "previews", ())
+    if getattr(choice, "source", None) == "llm":
+        required_ok = all(line in excerpt_lines for line in check_required)
+        previews_ok = not previews
+        keep_ok = True
+    elif allow_truncated_previews:
+        required_ok = required_evidence_retained(
+            check_source,
+            excerpt_lines,
+            previews,
+            max_line_length=max_excerpt_line_length,
+        )
+        previews_ok = line_previews_are_exact(
+            check_source,
+            previews,
+            max_line_length=max_excerpt_line_length,
+            max_preview_bytes=max_excerpt_line_length,
+        )
+        keep_ok = keep_lines_retained(
+            check_source,
+            excerpt_lines,
+            previews,
+            tuple(keep_lines or ()),
+            max_line_length=max_excerpt_line_length,
+        )
+    else:
+        required_ok = all(line in excerpt_lines for line in check_required)
+        previews_ok = not previews
+        keep_ok = True
     if (
-        not _lines_are_exact(check_source, getattr(choice, "lines", ()), evidence_for_check)
-        or any(line not in getattr(choice, "lines", ()) for line in check_required)
+        not _lines_are_exact(check_source, excerpt_lines, evidence_for_check)
+        or not required_ok
+        or not previews_ok
+        or not keep_ok
         or len(rendered) >= len(original)
     ):
         return None, None, "verification_failed"

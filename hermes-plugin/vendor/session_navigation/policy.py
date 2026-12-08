@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_left, bisect_right
 from session_navigation.numbers import equivalent_substring
 import shlex
 from typing import Any
 
 from session_navigation.model import (
     EngineConfig,
+    ExcerptLinePreview,
     SpanChoice,
     ToolResultRecord,
     canonical,
@@ -299,6 +301,205 @@ def validate_evidence_retention(original: str, lines: tuple[str, ...] | list[str
     return all(line in lines for line in req)
 
 
+def _merge_ranges(spans: tuple[tuple[int, int], ...] | list[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return tuple(merged)
+
+
+def _range_bytes(spans: tuple[tuple[int, int], ...] | list[tuple[int, int]]) -> int:
+    return sum(end - start for start, end in spans)
+
+
+def _utf8_offsets(text: str) -> list[int]:
+    offsets = [0]
+    total = 0
+    for char in text:
+        total += len(char.encode("utf-8"))
+        offsets.append(total)
+    return offsets
+
+
+def truncated_line_preview_spans(
+    line: str,
+    max_bytes: int,
+    keep_lines: tuple[str, ...] | list[str] = (),
+) -> tuple[tuple[int, int], ...] | None:
+    """Choose byte-bounded exact fragments while covering requested keep-lines."""
+    if max_bytes <= 0:
+        return None
+    offsets = _utf8_offsets(line)
+    total = offsets[-1]
+    if total <= max_bytes:
+        return ((0, len(line)),) if line else ()
+
+    if evidence_spans(line):
+        return None
+    required = []
+    for part in keep_lines:
+        if not part:
+            continue
+        position = line.find(part)
+        if position >= 0:
+            required.append((position, position + len(part)))
+    required = list(_merge_ranges(required))
+    intervals = list(_merge_ranges((offsets[start], offsets[end]) for start, end in required))
+    if _range_bytes(intervals) > max_bytes:
+        return None
+
+    if intervals:
+        boundary_seed = min(16, total)
+        with_boundaries = list(_merge_ranges([
+            *intervals,
+            (0, boundary_seed),
+            (max(0, total - boundary_seed), total),
+        ]))
+        if _range_bytes(with_boundaries) <= max_bytes:
+            intervals = with_boundaries
+    else:
+        seed = min(32, total)
+        intervals = list(_merge_ranges([(0, seed), (max(0, total - seed), total)]))
+        if _range_bytes(intervals) > max_bytes:
+            intervals = [(0, min(max_bytes, total))]
+
+    step = 0
+    while _range_bytes(intervals) < max_bytes:
+        candidates: list[tuple[int, int]] = []
+        for index, (start, end) in enumerate(intervals):
+            if start > 0:
+                candidates.append((index, 0))
+            if end < total:
+                candidates.append((index, 1))
+        if not candidates:
+            break
+        expanded = False
+        for offset in range(len(candidates)):
+            candidate_position = (step + offset) % len(candidates)
+            index, side = candidates[candidate_position]
+            trial = list(intervals)
+            start, end = trial[index]
+            trial[index] = (start - 1, end) if side == 0 else (start, end + 1)
+            merged = list(_merge_ranges(trial))
+            if _range_bytes(merged) <= max_bytes:
+                intervals = merged
+                step = (candidate_position + 1) % len(candidates)
+                expanded = True
+                break
+        if not expanded:
+            break
+
+    spans: list[tuple[int, int]] = []
+    for start, end in intervals:
+        char_start = bisect_left(offsets, start)
+        char_end = bisect_right(offsets, end) - 1
+        if char_start < char_end:
+            spans.append((char_start, char_end))
+    spans = list(_merge_ranges(spans))
+    shown = sum(len(line[start:end].encode("utf-8")) for start, end in spans)
+    if shown > max_bytes or shown >= total:
+        return None
+    if any(
+        not any(start <= required_start and required_end <= end for start, end in spans)
+        for required_start, required_end in required
+    ):
+        return None
+    return tuple(spans)
+
+
+def line_previews_are_exact(
+    original: str,
+    previews: tuple[ExcerptLinePreview, ...] | list[ExcerptLinePreview],
+    *,
+    max_line_length: int = MAX_EXCERPT_LINE,
+    max_preview_bytes: int | None = None,
+) -> bool:
+    """Verify structured truncation metadata against the decoded source."""
+    source_lines = selectable_text(original).splitlines()
+    byte_budget = max_preview_bytes or max_line_length
+    seen: set[int] = set()
+    for preview in previews:
+        index = getattr(preview, "line_index", None)
+        spans = tuple(getattr(preview, "spans", ()) or ())
+        if type(index) is not int or index in seen or not 0 <= index < len(source_lines):
+            return False
+        seen.add(index)
+        line = source_lines[index]
+        if len(line) <= max_line_length or not spans or evidence_spans(line):
+            return False
+        previous_end = 0
+        shown = 0
+        for start, end in spans:
+            if type(start) is not int or type(end) is not int:
+                return False
+            if not 0 <= previous_end <= start < end <= len(line):
+                return False
+            shown += len(line[start:end].encode("utf-8"))
+            previous_end = end
+        total = len(line.encode("utf-8"))
+        if shown > byte_budget or shown >= total:
+            return False
+    return True
+
+
+def required_evidence_retained(
+    original: str,
+    excerpt_lines: tuple[str, ...] | list[str],
+    previews: tuple[ExcerptLinePreview, ...] | list[ExcerptLinePreview],
+    *,
+    max_line_length: int = MAX_EXCERPT_LINE,
+) -> bool:
+    """Verify exact short evidence lines and reject truncated long evidence lines."""
+    source_lines = selectable_text(original).splitlines()
+    for index in required_evidence_indexes(source_lines):
+        line = source_lines[index]
+        if len(line) <= max_line_length:
+            if line not in excerpt_lines:
+                return False
+            continue
+        return False
+    return True
+
+
+def keep_lines_retained(
+    original: str,
+    excerpt_lines: tuple[str, ...] | list[str],
+    previews: tuple[ExcerptLinePreview, ...] | list[ExcerptLinePreview],
+    keep_lines: tuple[str, ...] | list[str],
+    *,
+    max_line_length: int = MAX_EXCERPT_LINE,
+) -> bool:
+    """Verify every accepted keep-line substring remains visible exactly once or more."""
+    if not keep_lines:
+        return True
+    source_lines = selectable_text(original).splitlines()
+    by_index = {preview.line_index: preview for preview in previews}
+    for part in keep_lines:
+        retained = False
+        for index, line in enumerate(source_lines):
+            position = line.find(part)
+            if position < 0:
+                continue
+            if len(line) <= max_line_length and line in excerpt_lines:
+                retained = True
+                break
+            preview = by_index.get(index)
+            end_position = position + len(part)
+            if preview is not None and any(
+                start <= position and end_position <= end for start, end in preview.spans
+            ):
+                retained = True
+                break
+        if not retained:
+            return False
+    return True
+
+
 class RuleSpanSelector:
     """Conservative, non-LLM excerpt selector ensuring critical facts are retained."""
     source = "rule"
@@ -317,14 +518,16 @@ class RuleSpanSelector:
         self.max_evidence = max_evidence
         self.max_line_length = max_line_length
         self.max_bytes = max_bytes
+        self.last_refusal: str | None = None
 
     def select(self, original: str, *, keep_lines: tuple[str, ...] = (), required_override: tuple[str, ...] | list[str] | None = None) -> SpanChoice | None:
+        self.last_refusal = None
         lines = original.splitlines()
         eligible = [index for index, line in enumerate(lines) if 0 < len(line) <= self.max_line_length]
-        if not eligible:
-            return None
 
         if required_override is not None:
+            if not eligible:
+                return None
             by_line: dict[str, list[int]] = {}
             for index, line in enumerate(lines):
                 by_line.setdefault(line, []).append(index)
@@ -334,9 +537,41 @@ class RuleSpanSelector:
                 if not candidates:
                     return None
                 selected.append(candidates.pop(0))
-        else:
-            selected = _required_evidence_indexes(lines)
-        if len(selected) > self.max_evidence or any(len(lines[index]) > self.max_line_length for index in selected):
+            if len(selected) > self.max_evidence or any(len(lines[index]) > self.max_line_length for index in selected):
+                return None
+            for index in eligible[:self.head_excerpts]:
+                if index not in selected:
+                    selected.append(index)
+            for index in eligible[-self.tail_excerpts:]:
+                if index not in selected:
+                    selected.append(index)
+            for index, line in enumerate(lines):
+                if any(part in line for part in keep_lines) and index not in selected:
+                    selected.append(index)
+            size = sum(len(lines[index].encode("utf-8")) + 1 for index in selected)
+            if size > self.max_bytes:
+                return None
+            extra = 0
+            for index in eligible:
+                if index in selected or not _HIGH_SIGNAL_PATTERN.search(lines[index]):
+                    continue
+                cost = len(lines[index].encode("utf-8")) + 1
+                if extra + cost <= HIGH_SIGNAL_BYTES and size + cost <= self.max_bytes:
+                    selected.append(index)
+                    extra += cost
+                    size += cost
+            ordered = tuple(lines[index] for index in sorted(selected))
+            if not ordered or not excerpts_are_exact(original, ordered):
+                return None
+            return SpanChoice(ordered, self.source)
+
+        evidence_indexes = _required_evidence_indexes(lines)
+        if len(evidence_indexes) > self.max_evidence:
+            return None
+        selected = [index for index in evidence_indexes if len(lines[index]) <= self.max_line_length]
+        long_evidence = [index for index in evidence_indexes if len(lines[index]) > self.max_line_length]
+        if long_evidence:
+            self.last_refusal = "evidence_line_too_long"
             return None
 
         for index in eligible[:self.head_excerpts]:
@@ -346,12 +581,41 @@ class RuleSpanSelector:
             if index not in selected:
                 selected.append(index)
 
+        keep_long: list[int] = []
         for index, line in enumerate(lines):
-            if any(part in line for part in keep_lines) and index not in selected:
-                selected.append(index)
+            if not any(part in line for part in keep_lines):
+                continue
+            if len(line) <= self.max_line_length:
+                if index not in selected:
+                    selected.append(index)
+            else:
+                keep_long.append(index)
+
         size = sum(len(lines[index].encode("utf-8")) + 1 for index in selected)
+        previews: dict[int, ExcerptLinePreview] = {}
+        mandatory = sorted({*long_evidence, *keep_long})
+        for index in mandatory:
+            spans = truncated_line_preview_spans(lines[index], self.max_line_length, keep_lines)
+            if spans is None:
+                self.last_refusal = "evidence_line_too_long"
+                return None
+            fragment_bytes = sum(len(lines[index][start:end].encode("utf-8")) for start, end in spans)
+            previews[index] = ExcerptLinePreview(index, spans)
+            size += fragment_bytes + 1
         if size > self.max_bytes:
             return None
+
+        long_indexes = [index for index, line in enumerate(lines) if len(line) > self.max_line_length]
+        optional = sorted({*long_indexes[:self.head_excerpts], *long_indexes[-self.tail_excerpts:]} - set(previews))
+        for index in optional:
+            spans = truncated_line_preview_spans(lines[index], self.max_line_length, keep_lines)
+            if spans is None:
+                continue
+            fragment_bytes = sum(len(lines[index][start:end].encode("utf-8")) for start, end in spans)
+            if size + fragment_bytes + 1 <= self.max_bytes:
+                previews[index] = ExcerptLinePreview(index, spans)
+                size += fragment_bytes + 1
+
         extra = 0
         for index in eligible:
             if index in selected or not _HIGH_SIGNAL_PATTERN.search(lines[index]):
@@ -362,9 +626,36 @@ class RuleSpanSelector:
                 extra += cost
                 size += cost
         ordered = tuple(lines[index] for index in sorted(selected))
-        if not ordered or not excerpts_are_exact(original, ordered):
+        ordered_previews = tuple(previews[index] for index in sorted(previews))
+        if (not ordered and not ordered_previews) or not excerpts_are_exact(original, ordered):
             return None
-        return SpanChoice(ordered, self.source)
+        if not line_previews_are_exact(
+            original,
+            ordered_previews,
+            max_line_length=self.max_line_length,
+            max_preview_bytes=self.max_line_length,
+        ):
+            return None
+        return SpanChoice(ordered, self.source, previews=ordered_previews)
+
+def _render_line_preview(line: str, preview: ExcerptLinePreview, excerpt_label: str) -> str:
+    total = len(line.encode("utf-8"))
+    shown = sum(len(line[start:end].encode("utf-8")) for start, end in preview.spans)
+    parts: list[str] = []
+    position = 0
+    for start, end in preview.spans:
+        if start > position:
+            omitted = len(line[position:start].encode("utf-8"))
+            parts.append(f"[... {omitted} bytes omitted ...]")
+        parts.append(line[start:end])
+        position = end
+    if position < len(line):
+        omitted = len(line[position:].encode("utf-8"))
+        parts.append(f"[... {omitted} bytes omitted ...]")
+    return (
+        f"{excerpt_label} (line {preview.line_index + 1} truncated; "
+        f"showing {shown}/{total} bytes): {''.join(parts)}"
+    )
 
 
 def render_compaction(
@@ -376,9 +667,17 @@ def render_compaction(
     facts: dict[str, Any] | None = None,
     options_omitted: bool = False,
     excerpt_label: str = "Original excerpt",
+    previews: tuple[ExcerptLinePreview, ...] | list[ExcerptLinePreview] = (),
+    preview_source: str | None = None,
 ) -> str:
     """Render compacted representation with [hidden:{item_id}] envelope."""
-    excerpts = "\n".join(f"{excerpt_label}: {line}" for line in lines)
+    rows = [f"{excerpt_label}: {line}" for line in lines]
+    if previews and preview_source is not None:
+        source_lines = selectable_text(preview_source).splitlines()
+        for preview in previews:
+            if 0 <= preview.line_index < len(source_lines):
+                rows.append(_render_line_preview(source_lines[preview.line_index], preview, excerpt_label))
+    excerpts = "\n".join(rows)
     if summary_text is not None:
         return (
             f"[hidden:{item_id}]\n"

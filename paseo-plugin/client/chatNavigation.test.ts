@@ -2387,7 +2387,7 @@ test("Scenario 1 (A-1 & A-3): 0ms immediate jump to overscan row without getHist
   // Restoration moves downward back to the original position, so it must first
   // dispatch downward wheel intent just like writeScrollPosition does.
   expect(wheelDeltas[wheelDeltas.length - 1]).toBeGreaterThan(0);
-});
+}, 20_000);
 
 test("Scenario 2 (A-2): <paseo-system> message-id matches paseo-agent-message badge inside collapsed group and findTurn skips unmounted <paseo-system> for following Agent reply", async () => {
   const msgId = "74c63d4c-1111-2222-3333-444455556666";

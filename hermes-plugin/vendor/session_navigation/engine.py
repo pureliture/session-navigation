@@ -193,6 +193,8 @@ class SessionNavigationEngine:
         baseline = selector.select(rule_source, keep_lines=tuple(keep_lines), required_override=tuple(projection.required) if projection else None) if keep_lines or projection else selector.select(rule_source)
         if baseline is None and (summarizer is None or allow_fallback):
             error = "keep_lines_too_broad" if keep_lines and selector.select(rule_source) is not None else "verification_failed"
+            if error == "verification_failed" and projection is None and selector.last_refusal is not None:
+                error = selector.last_refusal
             return MutationResult(ok=False, error=error)
 
         # 4. Pending reservation
@@ -259,6 +261,9 @@ class SessionNavigationEngine:
                 rule_required_override=tuple(rule_required),
                 excerpt_label="Projected JSON (prefix+suffix; restore with unhide_context)" if projection and projection.schema == FILES_SCHEMA else ("Projected JSON excerpt" if projection else "Original excerpt"),
                 evidence_source=evidence_source,
+                keep_lines=tuple(keep_lines or ()),
+                allow_truncated_previews=projection is None,
+                max_excerpt_line_length=self.config.max_excerpt_line_length,
             )
             if err is not None:
                 self.store.release(scope, item_id, token)
@@ -273,13 +278,19 @@ class SessionNavigationEngine:
                 return MutationResult(ok=False, error="verification_failed")
 
             # 7. Item construction & Store commit
+            stored_excerpt_lines = tuple(choice.lines)
+            source_lines = rule_source.splitlines()
+            for preview in getattr(choice, "previews", ()):
+                if 0 <= preview.line_index < len(source_lines):
+                    line = source_lines[preview.line_index]
+                    stored_excerpt_lines += tuple(line[start:end] for start, end in preview.spans)
             item = ContextItem(
                 item_id=item_id,
                 tool_call_id=record.call_id,
                 content_sha256=record.content_sha256,
                 original=record.content,
                 compacted=rendered,
-                excerpt_lines=choice.lines,
+                excerpt_lines=stored_excerpt_lines,
                 visibility="hidden",
                 version=1,
                 expires_at=0.0,
@@ -292,7 +303,7 @@ class SessionNavigationEngine:
                 result_position=record.result_position,
             )
             if upgrade:
-                item = replace(existing, compacted=rendered, excerpt_lines=choice.lines,
+                item = replace(existing, compacted=rendered, excerpt_lines=stored_excerpt_lines,
                     visibility="hidden", version=existing.version + 1,
                     compaction_source=choice.source, invocation_snapshot=copy.deepcopy(record.invocation),
                     invocation_options_omitted=options_omitted)

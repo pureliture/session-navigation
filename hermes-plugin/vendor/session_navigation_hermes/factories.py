@@ -112,7 +112,7 @@ _KNOWN_MANAGE_ROW_ERRORS = frozenset({
     "not_found", "ambiguous", "invalid_invocation", "internal_target", "unsupported_tool", "unsupported_arguments",
     "not_long", "protected_error", "sensitive_invocation", "invocation_too_large", "invalid_invocation_order",
     "content_tampered", "pending_full", "in_progress", "version_conflict", "invocation_conflict",
-    "verification_failed", "summarizer_unavailable", "summary_deadline", "summary_budget", "input_too_large",
+    "verification_failed", "evidence_line_too_long", "summarizer_unavailable", "summary_deadline", "summary_budget", "input_too_large",
     "invalid_response", "db_error", "db_full", "destructive_command", "destructive_check_failed",
     "keep_lines_conflict", "keep_lines_too_broad", "already_hidden", "request_failed", "missing_text",
     "invalid_json", "invalid_schema", "timeout", "rate_limited", "context_length_exceeded",

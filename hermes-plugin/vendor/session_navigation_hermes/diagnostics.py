@@ -74,7 +74,7 @@ _GATE_ERROR_CODES = frozenset({
     "input_too_large", "keep_lines_too_broad", "summary_budget",
 })
 _ENGINE_ERROR_CODES = frozenset({
-    "pending_full", "in_progress", "version_conflict", "invocation_conflict", "verification_failed",
+    "pending_full", "in_progress", "version_conflict", "invocation_conflict", "verification_failed", "evidence_line_too_long",
     "db_error", "db_full", "engine_protocol", "engine_protocol_incompatible", "unsafe_journal_mode", "summarization_failed",
     "invalid_response", "invalid_json", "invalid_schema", "missing_text", "request_failed",
     "rate_limited", "context_length_exceeded", "authentication_failed", "permission_denied",

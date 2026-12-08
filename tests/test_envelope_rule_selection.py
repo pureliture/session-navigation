@@ -94,15 +94,18 @@ def test_rule_path_compacts_terminal_output_envelope():
     assert "Synthetic trace line 001" in result.plan.replacement_text
 
 
-def test_unknown_json_shape_still_refuses():
-    """An envelope the decoder does not recognize must stay fail-open."""
+def test_unknown_json_shape_uses_bounded_truncated_preview():
+    """Unrecognized but otherwise safe JSON is hidden with explicit omission markers."""
     raw = json.dumps({"unmapped_entries": ["x" * 40 for _ in range(40)]})
     engine = SessionNavigationEngine()
     scope = Scope("hermes", "test", "sess-env-unknown")
 
     result = engine.compact_sync(scope, _record(raw))
-    assert result.ok is False
-    assert result.error == "verification_failed"
+    assert result.ok, result.error
+    assert result.plan is not None
+    assert "truncated" in result.plan.replacement_text
+    assert "bytes omitted" in result.plan.replacement_text
+    assert len(result.plan.replacement_text.encode("utf-8")) < len(raw.encode("utf-8"))
 
 
 def test_llm_compacts_numbered_hermes_read_envelope_without_retaining_transport_pipes():

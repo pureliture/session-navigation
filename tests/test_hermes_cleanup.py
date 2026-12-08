@@ -222,7 +222,7 @@ def test_auto_terminal_failures_are_not_readvertised(tmp_path, monkeypatch):
     ctx = FakeCtx(config={"enabled": True})
     state = adapter.plugin.register(ctx)
     session = "cleanup-recurrence"
-    bad_body = json.dumps({"exit_code": 0, "output": "x" * 4096})
+    bad_body = json.dumps({"exit_code": 0, "output": "\n".join(f"results/file{i}.json " + "x" * 250 for i in range(24))})
     protected_body = json.dumps({
         "matches_format": "plaintext",
         "matches_text": "api_key = synthetic-test-placeholder\n" + ("padding row\n" * 90),
@@ -335,7 +335,7 @@ def test_verification_rejection_expires_and_retry_recovers(tmp_path, monkeypatch
     ctx = FakeCtx(config={"enabled": True})
     state = adapter.plugin.register(ctx)
     session = "verify-ttl"
-    bad_body = json.dumps({"exit_code": 0, "output": "x" * 4096})
+    bad_body = json.dumps({"exit_code": 0, "output": "\n".join(f"results/file{i}.json " + "x" * 250 for i in range(24))})
     messages = [
         {"role": "user", "content": "inspect the output"},
         {"role": "assistant", "content": None, "tool_calls": [{"id": "uncompactable", "type": "function", "function": {
