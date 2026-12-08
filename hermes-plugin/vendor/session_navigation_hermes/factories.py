@@ -95,7 +95,7 @@ from .isolation import (
     navigation_has_background_review_denial,
     navigation_stop_reason,
 )
-from .diagnostics import log_event
+from .diagnostics import log_event, log_manage_context_error
 from .schemas import ADAPTER_ID, BRANCH_SCOPE, MANAGE_TOOL, SOURCE, TOOL_SCHEMAS, SUPERVISION_SECTION_ID, SUPERVISION_SECTION_TEXT
 logger = logging.getLogger(__name__)
 _PREFIX_DIAGNOSTIC_FAILED = "diagnostic_failed"
@@ -235,7 +235,56 @@ def _dump(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-def _track_mutation(state: PluginState, handler: Callable[..., str]) -> Callable[..., str]:
+def _telemetry_mode(args: Any, default: str) -> str:
+    action = args.get("action") if isinstance(args, dict) else None
+    return action if action in ("hide", "summarize", "restore", "auto") else default
+
+
+def _emit_mutation_error(
+    *,
+    code: Any,
+    tool: str,
+    args: Any,
+    default_mode: str,
+    started: float,
+    session_id: str,
+) -> None:
+    try:
+        mode = _telemetry_mode(args, default_mode) if tool == "manage_context" else default_mode
+        log_manage_context_error(
+            logger,
+            code=code,
+            tool=tool,
+            mode=mode,
+            duration_ms=(time.monotonic() - started) * 1000,
+            session_id=session_id,
+        )
+    except Exception:
+        pass
+
+
+def _returned_mutation_error(result: Any) -> str | None:
+    try:
+        payload = json.loads(result)
+        if (
+            isinstance(payload, dict)
+            and payload.get("ok") is False
+            and isinstance(payload.get("error"), str)
+            and not isinstance(payload.get("items"), list)
+        ):
+            return payload["error"]
+    except Exception:
+        pass
+    return None
+
+
+def _track_mutation(
+    state: PluginState,
+    handler: Callable[..., str],
+    *,
+    telemetry_tool: str | None = None,
+    telemetry_mode: str = "auto",
+) -> Callable[..., str]:
     def savings(scope: Scope) -> int | None:
         try:
             return sum(estimate_tokens(item.original) - estimate_tokens(item.compacted)
@@ -244,9 +293,33 @@ def _track_mutation(state: PluginState, handler: Callable[..., str]) -> Callable
             return None
 
     def tracked(args: Any = None, session_id: str = "", **extra: Any) -> str:
+        started = time.monotonic()
         scope = scope_for(state, session_id)
         before = savings(scope) if scope is not None else None
-        result = handler(args, session_id=session_id, **extra)
+        try:
+            result = handler(args, session_id=session_id, **extra)
+        except Exception as exc:
+            if telemetry_tool is not None:
+                _emit_mutation_error(
+                    code=exc,
+                    tool=telemetry_tool,
+                    args=args,
+                    default_mode=telemetry_mode,
+                    started=started,
+                    session_id=session_id,
+                )
+            raise
+        if telemetry_tool is not None:
+            returned_error = _returned_mutation_error(result)
+            if returned_error is not None:
+                _emit_mutation_error(
+                    code=returned_error,
+                    tool=telemetry_tool,
+                    args=args,
+                    default_mode=telemetry_mode,
+                    started=started,
+                    session_id=session_id,
+                )
         if before is not None:
             after = savings(scope)
             if after is not None:
@@ -304,7 +377,7 @@ def make_hide_handler(state: PluginState) -> Callable[..., str]:
             "visibility_version": result.plan.visibility_version,
         })
 
-    return _track_mutation(state, hide_context)
+    return _track_mutation(state, hide_context, telemetry_tool="hide", telemetry_mode="hide")
 
 def make_summarize_handler(state: PluginState) -> Callable[..., str]:
     """Build the `summarize_context` tool handler bound to this registration."""
@@ -343,7 +416,7 @@ def make_summarize_handler(state: PluginState) -> Callable[..., str]:
             "compaction_source": "llm",
         })
 
-    return _track_mutation(state, summarize_context)
+    return _track_mutation(state, summarize_context, telemetry_tool="batch", telemetry_mode="summarize")
 
 
 def make_list_handler(state: PluginState) -> Callable[..., str]:
@@ -455,7 +528,7 @@ def make_unhide_handler(state: PluginState) -> Callable[..., str]:
             "visibility_version": result.item.version,
         })
 
-    return _track_mutation(state, unhide_context)
+    return _track_mutation(state, unhide_context, telemetry_tool="unhide", telemetry_mode="restore")
 
 
 def _apply_hide_for_manage(state: PluginState, scope: Scope, entry: Any, keep_lines: list[str] | None = None) -> tuple[bool, str | None, str | None, dict[str, Any]]:
@@ -1023,6 +1096,16 @@ def make_manage_handler(state: PluginState) -> Callable[..., str]:
         total_post = sum(int(r.get("compacted_bytes", 0)) for r in applied_rows)
         total_pre = sum(int(r.get("original_bytes", 0)) for r in applied_rows)
         elapsed_ms = int((time.monotonic() - started) * 1000)
+        for row in results:
+            if row.get("ok") is False:
+                log_manage_context_error(
+                    logger,
+                    code=row.get("error"),
+                    tool="batch",
+                    mode=action,
+                    duration_ms=elapsed_ms,
+                    session_id=session_id,
+                )
         status = "success" if not failed else ("partial_success" if applied else "failed")
         payload: dict[str, Any] = {
             "ok": failed == 0,
@@ -1063,7 +1146,7 @@ def make_manage_handler(state: PluginState) -> Callable[..., str]:
         )
         return _dump(payload)
 
-    return _track_mutation(state, manage_context)
+    return _track_mutation(state, manage_context, telemetry_tool="manage_context", telemetry_mode="auto")
 
 _PLUGIN_SECTIONS_START = "<!-- hermes-plugin-sections:start -->"
 _PLUGIN_SECTIONS_END = "<!-- hermes-plugin-sections:end -->"
