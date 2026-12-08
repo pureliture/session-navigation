@@ -6,9 +6,16 @@ Paseo 채팅 옆에 답변과 도구 실행 결과가 목록으로 표시됩니�
 
 [English](../README.md) · **한국어** · [Paseo에 설치](#paseo-플러그인) · [OMP와 Hermes](#설치)
 
-[![Paseo 채팅 옆 Session Navigation 목록과 Preview에 열린 이전 테스트 결과.](media/session-navigation-hero.ko.jpg)](media/session-navigation-demo.gif?raw=true)
+![Paseo 채팅 옆 Session Navigation 목록과 Preview에 열린 이전 테스트 결과.](media/session-navigation-hero.ko.jpg)
 
-[23초 시연 보기](media/session-navigation-demo.gif?raw=true) · [Preview 패널 전체 화면 보기](../paseo-plugin/assets/preview-original.png)
+<details>
+<summary>23초 시연 보기</summary>
+
+![Explorer에서 도구 묶음을 펼치고 항목을 선택한 뒤 Preview에서 실행 결과를 확인합니다.](media/session-navigation-demo.gif)
+
+</details>
+
+[Preview 패널 전체 화면 보기](../paseo-plugin/assets/preview-original.png)
 
 ## Paseo 플러그인
 

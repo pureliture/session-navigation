@@ -6,9 +6,16 @@ Session Navigation puts a list of replies and tool runs beside your Paseo chat. 
 
 **English** · [한국어](docs/README.ko.md) · [Install in Paseo](#paseo-plugin) · [OMP and Hermes](#installation)
 
-[![A Paseo chat beside the Session Navigation list, with an earlier test result open in Preview.](docs/media/session-navigation-hero.en.jpg)](docs/media/session-navigation-demo.gif?raw=true)
+![A Paseo chat beside the Session Navigation list, with an earlier test result open in Preview.](docs/media/session-navigation-hero.en.jpg)
 
-[Watch the 23-second demo](docs/media/session-navigation-demo.gif?raw=true) · [See the full Preview panel](paseo-plugin/assets/preview-original.png)
+<details>
+<summary>Watch the 23-second demo</summary>
+
+![In Explorer, expand the tool group, select a result, and open Preview to read its output.](docs/media/session-navigation-demo.gif)
+
+</details>
+
+[See the full Preview panel](paseo-plugin/assets/preview-original.png)
 
 ## Paseo plugin
 
