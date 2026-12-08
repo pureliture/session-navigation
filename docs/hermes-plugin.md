@@ -102,13 +102,18 @@ Hermes 기본 로깅에서는 INFO 이상이 profile-aware `<HERMES_HOME>/logs/a
 이벤트 한 줄은 512자 상한 안에서 `at`(UTC ISO-8601), `code`, `tool`, `mode`,
 `duration_ms`, `adapter`, `hermes_version`, `plugin_version`, `session_hash`,
 `stage`만 가진다. `tool`은 `manage_context`(요청 검증/실행), `batch`
-(`manage_context` 행 오류와 단일 summarize 실행), `hide`, `unhide`다. `mode`는
+(`manage_context` 행 오류와 단일 summarize 실행), `hide`, `unhide`, `middleware`
+(`llm_request` middleware와 그 registration/persistence bookkeeping)다. `mode`는
 `hide|summarize|restore|auto`, `stage`는 `validate|gate|engine|timeout|unknown`다.
-`session_hash`는 원본 session id를 저장하지 않고 UTF-8로 인코딩한 값의 SHA-256
-앞 12자만 사용한다. `hermes_version`은 호스트가 공개한 버전을 얻지 못하면
-`unknown`이다. 코드 정규화는 식별자형 문자열을 제거하기 위해 `tool_call_id`를
-`target_id`, `message`/`body`를 `content`로 치환한다. 메시지 본문, tool args,
-prompt, 세션 원문, token, 원본 session id, 원본 tool-call id는 기록하지 않는다.
+middleware 오류는 `mode=auto`, `stage=engine`으로 기록하고, 같은 요청에서 연쇄된
+실패가 있어도 구조화 이벤트는 최대 1개만 남긴다. 이후 실패는 기존 비구조화
+로그에만 남긴다. `session_hash`는 원본 session id를 저장하지 않고 UTF-8로
+인코딩한 값의 SHA-256 앞 12자만 사용한다. `hermes_version`은 호스트가 공개한
+버전을 얻지 못하면 `unknown`이다. 코드 정규화는 식별자형 문자열을 제거하기 위해
+`tool_call_id`를 `target_id`, `message`/`body`를 `content`로 치환한다. middleware
+예외 클래스는 안정적인 코드로 정규화한다(예: `DBError`→`db_error`,
+`EngineProtocolError`→`engine_protocol`). 메시지 본문, tool args, prompt,
+세션 원문, token, 원본 session id, 원본 tool-call id는 기록하지 않는다.
 로깅 실패는 삼켜서 도구 반환/예외 흐름을 바꾸지 않는다.
 
 예시(민감정보 없음):

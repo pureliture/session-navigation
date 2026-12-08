@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 from _adapter_loader import hermes_adapter
 from test_hermes_nav import FakeCtx
+from session_navigation.db import DBError, EngineProtocolError
 
 adapter = hermes_adapter()
 plugin = adapter.plugin
@@ -487,3 +488,334 @@ def test_direct_summarize_error_maps_to_batch_tool(caplog):
     assert fields["mode"] == "summarize"
     assert fields["stage"] == "validate"
     assert session not in lines[0]
+
+
+def _middleware_chat_request(call_id, body):
+    return {"messages": [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": call_id, "type": "function", "function": {
+            "name": "read_file", "arguments": json.dumps({"path": "sensitive-path-mw"})}}]},
+        {"role": "tool", "tool_call_id": call_id, "content": body},
+    ]}
+
+
+def _seed_hidden_middleware_item(ctx, session, call_id, body):
+    ctx.middlewares["llm_request"][0](
+        request=_middleware_chat_request(call_id, body),
+        session_id=session,
+        api_mode="chat_completions",
+    )
+    result = json.loads(ctx.tools["hide_context"]["handler"]({"tool_call_id": call_id}, session_id=session))
+    assert result["ok"] is True, result
+
+
+def test_middleware_db_error_emits_single_bounded_redacted_event(monkeypatch, caplog):
+    ctx, _state = _register_with_llm(None)
+    session = "middleware-secret-session"
+    call_id = "raw-middleware-call-001"
+    secret_body = "UNIQUE_MIDDLEWARE_BODY_ZQX\n" + _body("middleware", 120)
+    _seed_hidden_middleware_item(ctx, session, call_id, secret_body)
+
+    def broken_step(*_args, **_kwargs):
+        raise DBError("sensitive database detail")
+
+    monkeypatch.setattr(adapter.factories, "_engine_step", broken_step)
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    caplog.clear()
+    response = ctx.middlewares["llm_request"][0](
+        request=_middleware_chat_request(call_id, secret_body),
+        session_id=session,
+        api_mode="chat_completions",
+    )
+
+    assert response is not None
+    assert response.get("pending") is True
+    assert secret_body not in json.dumps(response["request"], ensure_ascii=False)
+    events, lines = _manage_error_event_fields(caplog)
+    assert len(events) == 1
+    fields = events[0]
+    assert set(fields) == {
+        "event", "at", "code", "tool", "mode", "duration_ms", "adapter",
+        "hermes_version", "plugin_version", "session_hash", "stage",
+    }
+    assert fields["code"] == "db_error"
+    assert fields["tool"] == "middleware"
+    assert fields["mode"] == "auto"
+    assert fields["stage"] == "engine"
+    assert fields["duration_ms"].isdigit()
+    assert fields["session_hash"] == hashlib.sha256(session.encode()).hexdigest()[:12]
+    line = lines[0]
+    assert len(line) <= adapter.diagnostics.MAX_MANAGE_ERROR_EVENT_CHARS
+    assert secret_body not in line
+    assert "sensitive database detail" not in line
+    assert "sensitive-path-mw" not in line
+    assert call_id not in line
+    assert "tool_call_id" not in line
+    assert session not in line
+
+
+def test_middleware_step_reported_db_error_emits_single_event(monkeypatch, caplog):
+    ctx, _state = _register_with_llm(None)
+    session = "reported-db-error-session"
+
+    def db_error_step(_engine, _store, _scope, _api_mode, request, **_kwargs):
+        return {
+            "request": request,
+            "applied": [],
+            "skipped": [],
+            "trace": {"reason": "db_error"},
+        }
+
+    monkeypatch.setattr(adapter.factories, "_engine_step", db_error_step)
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    response = ctx.middlewares["llm_request"][0](
+        request=_middleware_chat_request("reported-call", _body("reported", 120)),
+        session_id=session,
+        api_mode="chat_completions",
+    )
+
+    assert response is not None
+    assert response.get("pending") is True
+    assert response["reason"] == "db_error_persistence_failed_request_fail_open"
+    events, _lines = _manage_error_event_fields(caplog)
+    assert len(events) == 1
+    assert events[0]["code"] == "db_error"
+    assert events[0]["tool"] == "middleware"
+    assert events[0]["mode"] == "auto"
+    assert events[0]["stage"] == "engine"
+
+
+def test_middleware_adapter_control_lookup_failure_emits_engine_event(monkeypatch, caplog):
+    ctx, state = _register_with_llm(None)
+    session = "control-secret-session"
+
+    def broken_control(*_args, **_kwargs):
+        raise DBError("adapter control detail")
+
+    monkeypatch.setattr(state.engine.store, "get_adapter_control", broken_control)
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    response = ctx.middlewares["llm_request"][0](
+        request=_middleware_chat_request("control-call", _body("control", 120)),
+        session_id=session,
+        api_mode="chat_completions",
+    )
+
+    assert response is None
+    events, lines = _manage_error_event_fields(caplog)
+    assert len(events) == 1
+    assert events[0]["code"] == "db_error"
+    assert events[0]["tool"] == "middleware"
+    assert events[0]["mode"] == "auto"
+    assert events[0]["stage"] == "engine"
+    assert "adapter control detail" not in lines[0]
+    assert session not in lines[0]
+
+
+@pytest.mark.parametrize(
+    ("error_type", "expected_code"),
+    [(DBError, "db_error"), (EngineProtocolError, "engine_protocol")],
+)
+def test_middleware_registration_failure_emits_engine_event(monkeypatch, caplog, error_type, expected_code):
+    ctx, state = _register_with_llm(None)
+    session = "registration-secret-session"
+
+    def broken_register(*_args, **_kwargs):
+        raise error_type("registration backend detail")
+
+    monkeypatch.setattr(state.engine.store, "register_adapter", broken_register)
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    response = ctx.middlewares["llm_request"][0](
+        request=_middleware_chat_request("registration-call", _body("registration", 120)),
+        session_id=session,
+        api_mode="chat_completions",
+    )
+
+    assert response is not None
+    assert state.db_error_pending is True
+    events, lines = _manage_error_event_fields(caplog)
+    assert len(events) == 1
+    fields = events[0]
+    assert fields["code"] == expected_code
+    assert fields["tool"] == "middleware"
+    assert fields["mode"] == "auto"
+    assert fields["stage"] == "engine"
+    assert "registration backend detail" not in lines[0]
+    assert session not in lines[0]
+
+
+def test_subagent_registration_failure_emits_middleware_event(monkeypatch, caplog):
+    ctx, state = _register_with_llm(None)
+    child_session = "child-registration-secret"
+
+    def broken_register(*_args, **_kwargs):
+        raise DBError("subagent registration detail")
+
+    monkeypatch.setattr(state.engine.store, "register_adapter", broken_register)
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    adapter.factories.subagent_started(
+        state,
+        parent_session_id="parent-registration-secret",
+        child_session_id=child_session,
+        child_subagent_id="subagent-secret-id",
+    )
+
+    events, lines = _manage_error_event_fields(caplog)
+    assert len(events) == 1
+    fields = events[0]
+    assert fields["code"] == "db_error"
+    assert fields["tool"] == "middleware"
+    assert fields["mode"] == "auto"
+    assert fields["stage"] == "engine"
+    assert fields["session_hash"] == hashlib.sha256(child_session.encode()).hexdigest()[:12]
+    assert "subagent registration detail" not in lines[0]
+    assert "subagent-secret-id" not in lines[0]
+    assert child_session not in lines[0]
+
+
+def test_middleware_engine_protocol_failure_uses_normalized_engine_code(monkeypatch, caplog):
+    ctx, _state = _register_with_llm(None)
+    session = "protocol-secret-session"
+    assert adapter.diagnostics.normalize_manage_error_code(EngineProtocolError("sensitive protocol detail")) == "engine_protocol"
+
+    def broken_step(*_args, **_kwargs):
+        raise EngineProtocolError("sensitive protocol detail")
+
+    monkeypatch.setattr(adapter.factories, "_engine_step", broken_step)
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    response = ctx.middlewares["llm_request"][0](
+        request=_middleware_chat_request("protocol-call", _body("protocol", 120)),
+        session_id=session,
+        api_mode="chat_completions",
+    )
+
+    assert response is not None
+    assert response.get("pending") is True
+    events, lines = _manage_error_event_fields(caplog)
+    assert len(events) == 1
+    fields = events[0]
+    assert fields["code"] == "engine_protocol"
+    assert fields["tool"] == "middleware"
+    assert fields["mode"] == "auto"
+    assert fields["stage"] == "engine"
+    assert "sensitive protocol detail" not in lines[0]
+    assert session not in lines[0]
+
+
+def test_middleware_error_telemetry_failure_preserves_fallback_and_exception_flow(monkeypatch):
+    calls = []
+
+    def broken_log_event(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise RuntimeError("logging backend unavailable")
+
+    ctx, _state = _register_with_llm(None)
+    session = "best-effort-middleware-session"
+    call_id = "best-effort-call"
+    secret_body = "UNIQUE_BEST_EFFORT_BODY\n" + _body("best-effort", 120)
+    _seed_hidden_middleware_item(ctx, session, call_id, secret_body)
+
+    def broken_step(*_args, **_kwargs):
+        raise DBError("sensitive database detail")
+
+    monkeypatch.setattr(adapter.factories, "_engine_step", broken_step)
+    monkeypatch.setattr(adapter.diagnostics, "log_event", broken_log_event)
+    response = ctx.middlewares["llm_request"][0](
+        request=_middleware_chat_request(call_id, secret_body),
+        session_id=session,
+        api_mode="chat_completions",
+    )
+    assert response is not None
+    assert response.get("pending") is True
+    assert secret_body not in json.dumps(response["request"], ensure_ascii=False)
+    assert len(calls) == 1
+
+    ctx2, state2 = _register_with_llm(None)
+
+    def broken_adapter_session(*_args, **_kwargs):
+        raise DBError("sensitive read detail")
+
+    monkeypatch.setattr(state2.engine.store, "adapter_session", broken_adapter_session)
+    with pytest.raises(DBError):
+        ctx2.middlewares["llm_request"][0](
+            request=_middleware_chat_request("fatal-call", _body("fatal", 120)),
+            session_id="fatal-middleware-session",
+            api_mode="chat_completions",
+        )
+    assert len(calls) == 2
+
+
+def test_registration_refresh_failure_does_not_duplicate_tool_error(monkeypatch, caplog):
+    ctx, state = _register_with_llm(None)
+
+    def broken_register(*_args, **_kwargs):
+        raise DBError("registration backend detail")
+
+    monkeypatch.setattr(state.engine.store, "register_adapter", broken_register)
+    monkeypatch.setattr(
+        adapter.factories,
+        "_engine_compact",
+        lambda *_args, **_kwargs: SimpleNamespace(ok=False, error="db_error", plan=None),
+    )
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    result = json.loads(ctx.tools["hide_context"]["handler"](
+        {"tool_call_id": "refresh-duplicate-call"},
+        session_id="refresh-duplicate-session",
+    ))
+
+    assert result["error"] == "db_error"
+    events, _lines = _manage_error_event_fields(caplog)
+    assert len(events) == 1
+    assert events[0]["code"] == "db_error"
+    assert events[0]["tool"] == "hide"
+    assert events[0]["mode"] == "hide"
+    assert events[0]["stage"] == "engine"
+
+
+def test_middleware_error_event_deduplicates_cascading_failures(monkeypatch, caplog):
+    ctx, state = _register_with_llm(None)
+
+    def broken_register(*_args, **_kwargs):
+        raise DBError("registration failed first")
+
+    def broken_step(*_args, **_kwargs):
+        raise DBError("step failed second")
+
+    monkeypatch.setattr(state.engine.store, "register_adapter", broken_register)
+    monkeypatch.setattr(adapter.factories, "_engine_step", broken_step)
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    response = ctx.middlewares["llm_request"][0](
+        request=_middleware_chat_request("dedupe-call", _body("dedupe", 120)),
+        session_id="dedupe-secret-session",
+        api_mode="chat_completions",
+    )
+
+    assert response is not None
+    assert response.get("pending") is True
+    events, _lines = _manage_error_event_fields(caplog)
+    assert len(events) == 1
+    assert events[0]["code"] == "db_error"
+    assert events[0]["tool"] == "middleware"
+    assert events[0]["stage"] == "engine"
+
+
+def test_middleware_message_unit_write_failure_emits_engine_event(monkeypatch, caplog):
+    ctx, state = _register_with_llm(None)
+
+    def broken_ensure_units(*_args, **_kwargs):
+        raise DBError("message unit detail")
+
+    monkeypatch.setattr(state.engine.store, "ensure_message_units", broken_ensure_units)
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    response = ctx.middlewares["llm_request"][0](
+        request=_middleware_chat_request("unit-call", _body("unit", 120)),
+        session_id="unit-secret-session",
+        api_mode="chat_completions",
+    )
+
+    assert response is not None
+    events, lines = _manage_error_event_fields(caplog)
+    assert len(events) == 1
+    assert events[0]["code"] == "db_error"
+    assert events[0]["tool"] == "middleware"
+    assert events[0]["mode"] == "auto"
+    assert events[0]["stage"] == "engine"
+    assert "message unit detail" not in lines[0]

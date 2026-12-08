@@ -197,16 +197,26 @@ def scope_for(state: PluginState, session_id: Any) -> Scope | None:
     )
 
 
-def _is_effectively_enabled(state: PluginState) -> bool:
+def _is_effectively_enabled(
+    state: PluginState,
+    *,
+    on_error: Callable[[BaseException, float], None] | None = None,
+) -> bool:
     if not state.is_enabled():
         return False
     get_ctrl = getattr(state.engine.store, "get_adapter_control", None)
     if callable(get_ctrl):
+        started = time.monotonic()
         try:
             ctrl = get_ctrl(ADAPTER_ID)
-        except Exception:
+        except Exception as exc:
             # Fail closed on adapter_control lookup error so protection-only mode
             # preserves hidden items and blocks new mutations.
+            if on_error is not None:
+                try:
+                    on_error(exc, (time.monotonic() - started) * 1000)
+                except Exception:
+                    pass
             return False
         if isinstance(ctrl, dict) and ctrl.get("enabled") is False:
             return False
@@ -238,6 +248,26 @@ def _dump(payload: dict[str, Any]) -> str:
 def _telemetry_mode(args: Any, default: str) -> str:
     action = args.get("action") if isinstance(args, dict) else None
     return action if action in ("hide", "summarize", "restore", "auto") else default
+
+
+def _emit_middleware_error_event(
+    code: Any,
+    *,
+    duration_ms: int | float,
+    session_id: Any,
+) -> None:
+    try:
+        log_manage_context_error(
+            logger,
+            code=code,
+            tool="middleware",
+            mode="auto",
+            duration_ms=duration_ms,
+            session_id=session_id,
+            stage="engine",
+        )
+    except Exception:
+        pass
 
 
 def _emit_mutation_error(
@@ -1721,8 +1751,26 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
     """Build the `llm_request` middleware callback for this registration."""
 
     def on_llm_request(**kwargs: Any) -> dict[str, Any] | None:
+        middleware_started = time.monotonic()
+        telemetry_session_id = kwargs.get("session_id", "")
+        error_event_emitted = False
+
+        def emit_middleware_error(code: Any, duration_ms: int | float | None = None) -> None:
+            nonlocal error_event_emitted
+            if error_event_emitted:
+                return
+            error_event_emitted = True
+            elapsed_ms = duration_ms
+            if elapsed_ms is None:
+                elapsed_ms = (time.monotonic() - middleware_started) * 1000
+            _emit_middleware_error_event(
+                code,
+                duration_ms=elapsed_ms,
+                session_id=telemetry_session_id,
+            )
+
         try:
-            if not _is_effectively_enabled(state):
+            if not _is_effectively_enabled(state, on_error=emit_middleware_error):
                 scope = scope_for(state, kwargs.get("session_id", ""))
                 try:
                     registration, hidden_items, hidden_messages, hidden_scopes = _load_protection_state(state, scope)
@@ -1771,10 +1819,10 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                     # Registration is bookkeeping: a write failure (read-only,
                     # locked, disk-full) must not skip the rewrite above.
                     if restricted is None and (registration is not None or hidden_items or hidden_messages):
-                        _guarded_register(state, scope, False)
+                        _guarded_register(state, scope, False, on_error=emit_middleware_error)
                     return rewritten
                 if scope is not None and restricted is None and (registration is not None or hidden_items or hidden_messages):
-                    _guarded_register(state, scope, False)
+                    _guarded_register(state, scope, False, on_error=emit_middleware_error)
                 if (
                     scope is not None
                     and not child
@@ -1829,7 +1877,8 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
             # Registration is bookkeeping: guard its write so a read-only,
             # locked, or full database cannot skip the rewrite below.
             if restricted is None:
-                _guarded_register(state, scope, supported)
+                _guarded_register(state, scope, supported, on_error=emit_middleware_error)
+            step_started = time.monotonic()
             try:
                 step_store = SessionTranscriptStore(max_sessions=1) if restricted is not None else state.store
                 step = _engine_step(state.engine, step_store, scope, api_mode, request,
@@ -1840,6 +1889,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                 # Fail closed: the host sends the original request when
                 # middleware raises, so fall back to a protection-only rewrite
                 # from reads (which still work on read-only databases) instead.
+                emit_middleware_error(exc, (time.monotonic() - step_started) * 1000)
                 logger.error(
                     "manage-context middleware step failed (%s); using protection-only fallback",
                     type(exc).__name__,
@@ -1865,6 +1915,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                 # error log + pending flag surfaced in list output + trace reason.
                 # Model-request fail-open (original preserved) is separate from
                 # persistence-failure reporting per spec D9.
+                emit_middleware_error("db_error", (time.monotonic() - step_started) * 1000)
                 logger.error("manage-context DB error during middleware: persistence failed, request proceeds with originals")
                 state.db_error_pending = True
                 fail_open = copy.deepcopy(request)
@@ -1893,6 +1944,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                             for key, role, _index, text in found])
                     except Exception as exc:
                         # Message-unit bookkeeping must not lose the rewrite above.
+                        emit_middleware_error(exc)
                         logger.warning(
                             "manage-context message-unit write failed (%s); continuing with rewritten request",
                             type(exc).__name__,
@@ -2029,6 +2081,7 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                 "reason": reason,
             }
         except Exception as exc:
+            emit_middleware_error(exc)
             logger.error("manage-context middleware DB error: %s", type(exc).__name__)
             try:
                 state.db_error_pending = True
@@ -2058,7 +2111,14 @@ def _register_adapter(state: PluginState, scope: Scope, projecting: bool) -> Non
     )
 
 
-def _guarded_register(state: PluginState, scope: Scope, projecting: bool) -> bool:
+def _guarded_register(
+    state: PluginState,
+    scope: Scope,
+    projecting: bool,
+    *,
+    on_error: Callable[[BaseException, float], None] | None = None,
+    emit_telemetry: bool = True,
+) -> bool:
     """Best-effort adapter registration: bookkeeping must never break protection.
 
     Returns True when the registration write landed. On failure (read-only,
@@ -2067,15 +2127,28 @@ def _guarded_register(state: PluginState, scope: Scope, projecting: bool) -> boo
     abort/send-original choices -- instead of raising into the host, where it
     would make the host send the original request unprotected.
     """
+    started = time.monotonic()
     try:
         _register_adapter(state, scope, projecting)
     except Exception as exc:
+        elapsed_ms = (time.monotonic() - started) * 1000
         logger.warning(
             "manage-context registration write failed (%s); protection continues",
             type(exc).__name__,
         )
         try:
             state.db_error_pending = True
+        except Exception:
+            pass
+        try:
+            if on_error is not None:
+                on_error(exc, elapsed_ms)
+            elif emit_telemetry:
+                _emit_middleware_error_event(
+                    exc,
+                    duration_ms=elapsed_ms,
+                    session_id=scope.session_id,
+                )
         except Exception:
             pass
         return False
@@ -2176,4 +2249,4 @@ def _refresh_registration(state: PluginState, scope: Scope) -> bool:
     )
     if not stale:
         return False
-    return _guarded_register(state, scope, True)
+    return _guarded_register(state, scope, True, emit_telemetry=False)
