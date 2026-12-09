@@ -1,5 +1,6 @@
-import { bytes, length, type Json } from "./model.ts";
+import { bytes, type Json } from "./model.ts";
 import {
+  compressionIsWorthwhile,
   requiredEvidence,
   renderCompaction,
   selectableText,
@@ -53,15 +54,19 @@ export function evaluateCompaction(
     omitted,
     excerptLabel,
   );
-  if (
-    choice.source === "llm" &&
-    (bytes(rendered) > bytes(original) * 0.8 || length(rendered) >= length(original))
-  ) {
+  const originalBytes = bytes(original);
+  let renderedBytes = bytes(rendered);
+  const insufficientCompressionError = (): string =>
+    compressionIsWorthwhile(originalBytes, renderedBytes)
+      ? "compression_insufficient"
+      : "not_worthwhile";
+  if (choice.source === "llm" && renderedBytes > originalBytes * 0.8) {
     if (!allowFallback) {
-      return { error: "compression_insufficient" };
+      return { error: insufficientCompressionError() };
     }
     choice = { lines: baseline, source: "rule" };
     rendered = renderCompaction(id, baseline, undefined, verifiedFacts(original), omitted, excerptLabel);
+    renderedBytes = bytes(rendered);
   }
   const source = choice.source === "llm" ? original : ruleSource;
   const ruleRequired = addedRuleRequired ?? requiredEvidence(source);
@@ -70,10 +75,13 @@ export function evaluateCompaction(
   const checkRequired = choice.source === "llm" ? required : ruleRequired;
   if (
     choice.lines.some((line) => !checkLines.includes(line)) ||
-    checkRequired.some((line) => !choice.lines.includes(line)) ||
-    length(rendered) >= length(original)
+    checkRequired.some((line) => !choice.lines.includes(line))
   ) {
     return { error: "verification_failed" };
+  }
+  renderedBytes = bytes(rendered);
+  if (!compressionIsWorthwhile(originalBytes, renderedBytes)) {
+    return { error: "not_worthwhile" };
   }
   return { choice, rendered };
 }

@@ -1,5 +1,6 @@
-import { bytes, length, sha256 } from "./model.ts";
+import { MAX_EVIDENCE_BYTES, bytes, length, sha256 } from "./model.ts";
 import { parsedStringProtectedLines } from "./policy.ts";
+export { MAX_EVIDENCE_BYTES };
 
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_DEPTH = 256;
@@ -8,7 +9,6 @@ const MAX_STRING_CHARS = 8192;
 const MAX_PROTECTION_STRING_CHARS = MAX_JSON_BYTES;
 export const MAX_EVIDENCE_LINES = 64;
 export const MAX_EVIDENCE_LINE_CHARS = 240;
-export const MAX_EVIDENCE_BYTES = 8192;
 export interface JsonProtectionBudget {
   bytes: number;
   nodes: number;

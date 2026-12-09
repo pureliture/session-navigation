@@ -218,6 +218,12 @@ export function evidenceSpans(text: string): [number, number][] {
   }
   return merged;
 }
+export const MAX_REPLACEMENT_RATIO_PERCENT = 90;
+
+export function compressionIsWorthwhile(originalBytes: number, replacementBytes: number): boolean {
+  return replacementBytes * 100 < originalBytes * MAX_REPLACEMENT_RATIO_PERCENT;
+}
+
 export function normalizeKeepLines(
   original: string,
   entries: Json[],
@@ -274,6 +280,118 @@ export function normalizeKeepLines(
   }
   return { accepted, ignored, normalized };
 }
+export interface RuleSelection {
+  lines?: string[];
+  refusal?: string;
+}
+
+export function selectRuleDetailed(
+  original: string,
+  keepLines: string[] = [],
+  config: Config = defaults,
+  requiredOverride?: string[],
+  maxExcerptBytes = 3072,
+): RuleSelection {
+  const lines = splitLines(original);
+  const eligible = lines.flatMap((line, index) =>
+    length(line) > 0 && length(line) <= config.max_excerpt_line_length ? [index] : [],
+  );
+  const highSignalPattern = pythonize(highSignal);
+
+  if (requiredOverride !== undefined) {
+    if (!eligible.length) return {};
+    const remaining = new Map<string, number[]>();
+    for (const [index, line] of lines.entries()) {
+      const queue = remaining.get(line);
+      if (queue) {
+        queue.push(index);
+      } else {
+        remaining.set(line, [index]);
+      }
+    }
+    const selected: number[] = [];
+    for (const line of requiredOverride) {
+      const queue = remaining.get(line);
+      const index = queue?.shift();
+      if (index === undefined) return {};
+      selected.push(index);
+    }
+    if (
+      selected.length > config.max_evidence_excerpts ||
+      selected.some((index) => length(lines[index]) > config.max_excerpt_line_length)
+    ) {
+      return {};
+    }
+    for (const index of [
+      ...eligible.slice(0, config.head_excerpts),
+      ...eligible.slice(-config.tail_excerpts),
+    ]) {
+      if (!selected.includes(index)) selected.push(index);
+    }
+    lines.forEach((line, index) => {
+      if (keepLines.some((part) => line.includes(part)) && !selected.includes(index)) {
+        selected.push(index);
+      }
+    });
+    let excerptBytes = selected.reduce((sum, index) => sum + bytes(lines[index]) + 1, 0);
+    let extraBytes = 0;
+    if (excerptBytes > maxExcerptBytes) return {};
+    for (const index of eligible) {
+      if (selected.includes(index) || !highSignalPattern.test(lines[index])) continue;
+      const lineBytes = bytes(lines[index]) + 1;
+      if (extraBytes + lineBytes <= 768 && excerptBytes + lineBytes <= maxExcerptBytes) {
+        selected.push(index);
+        extraBytes += lineBytes;
+        excerptBytes += lineBytes;
+      }
+    }
+    const ordered = selected
+      .sort((left, right) => left - right)
+      .map((index) => lines[index]);
+    return ordered.length ? { lines: ordered } : {};
+  }
+
+  const evidence = evidenceIndexes(lines);
+  if (evidence.length > config.max_evidence_excerpts) return {};
+  const evidenceBytes = evidence.reduce((sum, index) => sum + bytes(lines[index]), 0);
+  if (evidenceBytes > config.max_evidence_bytes) return { refusal: "evidence_dominates" };
+  if (!eligible.length && !evidence.length) return {};
+
+  const evidenceIndexSet = new Set(evidence);
+  const selected = [...evidence];
+  let discretionaryBytes = 0;
+  const addSelected = (index: number): void => {
+    if (selected.includes(index)) return;
+    selected.push(index);
+    if (!evidenceIndexSet.has(index)) discretionaryBytes += bytes(lines[index]) + 1;
+  };
+  for (const index of [
+    ...eligible.slice(0, config.head_excerpts),
+    ...eligible.slice(-config.tail_excerpts),
+  ]) {
+    addSelected(index);
+  }
+  lines.forEach((line, index) => {
+    if (keepLines.some((part) => line.includes(part))) addSelected(index);
+  });
+  if (discretionaryBytes > maxExcerptBytes) return {};
+
+  let extraBytes = 0;
+  for (const index of eligible) {
+    if (selected.includes(index) || !highSignalPattern.test(lines[index])) continue;
+    const lineBytes = bytes(lines[index]) + 1;
+    if (extraBytes + lineBytes <= 768 && discretionaryBytes + lineBytes <= maxExcerptBytes) {
+      selected.push(index);
+      extraBytes += lineBytes;
+      discretionaryBytes += lineBytes;
+    }
+  }
+  const ordered = selected
+    .sort((left, right) => left - right)
+    .map((index) => lines[index]);
+  return ordered.length ? { lines: ordered } : {};
+}
+
 export function selectRule(
   original: string,
   keepLines: string[] = [],
@@ -281,74 +399,7 @@ export function selectRule(
   requiredOverride?: string[],
   maxExcerptBytes = 3072,
 ): string[] | undefined {
-  const lines = splitLines(original);
-  const eligible = lines.flatMap((line, index) =>
-    length(line) > 0 && length(line) <= config.max_excerpt_line_length ? [index] : [],
-  );
-  if (!eligible.length) {
-    return;
-  }
-  const remaining = new Map<string, number[]>();
-  for (const [index, line] of lines.entries()) {
-    const queue = remaining.get(line);
-    if (queue) {
-      queue.push(index);
-    } else {
-      remaining.set(line, [index]);
-    }
-  }
-  const selected: number[] = [];
-  if (requiredOverride === undefined) {
-    selected.push(...evidenceIndexes(lines));
-  } else {
-    for (const line of requiredOverride) {
-      const queue = remaining.get(line);
-      const index = queue?.shift();
-      if (index === undefined) {
-        return;
-      }
-      selected.push(index);
-    }
-  }
-  if (
-    selected.length > config.max_evidence_excerpts ||
-    selected.some((index) => length(lines[index]) > config.max_excerpt_line_length)
-  ) {
-    return;
-  }
-  for (const index of [
-    ...eligible.slice(0, config.head_excerpts),
-    ...eligible.slice(-config.tail_excerpts),
-  ]) {
-    if (!selected.includes(index)) {
-      selected.push(index);
-    }
-  }
-  lines.forEach((line, index) => {
-    if (keepLines.some((part) => line.includes(part)) && !selected.includes(index)) {
-      selected.push(index);
-    }
-  });
-  let excerptBytes = selected.reduce((sum, index) => sum + bytes(lines[index]) + 1, 0);
-  let extraBytes = 0;
-  if (excerptBytes > maxExcerptBytes) {
-    return;
-  }
-  const highSignalPattern = pythonize(highSignal);
-  for (const index of eligible) {
-    if (selected.includes(index) || !highSignalPattern.test(lines[index])) {
-      continue;
-    }
-    const lineBytes = bytes(lines[index]) + 1;
-    if (extraBytes + lineBytes <= 768 && excerptBytes + lineBytes <= maxExcerptBytes) {
-      selected.push(index);
-      extraBytes += lineBytes;
-      excerptBytes += lineBytes;
-    }
-  }
-  return selected
-    .sort((argumentsObject, rightIndex) => argumentsObject - rightIndex)
-    .map((index) => lines[index]);
+  return selectRuleDetailed(original, keepLines, config, requiredOverride, maxExcerptBytes).lines;
 }
 export function renderCompaction(
   id: string,

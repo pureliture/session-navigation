@@ -28,6 +28,7 @@ export interface TextVector {
   line: string;
   repeat: number;
   suffix: string;
+  content?: string;
   envelope?: boolean;
   numbered?: boolean;
   keep?: Json[];
@@ -51,6 +52,13 @@ export interface FixtureVectors {
 export const fixtures: FixtureVectors = JSON.parse(
   readFileSync(new URL("../../../contracts/fixtures/core.json", import.meta.url), "utf8"),
 ) as FixtureVectors;
+const conformanceExtrasPath = process.env.CORE_CONFORMANCE_EXTRA_VECTORS;
+const conformanceExtras: { policies: TextVector[]; engine: TextVector[] } = conformanceExtrasPath
+  ? (JSON.parse(readFileSync(conformanceExtrasPath, "utf8")) as {
+      policies: TextVector[];
+      engine: TextVector[];
+    })
+  : { policies: [], engine: [] };
 
 interface HostIdentityFixtures {
   version: number;
@@ -90,6 +98,7 @@ const hostIdentityFixtures: HostIdentityFixtures = JSON.parse(
   readFileSync(new URL("../../../contracts/fixtures/host_identity.json", import.meta.url), "utf8"),
 ) as HostIdentityFixtures;
 export function body(vector: TextVector): string {
+  if (typeof vector.content === "string") return vector.content;
   let content =
     Array(vector.repeat).fill(vector.line).join("\n") + (vector.suffix ? "\n" + vector.suffix : "");
   if (vector.numbered) {
@@ -148,7 +157,7 @@ const summarizeResult = (result: Awaited<ReturnType<Engine["hide"]>>) => ({
   keep_lines_normalized: result.keep_lines_normalized ?? [],
 });
 function policyVectors(): unknown[] {
-  return fixtures.policies.map((vector) => {
+  return [...fixtures.policies, ...conformanceExtras.policies].map((vector) => {
     const content = body(vector);
     const toolRecord = record(content);
     const retention = normalizeKeepLines(selectableText(content), vector.keep ?? []);
@@ -174,7 +183,7 @@ function policyVectors(): unknown[] {
 
 async function mutationVectors(): Promise<unknown[]> {
   const operations = [];
-  for (const vector of fixtures.engine) {
+  for (const vector of [...fixtures.engine, ...conformanceExtras.engine]) {
     const store = new Store(makeDriver(":memory:"));
     const engine = new Engine(store);
     const toolRecord = record(body(vector));

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import asdict, replace
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -21,6 +22,7 @@ from session_navigation.policy import (
     is_destructive_command,
     normalize_keep_lines,
     refusal_reason,
+    render_compaction,
     required_evidence_lines,
     selectable_text,
     verified_facts,
@@ -38,6 +40,8 @@ HOST_IDENTITY_FIXTURES = json.loads(
 
 
 def body(vector):
+    if "content" in vector:
+        return vector["content"]
     content = "\n".join([vector["line"]] * vector["repeat"]) + (
         "\n" + vector["suffix"] if vector["suffix"] else ""
     )
@@ -65,6 +69,77 @@ def record(content, call_id="call"):
         invocation=invocation,
         invocation_digest=compute_invocation_digest(invocation),
     )
+
+
+def _pad_to_bytes(prefix, byte_length):
+    padding = byte_length - len(prefix.encode("utf-8"))
+    assert padding >= 0
+    return prefix + "e" * padding
+
+
+def _large_filler_lines(count=280):
+    return [
+        f"routine filler {index:03d} " + "f" * 160
+        for index in range(count)
+    ]
+
+
+def _ratio_boundary_content(delta):
+    first = "x" * 40
+    lines = [first, "x" * 200, "x" * 200, "x" * 200, "x" * 200]
+    selected = RuleSpanSelector().select("\n".join(lines)).lines
+    replacement = render_compaction("item_0123456789abcdef", selected)
+    replacement_bytes = len(replacement.encode("utf-8"))
+    while replacement_bytes % 9:
+        first += "x"
+        lines[0] = first
+        selected = RuleSpanSelector().select("\n".join(lines)).lines
+        replacement = render_compaction("item_0123456789abcdef", selected)
+        replacement_bytes = len(replacement.encode("utf-8"))
+    target = replacement_bytes * 10 // 9 + delta
+    while len("\n".join(lines).encode("utf-8")) < target:
+        current = len("\n".join(lines).encode("utf-8"))
+        remaining = target - current
+        line_length = 0 if remaining == 1 else min(240, remaining - 1)
+        lines.insert(-2, "m" * line_length)
+    content = "\n".join(lines)
+    assert len(content.encode("utf-8")) == target
+    assert list(RuleSpanSelector().select(content).lines) == list(selected)
+    return content
+
+
+def policy_evidence_vectors():
+    evidence_line = _pad_to_bytes("evidence artifacts/result.json ", 1500)
+    large_lines = _large_filler_lines()
+    large_lines.insert(140, evidence_line)
+    at_budget = [
+        _pad_to_bytes(f"evidence artifacts/result-{index}.json ", 2048)
+        for index in range(4)
+    ]
+    over_budget = [
+        _pad_to_bytes(f"evidence artifacts/over-{index}.json ", 2049)
+        for index in range(4)
+    ]
+    boundary_lines = _large_filler_lines()
+    boundary_lines[100:100] = at_budget
+    dominant_lines = _large_filler_lines()
+    dominant_lines[100:100] = over_budget
+    multibyte = "evidence artifacts/result.json " + "한" * 3000
+    assert len(multibyte.encode("utf-8")) > 8192
+    assert len(multibyte) < 8192
+    cases = [
+        ("long-evidence-50kb-hide", "\n".join(large_lines)),
+        ("evidence-only-not-worthwhile", evidence_line),
+        ("evidence-dominates-8196", "\n".join(dominant_lines)),
+        ("evidence-boundary-8192-hide", "\n".join(boundary_lines)),
+        ("replacement-exactly-90-not-worthwhile", _ratio_boundary_content(0)),
+        ("replacement-below-90-hide", _ratio_boundary_content(1)),
+        ("multibyte-evidence-dominates", multibyte),
+    ]
+    return [{"name": name, "content": content} for name, content in cases]
+
+
+EXTRA_VECTORS = policy_evidence_vectors()
 
 
 def snapshot(store):
@@ -119,7 +194,7 @@ def result_view(result):
 async def vectors():
     scope = FIXTURES["scope"]
     policies = []
-    for vector in FIXTURES["policies"]:
+    for vector in [*FIXTURES["policies"], *EXTRA_VECTORS]:
         content = body(vector)
         tool_record = record(content)
         accepted, ignored, normalized = normalize_keep_lines(
@@ -157,7 +232,7 @@ async def vectors():
         async def summarize(self, *args, **kwargs):
             return {"summary": self.text}
 
-    for vector in FIXTURES["engine"]:
+    for vector in [*FIXTURES["engine"], *EXTRA_VECTORS]:
         with tempfile.TemporaryDirectory() as directory:
             store = SQLiteContextStore(Path(directory) / "state.db")
             engine = SessionNavigationEngine(store)
@@ -504,19 +579,27 @@ def adapter_control_coverage():
 def main():
     adapter_control_coverage()
     expected = asyncio.run(vectors())
-    for runtime in ("node", "bun"):
-        output = subprocess.run(
-            [runtime, str(ROOT / "packages/core/test/conformance-run.ts")],
-            cwd=ROOT,
-            check=True,
-            capture_output=True,
-            text=True,
+    with tempfile.TemporaryDirectory() as vector_directory:
+        extra_path = Path(vector_directory) / "extra-vectors.json"
+        extra_path.write_text(
+            json.dumps({"policies": EXTRA_VECTORS, "engine": EXTRA_VECTORS}),
+            encoding="utf-8",
         )
-        differences(expected, json.loads(output.stdout))
-        print(
-            f"PASS differential Python vs TS+{runtime}: canonical, policy, summaries, mutations, replacements and final rows"
-        )
-        cross_writer(runtime)
+        env = {**os.environ, "CORE_CONFORMANCE_EXTRA_VECTORS": str(extra_path)}
+        for runtime in ("node", "bun"):
+            output = subprocess.run(
+                [runtime, str(ROOT / "packages/core/test/conformance-run.ts")],
+                cwd=ROOT,
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            differences(expected, json.loads(output.stdout))
+            print(
+                f"PASS differential Python vs TS+{runtime}: canonical, policy, summaries, mutations, replacements and final rows"
+            )
+            cross_writer(runtime)
 
 
 def cross_writer(runtime):
