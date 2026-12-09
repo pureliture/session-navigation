@@ -90,6 +90,15 @@ cost를 기록한다. cache read/write token과 latency는 ledger schema에 추�
 로컬 structured log에만 남기며, 요청/결과 본문이나 raw provider ID는 로그에 쓰지
 않는다.
 
+규칙 Hide의 required evidence line은 240자를 넘어도 자르지 않고 원문 그대로
+excerpt에 포함한다. evidence line들의 UTF-8 바이트 합이 8,192바이트를 초과하면
+`evidence_dominates`로 거부한다. evidence는 이 별도 budget을 사용하고, 비-evidence
+excerpt/preview는 기존 3,072바이트 budget을 유지한다. 최종 replacement의 UTF-8
+바이트가 원문의 90% 이상이면 `not_worthwhile`로 거부하며, 정확히 90%도 거부다.
+비-evidence 장문 line만 기존 head/tail bounded preview를 사용한다.
+`evidence_line_too_long`은 하위 호환 코드로 남지만 긴 evidence를 이유로 새로
+발생하지는 않는다.
+
 #### Structured error events
 
 `manage_context.error`는 새 파일이나 새 포맷을 만들지 않고 기존

@@ -13,7 +13,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from session_navigation.policy import parsed_string_evidence_lines
+from session_navigation.policy import MAX_EVIDENCE_BYTES, parsed_string_evidence_lines
 
 
 MAX_JSON_BYTES = 64 * 1024
@@ -23,7 +23,6 @@ MAX_STRING_CHARS = 8192
 MAX_PROTECTION_STRING_CHARS = MAX_JSON_BYTES
 MAX_EVIDENCE_LINES = 64
 MAX_EVIDENCE_LINE_CHARS = 240
-MAX_EVIDENCE_BYTES = 8192
 _UNSAFE_CODEPOINTS = frozenset({0x2028, 0x2029})
 @dataclass
 class JsonProtectionBudget:

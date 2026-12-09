@@ -281,8 +281,9 @@ def test_middle_critical_line_survives_fake_no_issue_summary(
 
 @pytest.mark.parametrize("count", [22, 40])
 def test_files_hide_projection_reconstructs_all_paths_and_restores_original(count: int) -> None:
+    shared_prefix = "synthetic/fixtures/" + "p" * 50
     content = json.dumps(
-        {"files": [f"synthetic/fixtures/row-{i:03d}.txt" for i in range(count)], "total_count": count},
+        {"files": [f"{shared_prefix}row-{i:03d}.txt" for i in range(count)], "total_count": count},
         ensure_ascii=False,
         separators=(",", ":"),
     )

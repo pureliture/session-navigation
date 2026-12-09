@@ -112,7 +112,7 @@ _KNOWN_MANAGE_ROW_ERRORS = frozenset({
     "not_found", "ambiguous", "invalid_invocation", "internal_target", "unsupported_tool", "unsupported_arguments",
     "not_long", "protected_error", "sensitive_invocation", "invocation_too_large", "invalid_invocation_order",
     "content_tampered", "pending_full", "in_progress", "version_conflict", "invocation_conflict",
-    "verification_failed", "evidence_line_too_long", "summarizer_unavailable", "summary_deadline", "summary_budget", "input_too_large",
+    "verification_failed", "evidence_line_too_long", "evidence_dominates", "not_worthwhile", "summarizer_unavailable", "summary_deadline", "summary_budget", "input_too_large",
     "invalid_response", "db_error", "db_full", "destructive_command", "destructive_check_failed",
     "keep_lines_conflict", "keep_lines_too_broad", "already_hidden", "request_failed", "missing_text",
     "invalid_json", "invalid_schema", "timeout", "rate_limited", "context_length_exceeded",
@@ -594,7 +594,7 @@ def _apply_hide_for_manage(state: PluginState, scope: Scope, entry: Any, keep_li
     if not result.ok and result.error == "verification_failed" and refusal_reason_for_record(record, state.engine.config) is None:
         from session_navigation.model import ContextItem
         from session_navigation.policy import (
-            MAX_EXCERPT_BYTES, MAX_EXCERPT_LINE, normalize_keep_lines,
+            MAX_EXCERPT_BYTES, MAX_EXCERPT_LINE, compression_is_worthwhile, normalize_keep_lines,
             render_compaction, selectable_text, verified_facts,
         )
         source = selectable_text(record.content)
@@ -611,7 +611,9 @@ def _apply_hide_for_manage(state: PluginState, scope: Scope, entry: Any, keep_li
             excerpt_bytes = sum(len(line.encode("utf-8")) + 1 for line in excerpt)
             item_id = _item_id(scope.scope_key(), record.call_id, record.content_sha256, record.invocation_digest, record.result_position)
             compacted = render_compaction(item_id, excerpt, facts=verified_facts(record.content), options_omitted=bool(omitted))
-            if excerpt_bytes <= MAX_EXCERPT_BYTES and len(compacted.encode("utf-8")) < len(record.content.encode("utf-8")):
+            if excerpt_bytes <= MAX_EXCERPT_BYTES and compression_is_worthwhile(
+                len(record.content.encode("utf-8")), len(compacted.encode("utf-8"))
+            ):
                 existing = state.engine.store.get(scope, item_id)
                 stored = ContextItem(
                     item_id=item_id,
@@ -653,6 +655,7 @@ def _apply_sequence_summary_for_manage(
     from session_navigation.model import ContextItem, ToolResultRecord, compute_invocation_digest
     from session_navigation.policy import (
         MAX_EXCERPT_LINE,
+        compression_is_worthwhile,
         render_compaction,
         required_evidence_lines,
         verified_facts,
@@ -707,8 +710,8 @@ def _apply_sequence_summary_for_manage(
             item_id, (), summary_text={"summary": step_only}, facts=facts, options_omitted=bool(omitted)
         )
         excerpt = ()
-    if len(compacted.encode("utf-8")) >= orig_bytes:
-        return False, "verification_failed", None
+    if not compression_is_worthwhile(orig_bytes, len(compacted.encode("utf-8"))):
+        return False, "not_worthwhile", None
     existing = state.engine.store.get(scope, item_id)
     stored = ContextItem(
         item_id=item_id,

@@ -187,6 +187,7 @@ class SessionNavigationEngine:
             head_excerpts=self.config.head_excerpts,
             tail_excerpts=self.config.tail_excerpts,
             max_evidence=MAX_PROJECTION_EVIDENCE_LINES if projection and projection.schema == FILES_SCHEMA else self.config.max_evidence_excerpts,
+            max_evidence_bytes=self.config.max_evidence_bytes,
             max_line_length=MAX_PROJECTION_LINE_LENGTH if projection and projection.schema == FILES_SCHEMA else self.config.max_excerpt_line_length,
             max_bytes=MAX_PROJECTION_BYTES if projection and projection.schema == FILES_SCHEMA else MAX_EXCERPT_BYTES,
         )

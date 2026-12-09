@@ -56,10 +56,19 @@ def normalize_keep_lines(original: str, entries: list[Any]):
 HEAD_EXCERPTS = 3
 TAIL_EXCERPTS = 2
 MAX_EVIDENCE_EXCERPTS = 20
+MAX_EVIDENCE_BYTES = 8192
 MAX_EXCERPT_LINE = 240
 MAX_INVOCATION_BYTES = 2048
 MAX_EXCERPT_BYTES = 3072
+MAX_REPLACEMENT_RATIO_PERCENT = 90
 HIGH_SIGNAL_BYTES = 768
+
+
+def compression_is_worthwhile(original_bytes: int, replacement_bytes: int) -> bool:
+    """Return True only when replacement bytes are strictly below 90% of original bytes."""
+    return replacement_bytes * 100 < original_bytes * MAX_REPLACEMENT_RATIO_PERCENT
+
+
 _HIGH_SIGNAL_PATTERN = re.compile(
     r"^\s*(?:(?:\d+)\s*(?:[:|]\s*|#\S*:\s*))?[A-Za-z_][\w.-]{0,63}\s*[:=]\s*\S|\b(?:error|fail(?:ed|ure)?|warn(?:ing)?)\b",
     re.IGNORECASE,
@@ -454,15 +463,11 @@ def required_evidence_retained(
     *,
     max_line_length: int = MAX_EXCERPT_LINE,
 ) -> bool:
-    """Verify exact short evidence lines and reject truncated long evidence lines."""
+    """Verify that every required evidence line is retained verbatim."""
     source_lines = selectable_text(original).splitlines()
     for index in required_evidence_indexes(source_lines):
-        line = source_lines[index]
-        if len(line) <= max_line_length:
-            if line not in excerpt_lines:
-                return False
-            continue
-        return False
+        if source_lines[index] not in excerpt_lines:
+            return False
     return True
 
 
@@ -485,7 +490,7 @@ def keep_lines_retained(
             position = line.find(part)
             if position < 0:
                 continue
-            if len(line) <= max_line_length and line in excerpt_lines:
+            if line in excerpt_lines:
                 retained = True
                 break
             preview = by_index.get(index)
@@ -510,12 +515,14 @@ class RuleSpanSelector:
         head_excerpts: int = HEAD_EXCERPTS,
         tail_excerpts: int = TAIL_EXCERPTS,
         max_evidence: int = MAX_EVIDENCE_EXCERPTS,
+        max_evidence_bytes: int = MAX_EVIDENCE_BYTES,
         max_line_length: int = MAX_EXCERPT_LINE,
         max_bytes: int = MAX_EXCERPT_BYTES,
     ) -> None:
         self.head_excerpts = head_excerpts
         self.tail_excerpts = tail_excerpts
         self.max_evidence = max_evidence
+        self.max_evidence_bytes = max_evidence_bytes
         self.max_line_length = max_line_length
         self.max_bytes = max_bytes
         self.last_refusal: str | None = None
@@ -568,63 +575,68 @@ class RuleSpanSelector:
         evidence_indexes = _required_evidence_indexes(lines)
         if len(evidence_indexes) > self.max_evidence:
             return None
-        selected = [index for index in evidence_indexes if len(lines[index]) <= self.max_line_length]
-        long_evidence = [index for index in evidence_indexes if len(lines[index]) > self.max_line_length]
-        if long_evidence:
-            self.last_refusal = "evidence_line_too_long"
+        evidence_bytes = sum(len(lines[index].encode("utf-8")) for index in evidence_indexes)
+        if evidence_bytes > self.max_evidence_bytes:
+            self.last_refusal = "evidence_dominates"
             return None
+        evidence_index_set = set(evidence_indexes)
+        selected = list(evidence_indexes)
+        discretionary_size = 0
+
+        def add_short_line(index: int) -> None:
+            nonlocal discretionary_size
+            if index in selected:
+                return
+            selected.append(index)
+            if index not in evidence_index_set:
+                discretionary_size += len(lines[index].encode("utf-8")) + 1
 
         for index in eligible[:self.head_excerpts]:
-            if index not in selected:
-                selected.append(index)
+            add_short_line(index)
         for index in eligible[-self.tail_excerpts:]:
-            if index not in selected:
-                selected.append(index)
+            add_short_line(index)
 
         keep_long: list[int] = []
         for index, line in enumerate(lines):
             if not any(part in line for part in keep_lines):
                 continue
             if len(line) <= self.max_line_length:
-                if index not in selected:
-                    selected.append(index)
-            else:
+                add_short_line(index)
+            elif index not in evidence_index_set:
                 keep_long.append(index)
 
-        size = sum(len(lines[index].encode("utf-8")) + 1 for index in selected)
         previews: dict[int, ExcerptLinePreview] = {}
-        mandatory = sorted({*long_evidence, *keep_long})
-        for index in mandatory:
+        for index in sorted(set(keep_long)):
             spans = truncated_line_preview_spans(lines[index], self.max_line_length, keep_lines)
             if spans is None:
-                self.last_refusal = "evidence_line_too_long"
+                self.last_refusal = "keep_lines_too_broad"
                 return None
             fragment_bytes = sum(len(lines[index][start:end].encode("utf-8")) for start, end in spans)
             previews[index] = ExcerptLinePreview(index, spans)
-            size += fragment_bytes + 1
-        if size > self.max_bytes:
+            discretionary_size += fragment_bytes + 1
+        if discretionary_size > self.max_bytes:
             return None
 
         long_indexes = [index for index, line in enumerate(lines) if len(line) > self.max_line_length]
-        optional = sorted({*long_indexes[:self.head_excerpts], *long_indexes[-self.tail_excerpts:]} - set(previews))
+        optional = sorted(({*long_indexes[:self.head_excerpts], *long_indexes[-self.tail_excerpts:]} - set(previews)) - evidence_index_set)
         for index in optional:
             spans = truncated_line_preview_spans(lines[index], self.max_line_length, keep_lines)
             if spans is None:
                 continue
             fragment_bytes = sum(len(lines[index][start:end].encode("utf-8")) for start, end in spans)
-            if size + fragment_bytes + 1 <= self.max_bytes:
+            if discretionary_size + fragment_bytes + 1 <= self.max_bytes:
                 previews[index] = ExcerptLinePreview(index, spans)
-                size += fragment_bytes + 1
+                discretionary_size += fragment_bytes + 1
 
         extra = 0
         for index in eligible:
             if index in selected or not _HIGH_SIGNAL_PATTERN.search(lines[index]):
                 continue
             cost = len(lines[index].encode("utf-8")) + 1
-            if extra + cost <= HIGH_SIGNAL_BYTES and size + cost <= self.max_bytes:
+            if extra + cost <= HIGH_SIGNAL_BYTES and discretionary_size + cost <= self.max_bytes:
                 selected.append(index)
                 extra += cost
-                size += cost
+                discretionary_size += cost
         ordered = tuple(lines[index] for index in sorted(selected))
         ordered_previews = tuple(previews[index] for index in sorted(previews))
         if (not ordered and not ordered_previews) or not excerpts_are_exact(original, ordered):

@@ -416,6 +416,11 @@ def test_vendored_projection_refuses_long_evidence_boundary(case_id: str) -> Non
 def test_long_non_evidence_line_still_chunks_in_order() -> None:
     case = _case("matches_long_non_evidence_chunks")
     raw = _content(case)
+    payload = json.loads(raw)
+    extra_rows = ["synthetic filler row %03d " % index + "f" * 1000 for index in range(5)]
+    payload["matches_text"] += "\n" + "\n".join(extra_rows)
+    payload["total_count"] += len(extra_rows)
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     decision = project_json_tool_result(raw, case["tool_name"])
     projection = decision.projection
     assert decision.refusal is None

@@ -33,7 +33,9 @@ Hermes **333→364 (+31)** tokens. 대표 후보 3행 reminder는 **185→215 (+
   core registry나 사용자 설정을 우회하지 않고 **정확한 이름 → tool_describe → tool_call**을
   명시했다. `list_context_items` 첫 문장도 visible 후보 발견을 설명한다.
 - 규칙 Hide는 기존 head/tail·필수 증거에 더해 독립적인 `key=value` / `Key: value`와
-  경고/실패 표식을 남긴다. 추가 주요 줄 예산은 768바이트, 전체 발췌 예산은 3,072바이트다.
+  경고/실패 표식을 남긴다. 추가 주요 줄 예산은 768바이트, 비-evidence 발췌 예산은 3,072바이트다.
+  required evidence는 UTF-8 합계 8,192바이트까지 별도 budget으로 원문 그대로 유지하고,
+  초과하면 `evidence_dominates`, 최종 replacement가 원문의 90% 이상이면 `not_worthwhile`로 거절한다.
   기존 error/status 보호를 완화하지 않는다.
 - (v3) 호스트가 줄번호를 붙여 보여주는 줄(OMP `20:owner=...`, Hermes `47|audit_seal=...`)도
   주요 줄로 인식한다. 선택된 줄은 원문 그대로 유지하며 번호를 떼어내지 않는다.
