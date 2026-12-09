@@ -24,7 +24,8 @@ hermes config set plugins.entries.manage-context.settings.enabled true
 ```
 
 Do this in the intended Hermes profile. Host activation and the plugin's
-`settings.enabled` are separate; the latter defaults to false. Start a new
+`settings.enabled` are separate; the latter defaults to false. Profile-isolated
+storage is the default (`share_with_paseo` defaults to `false`). Start a new
 session after enabling. Fully restart Hermes **and its gateway** after updating:
 a reload cannot replace already imported Python modules.
 
@@ -141,9 +142,31 @@ and forced tool selection, while `unclear` or malformed output, timeout, missing
 trusted input, list/restore tool activity, and host-specified tool choices leave
 only the advisory note without a forced choice. The stored history and the next
 request are unchanged.
-Unhide restores the original without rerunning the host tool. The local state
-file must be shared with a local Paseo panel for that panel to manage the
-session; there is no cross-machine sync.
+Unhide restores the original without rerunning the host tool.
+
+#### Profile-isolated storage, Paseo opt-in, and `/nav` session scoping
+
+Storage path and `host_profile` are resolved per call from the active Hermes
+profile (`get_hermes_home()`), never frozen at `register()` time:
+
+1. **Explicit path override (`SESSION_NAVIGATION_STATE_PATH`)**: when set to a
+   non-empty path, always takes precedence.
+2. **Paseo shared opt-in (`settings.share_with_paseo: true`, default `false`)**:
+   opts the profile into sharing SQLite state with a local Paseo host at
+   `$XDG_DATA_HOME/session-navigation/state.sqlite3` (or
+   `~/.local/share/session-navigation/state.sqlite3`).
+3. **Default profile isolation (`settings.share_with_paseo: false`)**: stores
+   state strictly under `<active HERMES_HOME>/plugin-data/session-navigation/state.sqlite3`
+   (e.g. `~/.hermes/plugin-data/session-navigation/state.sqlite3` for `default`,
+   `~/.hermes/profiles/<name>/plugin-data/session-navigation/state.sqlite3` for
+   named profiles). Profiles never share SQLite state unless opted in, and
+   existing `~/.local/share/session-navigation/state.sqlite3` files or explicit
+   settings are preserved untouched.
+
+The `/nav` slash command accepts only the `session_id` provided by Hermes core
+(ignoring `HERMES_SESSION_ID` and command arguments as session selectors) and
+replies `Session navigation: no session.` when `session_id` is empty.
+There is no cross-machine sync.
 Treat stored originals/backups as sensitive data. Hide is not secure erasure.
 The plugin does not add outbound telemetry, read credential files, execute shell commands,
 or install software while handling a session.

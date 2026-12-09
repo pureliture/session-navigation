@@ -48,8 +48,10 @@ Decisions recorded here (first-version scope):
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextvars import ContextVar
 
+import os
 import re
 import copy
 import hashlib
@@ -58,7 +60,8 @@ import json
 import logging
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from .handlers import compact as _engine_compact
@@ -80,12 +83,13 @@ from .presentation import PresentationRegistry, decorate_items
 from .session import SessionTranscriptStore, _extract_invocations, _extract_invocations_and_duplicates
 from .usage import UsageTracker, estimate_tokens
 from session_navigation.model import Scope, ToolResultRecord, compute_invocation_digest, _item_id
-from session_navigation.db import DBError, DBFullError
+from session_navigation.db import APP_DIRNAME, DB_FILENAME, DBError, DBFullError, resolve_path
 from session_navigation.json_protection import refusal_reason_for_record
 from session_navigation.policy import is_destructive_command
 from session_navigation.reminders import BoundaryReminders
 from .allowlist import AdapterRejected, filter_invocation
 from session_navigation.engine import SessionNavigationEngine
+from session_navigation.sqlite_store import SQLiteContextStore
 from session_navigation.transport import Summarizer, SummarizerError
 from .llm import CtxLlmSummarizer, complete_with_usage
 from .isolation import (
@@ -151,18 +155,81 @@ def _default_count_llm_middlewares() -> int | None:
 
 
 VERIFICATION_REJECTION_TTL_SECONDS = 1800.0
+PLUGIN_DATA_DIRNAME = "plugin-data"
+_MAX_CACHED_ENGINES = 32
+
+
+def active_hermes_home() -> Path:
+    """Resolve the active Hermes home directory for the current call."""
+    try:
+        import hermes_constants  # public Hermes plugin API
+
+        get_home = getattr(hermes_constants, "get_hermes_home", None)
+        if callable(get_home):
+            home = get_home()
+            if home is not None and str(home).strip():
+                return Path(home).expanduser()
+    except Exception:
+        pass
+    raw = os.environ.get("HERMES_HOME", "").strip()
+    if raw:
+        return Path(os.path.expandvars(raw)).expanduser()
+    return Path.home() / ".hermes"
+
+
+def derive_host_profile(home: Path | None = None) -> str:
+    """Derive the active host profile identifier for the current call."""
+    resolved_home = Path(home).expanduser() if home is not None else active_hermes_home()
+    try:
+        import hermes_constants  # public Hermes plugin API
+
+        profile_for_home = getattr(hermes_constants, "profile_name_for_home", None)
+        if callable(profile_for_home):
+            name = profile_for_home(resolved_home)
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+            return "custom"
+    except Exception:
+        pass
+    try:
+        candidates = (resolved_home, resolved_home.resolve(strict=False))
+    except OSError:
+        candidates = (resolved_home,)
+    for candidate in candidates:
+        if candidate.parent.name == "profiles" and candidate.name and not candidate.name.startswith("."):
+            return candidate.name
+    return "default"
+
+
+def resolve_hermes_db_path(*, share_with_paseo: bool = False) -> Path:
+    """Resolve the SQLite DB path for the active profile or explicit Paseo opt-in."""
+    if share_with_paseo:
+        return resolve_path()
+    profile_default = active_hermes_home() / PLUGIN_DATA_DIRNAME / APP_DIRNAME / DB_FILENAME
+    return resolve_path(default_path=profile_default)
+
+
+def _path_cache_key(path: Path) -> str:
+    try:
+        resolved = path.expanduser().resolve(strict=False)
+    except OSError:
+        resolved = path.expanduser()
+    return os.path.normcase(str(resolved))
 
 
 @dataclass
 class PluginState:
-    """Live per-registration plugin state (one per Hermes process load)."""
+    """Live per-registration plugin state with per-call profile and store resolution."""
 
-    engine: SessionNavigationEngine = field(default_factory=SessionNavigationEngine)
+    engine: InitVar[SessionNavigationEngine | None] = None
     summarizer: Summarizer | None = None
     store: SessionTranscriptStore = field(default_factory=SessionTranscriptStore)
     presentations: PresentationRegistry = field(default_factory=PresentationRegistry)
-    profile: str = "default"
+    profile: InitVar[str | None] = None
     is_enabled: Callable[[], bool] = field(default=lambda: False)
+    is_shared_with_paseo: Callable[[], bool] = field(default=lambda: False)
+    resolve_db_path: Callable[[], Path] | None = None
+    resolve_profile: Callable[[], str] | None = None
     count_middlewares: Callable[[], int | None] = field(
         default=_default_count_llm_middlewares)
     db_error_pending: bool = False
@@ -176,9 +243,104 @@ class PluginState:
     prefix_marks: dict[str, list[str]] = field(default_factory=dict)
     prefix_lock: threading.Lock = field(default_factory=threading.Lock)
     cleanup_rejections: dict[str, dict[str, tuple[str, float]]] = field(default_factory=dict)
+    _fixed_engine: SessionNavigationEngine | None = field(default=None, init=False, repr=False)
+    _fixed_profile: str | None = field(default=None, init=False, repr=False)
+    _engines_by_path: OrderedDict[str, SessionNavigationEngine] = field(default_factory=OrderedDict, init=False, repr=False)
+    _engine_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
-    def __post_init__(self) -> None:
-        self.engine.store.scope_aliases[ADAPTER_ID] = (BRANCH_SCOPE, "default")
+    def __post_init__(
+        self,
+        engine: SessionNavigationEngine | None,
+        profile: str | None,
+    ) -> None:
+        if engine is not None:
+            self._fixed_engine = engine
+            self._bind_scope_aliases(engine)
+        if isinstance(profile, str) and profile.strip():
+            self._fixed_profile = profile.strip()
+
+    @staticmethod
+    def _bind_scope_aliases(engine: SessionNavigationEngine) -> None:
+        store = getattr(engine, "store", None)
+        aliases = getattr(store, "scope_aliases", None)
+        if isinstance(aliases, dict):
+            aliases[ADAPTER_ID] = (BRANCH_SCOPE, "default")
+
+    def current_db_path(self) -> Path:
+        """Return the SQLite state path for the current call."""
+        if callable(self.resolve_db_path):
+            return Path(self.resolve_db_path()).expanduser()
+        return resolve_hermes_db_path(share_with_paseo=bool(self.is_shared_with_paseo()))
+
+    def has_existing_store(self) -> bool:
+        """Return True when a store is explicitly bound, cached, or present on disk."""
+        if self._fixed_engine is not None:
+            return True
+        target = self.current_db_path()
+        key = _path_cache_key(target)
+        with self._engine_lock:
+            if key in self._engines_by_path:
+                return True
+        return target.exists()
+
+    def _get_engine(self) -> SessionNavigationEngine:
+        if self._fixed_engine is not None:
+            return self._fixed_engine
+        target = self.current_db_path()
+        key = _path_cache_key(target)
+        with self._engine_lock:
+            cached = self._engines_by_path.get(key)
+            if cached is not None:
+                self._engines_by_path.move_to_end(key)
+                return cached
+            engine = SessionNavigationEngine(store=SQLiteContextStore(target))
+            self._bind_scope_aliases(engine)
+            self._engines_by_path[key] = engine
+            while len(self._engines_by_path) > _MAX_CACHED_ENGINES:
+                _evicted_key, evicted_engine = self._engines_by_path.popitem(last=False)
+                close_fn = getattr(getattr(evicted_engine, "store", None), "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+            return engine
+
+    def _set_engine(self, value: SessionNavigationEngine | None) -> None:
+        self._fixed_engine = value
+        if value is not None:
+            self._bind_scope_aliases(value)
+
+    def _get_profile(self) -> str:
+        if self._fixed_profile is not None:
+            return self._fixed_profile
+        if callable(self.resolve_profile):
+            value = self.resolve_profile()
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return derive_host_profile()
+
+    def _set_profile(self, value: str | None) -> None:
+        self._fixed_profile = value.strip() if isinstance(value, str) and value.strip() else None
+
+    def close(self) -> None:
+        """Close any open SQLite stores managed by this plugin state."""
+        with self._engine_lock:
+            engines = list(self._engines_by_path.values())
+            self._engines_by_path.clear()
+        if self._fixed_engine is not None:
+            engines.append(self._fixed_engine)
+        for engine in engines:
+            close_fn = getattr(getattr(engine, "store", None), "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+
+PluginState.engine = property(PluginState._get_engine, PluginState._set_engine)  # type: ignore[method-assign]
+PluginState.profile = property(PluginState._get_profile, PluginState._set_profile)  # type: ignore[method-assign]
 
 
 def scope_for(state: PluginState, session_id: Any) -> Scope | None:
@@ -205,6 +367,9 @@ def _is_effectively_enabled(
 ) -> bool:
     if not state.is_enabled():
         return False
+    has_existing = getattr(state, "has_existing_store", None)
+    if callable(has_existing) and not has_existing():
+        return True
     get_ctrl = getattr(state.engine.store, "get_adapter_control", None)
     if callable(get_ctrl):
         started = time.monotonic()
@@ -317,6 +482,9 @@ def _track_mutation(
     telemetry_mode: str = "auto",
 ) -> Callable[..., str]:
     def savings(scope: Scope) -> int | None:
+        has_existing = getattr(state, "has_existing_store", None)
+        if callable(has_existing) and not has_existing():
+            return 0
         try:
             return sum(estimate_tokens(item.original) - estimate_tokens(item.compacted)
                        for item in state.engine.store.items(scope) if item.visibility == "hidden")
@@ -461,6 +629,7 @@ def make_list_handler(state: PluginState) -> Callable[..., str]:
         if scope is None:
             return _dump({"ok": False, "error": "not_found"})
         paused = not _is_effectively_enabled(state)
+        has_existing = getattr(state, "has_existing_store", None)
         if not paused:
             _refresh_registration(state, scope)
         if isinstance(args, dict) and args.get("view") == "candidates":
@@ -480,6 +649,24 @@ def make_list_handler(state: PluginState) -> Callable[..., str]:
                 if len(candidates) >= limit:
                     break
             return _dump({"ok": True, "items": candidates})
+        if callable(has_existing) and not has_existing():
+            prefix = "Matching" if query else "Current"
+            payload_empty: dict[str, Any] = {
+                "ok": True, "count": 0, "items": [],
+                "compacted_count": 0, "message": f"{prefix} hidden items: none",
+            }
+            if paused:
+                payload_empty["paused"] = True
+                payload_empty["paused_warning"] = (
+                    "adapter paused: hides/summaries are disabled, but stored hidden "
+                    "items are still redacted from outgoing requests (protection-only); "
+                    "capabilities refresh on resume."
+                )
+            if state.db_error_pending:
+                payload_empty["db_error_pending"] = True
+                payload_empty["db_error_choices"] = ["abort_request", "send_original"]
+                state.db_error_pending = False
+            return _dump(payload_empty)
         try:
             items = _engine_list(state.engine, scope, query)
         except (DBError, DBFullError):
@@ -545,6 +732,9 @@ def make_unhide_handler(state: PluginState) -> Callable[..., str]:
         expected = args.get("expected_version") if isinstance(args, dict) else None
         if expected is not None and (not isinstance(expected, int) or isinstance(expected, bool)):
             return _dump({"ok": False, "error": "invalid_version"})
+        has_existing = getattr(state, "has_existing_store", None)
+        if callable(has_existing) and not has_existing():
+            return _dump({"ok": False, "error": "not_found"})
         result = _engine_restore(state.engine, scope, resolved or "", expected_version=expected)
         if not result.ok or result.item is None:
             err = result.error or "not_found"
@@ -2187,8 +2377,13 @@ def _load_protection_state(
     Reads only, so it stays usable on read-only databases. Raises on read
     failure so the caller fails loudly instead of protecting blind.
     """
-    registration = state.engine.store.adapter_session(scope) if scope is not None else None
-    candidates = _scope_candidates(scope) if scope is not None else []
+    if scope is None:
+        return None, [], set(), []
+    has_existing = getattr(state, "has_existing_store", None)
+    if callable(has_existing) and not has_existing():
+        return None, [], set(), []
+    registration = state.engine.store.adapter_session(scope)
+    candidates = _scope_candidates(scope)
     hidden_items: list[Any] = []
     hidden_scopes: list[Scope] = []
     seen_item_ids: set[str] = set()

@@ -13,4 +13,5 @@ def isolate_session_navigation_db(tmp_path, monkeypatch):
     test_db = tmp_path / "test_isolated_state.sqlite3"
     monkeypatch.setenv("SESSION_NAVIGATION_STATE_PATH", str(test_db))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_data"))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     yield

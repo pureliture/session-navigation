@@ -100,6 +100,16 @@ from .schemas import (
     SOURCE,
 )
 
+def _parse_bool_config(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
 def register(ctx: Any) -> PluginState:
     """Hermes plugin entry point: register tools + 1 middleware.
 
@@ -107,28 +117,29 @@ def register(ctx: Any) -> PluginState:
     middleware returns `None` (no recording, no rewriting) until the
     operator sets `plugins.entries.<plugin_id>.settings.enabled: true`.
     """
-    try:
-        profile = getattr(ctx, "profile_name", "default") or "default"
-    except Exception:
-        profile = "default"
-
-    def _is_enabled() -> bool:
+    def _read_bool_config(key: str) -> bool:
         try:
             get_config = getattr(ctx, "get_config", None)
             if not callable(get_config):
                 return False
-            return bool(get_config("enabled", False))
+            return _parse_bool_config(get_config(key, False))
         except Exception:
             return False
 
+    def _is_enabled() -> bool:
+        return _read_bool_config("enabled")
+
+    def _share_with_paseo() -> bool:
+        return _read_bool_config("share_with_paseo")
+
     state = PluginState(
-        profile=profile,
         is_enabled=_is_enabled,
+        is_shared_with_paseo=_share_with_paseo,
         summarizer=None,
     )
     llm = getattr(ctx, "llm", None)
     if llm is not None:
-        state.summarizer = CtxLlmSummarizer(ctx, store=state.engine.store)
+        state.summarizer = CtxLlmSummarizer(ctx, store_resolver=lambda: state.engine.store)
         state.intent_llm = llm
     ctx.register_tool(
         name=HIDE_TOOL,
@@ -196,5 +207,11 @@ def register(ctx: Any) -> PluginState:
         _nav_command.register(ctx, state)
     except Exception:
         logger.debug("manage-context: /nav command registration unavailable")
-    logger.debug("manage-context plugin registered (profile=%s)", profile)
+    on_unload = getattr(ctx, "on_unload", None)
+    if callable(on_unload):
+        try:
+            on_unload(state.close)
+        except Exception:
+            logger.debug("manage-context: unload callback registration unavailable")
+    logger.debug("manage-context plugin registered (per-call profile/store resolution)")
     return state

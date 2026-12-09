@@ -232,3 +232,30 @@ def test_benign_cli_assignments_and_exports_are_not_rejected_as_sensitive():
             status="ok",
         )
         assert refusal_reason(rec) == "sensitive_invocation"
+
+
+def test_sensitive_pattern_boundaries_and_linear_time_on_64kb_identifiers():
+    import time
+    from session_navigation.policy import contains_sensitive_pattern
+
+    # Positive detections remain intact up to the 64-char identifier run bound.
+    assert contains_sensitive_pattern("OPENAI_API_KEY=sk-12345") is True
+    assert contains_sensitive_pattern("GH_TOKEN=ghp_abc") is True
+    assert contains_sensitive_pattern(("a" * 63) + "_token_" + ("b" * 63) + "=val") is True
+    assert contains_sensitive_pattern(("a" * 64) + "_token_" + ("b" * 64) + "=val") is False
+    assert contains_sensitive_pattern("Authorization: Bearer tok_123") is True
+    assert contains_sensitive_pattern("https://user:pass@example.com/path") is True
+    assert contains_sensitive_pattern("cli --token abc") is True
+    assert contains_sensitive_pattern("PYTHONPATH=. pytest --timeout=10 -k status") is False
+
+    # Long identifier runs beyond 64 chars must not exhibit quadratic backtracking.
+    for payload in (
+        "token" * 13107,
+        ("a" * 32768) + "token" + ("a" * 32768),
+        "a" * 65536,
+    ):
+        started = time.perf_counter()
+        result = contains_sensitive_pattern(payload)
+        elapsed = time.perf_counter() - started
+        assert isinstance(result, bool)
+        assert elapsed < 0.5, f"contains_sensitive_pattern took {elapsed:.3f}s on {len(payload)}-char input"

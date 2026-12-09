@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from typing import Any
 
 COMMAND_NAME = "nav"
@@ -12,7 +11,7 @@ ARGS_HINT = "hide <id> | unhide <id> | manage"
 
 
 def _resolve_state(first: Any, *rest: Any, **kwargs: Any) -> Any:
-    if hasattr(first, "store") and hasattr(first, "engine"):
+    if hasattr(first, "store") and (callable(getattr(first, "current_db_path", None)) or hasattr(first, "engine")):
         return first
     if hasattr(first, "state") and hasattr(first.state, "store"):
         return first.state
@@ -27,7 +26,7 @@ def _resolve_state(first: Any, *rest: Any, **kwargs: Any) -> Any:
         except Exception:
             pass
     for value in rest:
-        if hasattr(value, "store") and hasattr(value, "engine"):
+        if hasattr(value, "store") and (callable(getattr(value, "current_db_path", None)) or hasattr(value, "engine")):
             return value
     state = kwargs.get("state")
     if state is not None and hasattr(state, "store"):
@@ -38,24 +37,10 @@ def _resolve_state(first: Any, *rest: Any, **kwargs: Any) -> Any:
     return None
 
 
-def _session_id(state: Any, raw_args: str, kwargs: dict[str, Any]) -> str:
-    for key in ("session_id", "session", "sid"):
-        value = kwargs.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    if state is not None and isinstance(getattr(state, "session_id", None), str) and state.session_id.strip():
-        return state.session_id.strip()
-    scope = getattr(state, "scope", None) if state is not None else None
-    if scope is not None:
-        value = getattr(scope, "session_id", None)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    env = os.environ.get("HERMES_SESSION_ID") or os.environ.get("SESSION_ID")
-    if isinstance(env, str) and env.strip():
-        return env.strip()
-    parts = str(raw_args or "").split()
-    if parts and parts[0] not in {"status", "list", "hide", "unhide", "restore", "rehide", "manage", "summarize", "messages", "hide-msg", "unhide-msg"}:
-        return parts[0]
+def _session_id(kwargs: dict[str, Any]) -> str:
+    value = kwargs.get("session_id")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
     return ""
 
 
@@ -131,11 +116,7 @@ def _format_row(num: int, item: dict[str, Any]) -> str:
 
 def _list_text(state: Any, session_id: str) -> str:
     if not session_id:
-        lines = ["Session navigation items (0) [session=—]:"]
-        lines.append("status      tool/call id            tokens (measured allocation) cost  version")
-        lines.append("(none)")
-        lines.append("Hints: /nav hide <id> | /nav unhide <id> | /nav manage | /nav summarize <id>")
-        return "\n".join(lines)
+        return "Session navigation: no session."
     result = _call_tool(state, "list_context_items", {}, session_id)
     if not result.get("ok", False):
         err = result.get("error", "unknown_error")
@@ -161,6 +142,9 @@ def _message_rows(state: Any, session_id: str) -> tuple[Any, list[dict[str, Any]
     scope = scope_for(state, session_id) if session_id else None
     if scope is None:
         return None, []
+    has_existing = getattr(state, "has_existing_store", None)
+    if callable(has_existing) and not has_existing():
+        return scope, []
 
     def order(unit: dict[str, Any]) -> int:
         parts = str(unit["unit_id"]).split(":")
@@ -222,15 +206,14 @@ def nav_command(first: Any = None, raw_args: Any = "", *rest: Any, **kwargs: Any
         state = _resolve_state(kwargs.get("ctx"), kwargs.get("state"))
     text = "" if raw_args is None else str(raw_args)
     parts = text.split()
-    session_id = _session_id(state, text, kwargs)
-
     verb = parts[0].lower() if parts else "list"
-    if verb not in {"status", "list", "hide", "unhide", "restore", "rehide", "manage", "summarize", "messages", "hide-msg", "unhide-msg"} and session_id == verb:
-        parts = parts[1:]
-        verb = parts[0].lower() if parts else "list"
 
     if state is None:
         return "Session navigation: no state available.\nHints: /nav hide <id> | /nav unhide <id> | /nav manage"
+
+    session_id = _session_id(kwargs)
+    if not session_id:
+        return "Session navigation: no session."
 
     if verb == "status":
         from .factories import _is_effectively_enabled
@@ -369,8 +352,8 @@ def register(ctx: Any, state: Any = None, **kwargs: Any) -> Any:
     register_command = getattr(ctx, "register_command", None)
     if not callable(register_command):
         return None
-    def handler(raw_args="", **session_context):
-        return nav_command(state, raw_args, **session_context)
+    def handler(raw_args: str = "", *, session_id: str = "", **_session_context: Any) -> str:
+        return nav_command(state, raw_args, session_id=session_id)
     if state is not None:
         try:
             state.ctx = ctx

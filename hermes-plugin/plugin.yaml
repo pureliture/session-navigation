@@ -31,3 +31,7 @@ config_schema:
     type: bool
     default: false
     description: Enable compacting and request rewriting. Keep false until a verified session turns it on.
+  share_with_paseo:
+    type: bool
+    default: false
+    description: Opt in to sharing SQLite state with a local Paseo host (~/.local/share/session-navigation/state.sqlite3 or XDG_DATA_HOME/session-navigation/state.sqlite3) instead of isolating state per Hermes profile.
