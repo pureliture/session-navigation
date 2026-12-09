@@ -269,7 +269,7 @@ def test_auto_terminal_failures_are_not_readvertised(tmp_path, monkeypatch):
     assert result["applied"] == 1
     assert result["failed"] == 2
     errors = {item["tool_call_id"]: item.get("error") for item in result["items"] if not item["ok"]}
-    assert errors == {"uncompactable": "verification_failed", "projection_protected": "protected_error"}
+    assert errors == {"uncompactable": "not_worthwhile", "projection_protected": "protected_error"}
 
     remaining = {item["tool_call_id"] for item in json.loads(ctx.tools["list_context_items"]["handler"](
         {"view": "candidates", "limit": 20}, session_id=session))["items"]}
@@ -286,7 +286,7 @@ def test_auto_terminal_failures_are_not_readvertised(tmp_path, monkeypatch):
     retry = json.loads(ctx.tools["manage_context"]["handler"](
         {"tool_call_ids": ["uncompactable", "projection_protected"], "action": "auto"}, session_id=session))
     retry_errors = {item["tool_call_id"]: item.get("error") for item in retry["items"]}
-    assert retry_errors == {"uncompactable": "verification_failed", "projection_protected": "protected_error"}
+    assert retry_errors == {"uncompactable": "not_worthwhile", "projection_protected": "protected_error"}
 
 
 def test_projection_protected_not_published_and_standalone_summarize_refuses(tmp_path, monkeypatch):
@@ -330,7 +330,7 @@ def test_projection_protected_not_published_and_standalone_summarize_refuses(tmp
     assert out["error"] == "protected_error"
 
 
-def test_verification_rejection_expires_and_retry_recovers(tmp_path, monkeypatch):
+def test_summary_recoverable_rejection_expires_and_retry_recovers(tmp_path, monkeypatch):
     monkeypatch.setenv("SESSION_NAVIGATION_STATE_PATH", str(tmp_path / "state.sqlite3"))
     ctx = FakeCtx(config={"enabled": True})
     state = adapter.plugin.register(ctx)
@@ -354,11 +354,11 @@ def test_verification_rejection_expires_and_retry_recovers(tmp_path, monkeypatch
             {"view": "candidates", "limit": 20}, session_id=session))["items"]}
 
     first = manage(["uncompactable"])
-    assert first["items"][0]["error"] == "verification_failed"
+    assert first["items"][0]["error"] == "not_worthwhile"
     assert "uncompactable" not in candidates()
 
     retry = manage(["uncompactable"])
-    assert retry["items"][0]["error"] == "verification_failed"
+    assert retry["items"][0]["error"] == "not_worthwhile"
 
     real_now = time.monotonic()
     monkeypatch.setattr(time, "monotonic",

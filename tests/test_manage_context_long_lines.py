@@ -313,6 +313,104 @@ def test_manage_context_hide_reports_new_refusal_codes():
     assert rows["manage-evidence-dominates"]["error"] == "evidence_dominates"
 
 
+def test_manage_context_fallback_retains_all_evidence_when_count_exceeds_cap():
+    long_evidence = _pad_to_bytes("evidence artifacts/result-long.json ", 1500)
+    evidence_lines = [long_evidence] + [
+        f"evidence artifacts/result-{index:02d}.json" for index in range(20)
+    ]
+    assert len(evidence_lines) > 20
+    lines = _large_filler_lines()
+    lines[80:80] = evidence_lines
+    content = "\n".join(lines)
+    ctx = FakeCtx(config={"enabled": True})
+    state = adapter.plugin.register(ctx)
+    session = "manage-fallback-evidence-retention"
+    messages = [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "fallback-evidence", "type": "function", "function": {
+            "name": "terminal", "arguments": json.dumps({"command": "synthetic"})}}]},
+        {"role": "tool", "tool_call_id": "fallback-evidence", "content": content},
+    ]
+    ctx.middlewares["llm_request"][0](
+        request={"messages": messages},
+        session_id=session,
+        api_mode="chat_completions",
+    )
+
+    result = json.loads(ctx.tools["manage_context"]["handler"](
+        {"tool_call_ids": ["fallback-evidence"], "action": "hide"},
+        session_id=session,
+    ))
+
+    row = result["items"][0]
+    assert row["ok"] is True, row
+    scope = adapter.factories.scope_for(state, session)
+    item = state.engine.store.get(scope, row["item_id"])
+    assert item is not None
+    for line in evidence_lines:
+        assert line in item.excerpt_lines
+    assert long_evidence in item.compacted
+
+
+def test_manage_context_fallback_enforces_evidence_budget_when_count_exceeds_cap():
+    per_line = MAX_EVIDENCE_BYTES // 21 + 1
+    evidence_lines = [
+        _pad_to_bytes(f"evidence artifacts/result-{index:02d}.json ", per_line)
+        for index in range(21)
+    ]
+    assert sum(len(line.encode("utf-8")) for line in evidence_lines) > MAX_EVIDENCE_BYTES
+    lines = _large_filler_lines()
+    lines[80:80] = evidence_lines
+    content = "\n".join(lines)
+    ctx = FakeCtx(config={"enabled": True})
+    adapter.plugin.register(ctx)
+    session = "manage-fallback-evidence-budget"
+    messages = [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "fallback-budget", "type": "function", "function": {
+            "name": "terminal", "arguments": json.dumps({"command": "synthetic"})}}]},
+        {"role": "tool", "tool_call_id": "fallback-budget", "content": content},
+    ]
+    ctx.middlewares["llm_request"][0](
+        request={"messages": messages},
+        session_id=session,
+        api_mode="chat_completions",
+    )
+
+    result = json.loads(ctx.tools["manage_context"]["handler"](
+        {"tool_call_ids": ["fallback-budget"], "action": "hide"},
+        session_id=session,
+    ))
+
+    assert result["items"][0]["error"] == "evidence_dominates"
+
+
+def test_manage_context_fallback_reports_not_worthwhile_when_evidence_is_most_of_output():
+    evidence_lines = [
+        f"evidence artifacts/result-{index:02d}.json xxxxxxxx" for index in range(21)
+    ]
+    content = "\n".join(evidence_lines)
+    assert len(content.encode("utf-8")) >= 800
+    ctx = FakeCtx(config={"enabled": True})
+    adapter.plugin.register(ctx)
+    session = "manage-fallback-not-worthwhile"
+    messages = [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "fallback-not-worthwhile", "type": "function", "function": {
+            "name": "terminal", "arguments": json.dumps({"command": "synthetic"})}}]},
+        {"role": "tool", "tool_call_id": "fallback-not-worthwhile", "content": content},
+    ]
+    ctx.middlewares["llm_request"][0](
+        request={"messages": messages},
+        session_id=session,
+        api_mode="chat_completions",
+    )
+
+    result = json.loads(ctx.tools["manage_context"]["handler"](
+        {"tool_call_ids": ["fallback-not-worthwhile"], "action": "hide"},
+        session_id=session,
+    ))
+
+    assert result["items"][0]["error"] == "not_worthwhile"
+
+
 def test_manage_context_hide_applies_rows_for_overlong_outputs():
     ctx = FakeCtx(config={"enabled": True})
     adapter.plugin.register(ctx)
