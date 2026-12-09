@@ -130,7 +130,7 @@ _PATH_EVIDENCE_PATTERN = re.compile(
 _SENSITIVE_PATTERN = re.compile(
     r'''(?i)authorization["']?\s*[:=]|bearer\s+\S|password|passwd|credential|secret|'''
     r"private[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|"
-    r"--token\b|\b[A-Za-z0-9_]*(?:token|secret|password|passwd|api_key|private_key|access_key|secret_key|credential)[A-Za-z0-9_]*\s*=|"
+    r"--token\b|\b[A-Za-z0-9_]{0,64}(?:token|secret|password|passwd|api_key|private_key|access_key|secret_key|credential)[A-Za-z0-9_]{0,64}\s*=|"
     r"://[^\s/:]+:[^\s/@]+@"
 )
 

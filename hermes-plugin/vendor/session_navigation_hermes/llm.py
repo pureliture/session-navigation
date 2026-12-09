@@ -7,7 +7,7 @@ import json
 import logging
 import time
 import uuid
-from typing import Any
+from typing import Any, Callable
 
 from session_navigation.policy import required_evidence_lines
 from session_navigation.summary import (
@@ -117,16 +117,25 @@ class CtxLlmSummarizer:
         ctx: Any,
         *,
         store: Any = None,
+        store_resolver: Callable[[], Any] | None = None,
         scope_key: str | None = None,
         timeout: float = 25.0,
         max_tokens: int = 384,
     ) -> None:
         self._ctx = ctx
         self._store = store
+        self._store_resolver = store_resolver
         self._scope_key = scope_key
         self._timeout = timeout
         self._max_tokens = max_tokens
         self.current_scope_key: str | None = scope_key
+
+    def _resolve_store(self) -> Any:
+        if self._store is not None:
+            return self._store
+        if callable(self._store_resolver):
+            return self._store_resolver()
+        return None
 
     @property
     def ctx_llm(self) -> Any:
@@ -180,7 +189,7 @@ class CtxLlmSummarizer:
             try:
                 result, _tokens = complete_with_usage(
                     llm,
-                    self._store,
+                    self._resolve_store(),
                     scope_key,
                     "summary",
                     messages=list(messages), timeout=self._timeout, max_tokens=self._max_tokens,
@@ -264,7 +273,7 @@ class CtxLlmSummarizer:
                 try:
                     result, tokens = complete_with_usage(
                         llm,
-                        self._store,
+                        self._resolve_store(),
                         resolved_scope,
                         "summary",
                         messages=list(messages),

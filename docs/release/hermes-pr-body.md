@@ -91,7 +91,10 @@ are verdict-neutral under the unmodified scanner (`safe`).
 ## Risk/data disclosure
 
 - Reads permitted session tool results and stores originals, replacements and
-  state in local SQLite, shared with a local Paseo panel when used.
+  state in per-profile SQLite (`<HERMES_HOME>/plugin-data/session-navigation/state.sqlite3`)
+  by default; sharing with a local Paseo panel (`~/.local/share/session-navigation/state.sqlite3`
+  or `XDG_DATA_HOME`) is opt-in via `settings.share_with_paseo: true` (off by default)
+  or explicit `SESSION_NAVIGATION_STATE_PATH`.
 - Summarize sends the selected original to the user's configured model provider
   through public `ctx.llm.complete`, using host-owned credentials. It does not
   read credential files or select a separate fallback provider.

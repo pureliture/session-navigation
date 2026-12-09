@@ -87,16 +87,22 @@ def wal_supported(version: str | None = None) -> bool:
     return str(ver) in {"3.44.6", "3.50.7"}
 
 
-def resolve_path(explicit: str | os.PathLike[str] | None = None) -> Path:
-    """Resolve the SQLite state file path with overrides and XDG support."""
+def resolve_path(
+    explicit: str | os.PathLike[str] | None = None,
+    *,
+    default_path: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Resolve the SQLite state file path with explicit/env overrides or caller default."""
     if explicit is not None and str(explicit).strip() != "":
         return Path(explicit).expanduser()
     env_path = os.environ.get("SESSION_NAVIGATION_STATE_PATH")
-    if env_path:
-        return Path(env_path).expanduser()
+    if env_path and env_path.strip():
+        return Path(env_path.strip()).expanduser()
+    if default_path is not None and str(default_path).strip() != "":
+        return Path(default_path).expanduser()
     xdg = os.environ.get("XDG_DATA_HOME")
-    if xdg:
-        base = Path(xdg).expanduser()
+    if xdg and xdg.strip():
+        base = Path(xdg.strip()).expanduser()
     else:
         base = Path.home() / ".local" / "share"
     return base / APP_DIRNAME / DB_FILENAME

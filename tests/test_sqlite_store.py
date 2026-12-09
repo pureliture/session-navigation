@@ -33,8 +33,14 @@ def test_path_resolution_xdg_and_override(tmp_path, monkeypatch):
 
     monkeypatch.setenv("SESSION_NAVIGATION_STATE_PATH", str(tmp_path / "custom.sqlite3"))
     assert resolve_path() == tmp_path / "custom.sqlite3"
+    assert resolve_path(default_path=tmp_path / "profile.sqlite3") == tmp_path / "custom.sqlite3"
 
-    assert resolve_path(tmp_path / "explicit.sqlite3") == tmp_path / "explicit.sqlite3"
+    monkeypatch.delenv("SESSION_NAVIGATION_STATE_PATH", raising=False)
+    assert resolve_path(default_path=tmp_path / "profile.sqlite3") == tmp_path / "profile.sqlite3"
+    monkeypatch.setenv("SESSION_NAVIGATION_STATE_PATH", "   ")
+    assert resolve_path(default_path=tmp_path / "profile.sqlite3") == tmp_path / "profile.sqlite3"
+
+    assert resolve_path(tmp_path / "explicit.sqlite3", default_path=tmp_path / "profile.sqlite3") == tmp_path / "explicit.sqlite3"
 
 
 def test_crud_and_4tuple_key(tmp_path):

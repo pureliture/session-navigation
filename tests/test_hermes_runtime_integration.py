@@ -237,38 +237,97 @@ def test_enabled_rewrites_only_the_outgoing_copy() -> None:
     )
 
 
-def test_scope_is_isolated_by_profile_and_session() -> None:
-    """Separate Hermes processes must not share compacted-item identity.
+def test_scope_is_isolated_by_profile_and_session(tmp_path: Path, monkeypatch) -> None:
+    """Single register() instance isolates DB path and host_profile per active HERMES_HOME."""
+    if str(HERMES_REPO) not in sys.path:
+        sys.path.insert(0, str(HERMES_REPO))
+    import hermes_constants
 
-    ``item_id`` is derived from the scope key, so two registrations with the
-    same profile, session and body legitimately agree; the isolation that
-    matters is that a DIFFERENT profile or session never resolves the other
-    registration's item.
-    """
+    monkeypatch.delenv("SESSION_NAVIGATION_STATE_PATH", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    hermes_root = tmp_path / ".hermes"
+    alpha_home = hermes_root / "profiles" / "daedalus"
+    beta_home = hermes_root
+    alpha_home.mkdir(parents=True)
+    beta_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HERMES_HOME", str(beta_home))
+
     module = _load_root_by_path()
-    ctx_a = _HostCtx(profile="daedalus", settings={"enabled": True})
-    ctx_b = _HostCtx(profile="default", settings={"enabled": True})
-    module.register(ctx_a)
-    module.register(ctx_b)
+    ctx = _HostCtx(profile="ignored-launch", settings={"enabled": True})
+    state = module.register(ctx)
     body = _long_body()
-    for ctx, session in ((ctx_a, "sess-A"), (ctx_b, "sess-A")):
-        ctx.middlewares["llm_request"][0](**_mw_kwargs(_chat_request(body), session))
-    hid_a = json.loads(ctx_a.tools["hide_context"]["handler"](
-        {"tool_call_id": "call_1"}, session_id="sess-A"))
-    hid_b = json.loads(ctx_b.tools["hide_context"]["handler"](
-        {"tool_call_id": "call_1"}, session_id="sess-A"))
-    assert hid_a["ok"] is True and hid_b["ok"] is True
-    assert hid_a["item_id"] != hid_b["item_id"], (
-        "a different host profile must land in a different scope"
-    )
 
-    # The other registration must not resolve or restore this item.
-    cross = json.loads(ctx_b.tools["unhide_context"]["handler"](
-        {"item_id": hid_a["item_id"]}, session_id="sess-A"))
-    assert cross["ok"] is False and cross["error"] == "not_found"
-    listed_b = json.loads(ctx_b.tools["list_context_items"]["handler"](
-        {}, session_id="sess-A"))
-    assert all(item["item_id"] != hid_a["item_id"] for item in listed_b["items"])
+    try:
+        tok_a = hermes_constants.set_hermes_home_override(alpha_home)
+        try:
+            ctx.middlewares["llm_request"][0](**_mw_kwargs(_chat_request(body), "sess-A"))
+            hid_a = json.loads(ctx.tools["hide_context"]["handler"](
+                {"tool_call_id": "call_1"}, session_id="sess-A"))
+        finally:
+            hermes_constants.reset_hermes_home_override(tok_a)
+
+        tok_b = hermes_constants.set_hermes_home_override(beta_home)
+        try:
+            ctx.middlewares["llm_request"][0](**_mw_kwargs(_chat_request(body), "sess-A"))
+            hid_b = json.loads(ctx.tools["hide_context"]["handler"](
+                {"tool_call_id": "call_1"}, session_id="sess-A"))
+            cross = json.loads(ctx.tools["unhide_context"]["handler"](
+                {"item_id": hid_a["item_id"]}, session_id="sess-A"))
+            listed_b = json.loads(ctx.tools["list_context_items"]["handler"](
+                {}, session_id="sess-A"))
+        finally:
+            hermes_constants.reset_hermes_home_override(tok_b)
+
+        assert hid_a["ok"] is True and hid_b["ok"] is True
+        assert hid_a["item_id"] != hid_b["item_id"], (
+            "a different host profile must land in a different scope"
+        )
+        assert cross["ok"] is False and cross["error"] == "not_found"
+        assert all(item["item_id"] != hid_a["item_id"] for item in listed_b["items"])
+        assert (alpha_home / "plugin-data" / "session-navigation" / "state.sqlite3").is_file()
+        assert (beta_home / "plugin-data" / "session-navigation" / "state.sqlite3").is_file()
+    finally:
+        state.close()
+
+
+def test_real_plugin_command_dispatch_enforces_core_session_id(tmp_path: Path, monkeypatch) -> None:
+    if str(HERMES_REPO) not in sys.path:
+        sys.path.insert(0, str(HERMES_REPO))
+    from hermes_cli.plugin_command_dispatch import invoke_plugin_command
+
+    monkeypatch.delenv("SESSION_NAVIGATION_STATE_PATH", raising=False)
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    module = _load_root_by_path()
+
+    class CmdCtx(_HostCtx):
+        def __init__(self, settings=None):
+            super().__init__(settings=settings)
+            self.commands = {}
+
+        def register_command(self, name, handler, description="", args_hint="", **_extra):
+            self.commands[name] = handler
+
+    ctx = CmdCtx(settings={"enabled": True})
+    state = module.register(ctx)
+    try:
+        handler = ctx.commands["nav"]
+        monkeypatch.setenv("HERMES_SESSION_ID", "sess-env")
+        out_empty = invoke_plugin_command(handler, "", session_id="", session_key="k", platform="cli", source=None)
+        assert "no session" in out_empty.lower()
+
+        ctx.middlewares["llm_request"][0](**_mw_kwargs(_chat_request(_long_body()), "sess-live"))
+        assert "Hidden call_1" in invoke_plugin_command(
+            handler, "hide call_1", session_id="sess-live", session_key="k", platform="cli", source=None
+        )
+        listed = invoke_plugin_command(
+            handler, "list", session_id="sess-live", session_key="k", platform="cli", source=None
+        )
+        assert "items (1)" in listed
+    finally:
+        state.close()
 
 
 def test_scope_is_isolated_by_session() -> None:
@@ -296,7 +355,8 @@ def test_full_hermes_lifecycle_imports_zero_private_host_modules(tmp_path: Path)
     script = f"""
 import importlib.util, json, os, sys
 sys.path.insert(0, {str(HERMES_REPO)!r})
-os.environ["SESSION_NAVIGATION_STATE_PATH"] = {str(tmp_path / "lifecycle.sqlite3")!r}
+os.environ.pop("SESSION_NAVIGATION_STATE_PATH", None)
+os.environ["HERMES_HOME"] = {str(tmp_path / ".hermes")!r}
 
 class Ctx:
     def __init__(self):

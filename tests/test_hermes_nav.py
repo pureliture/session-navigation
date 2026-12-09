@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 
 from _adapter_loader import hermes_adapter
 
@@ -58,7 +57,6 @@ def _seed(ctx):
         "api_mode": "codex_responses",
     })
     ctx.tools["hide_context"]["handler"]({"tool_call_id": "call_1"}, session_id=_seeded_session_id())
-    os.environ["HERMES_SESSION_ID"] = _seeded_session_id()
 
 
 def _register():
@@ -72,7 +70,7 @@ def test_nav_registered_and_output_shape(tmp_path, monkeypatch):
     monkeypatch.setenv("SESSION_NAVIGATION_STATE_PATH", str(tmp_path / "state.sqlite3"))
     ctx = _register()
     assert "nav" in ctx.commands
-    out = ctx.commands["nav"]("")
+    out = ctx.commands["nav"]("", session_id="sess-shape")
     assert isinstance(out, str)
     assert "Session navigation items" in out
     assert "Hints:" in out
@@ -85,7 +83,7 @@ def test_nav_lists_seeded_rows(tmp_path, monkeypatch):
     monkeypatch.setenv("SESSION_NAVIGATION_STATE_PATH", str(tmp_path / "state.sqlite3"))
     ctx = _register()
     _seed(ctx)
-    out = ctx.commands["nav"](_seeded_session_id())
+    out = ctx.commands["nav"]("", session_id=_seeded_session_id())
     assert isinstance(out, str)
     assert "items (1)" in out
 
@@ -105,22 +103,21 @@ def test_nav_hide_unhide_rehide_roundtrip(tmp_path, monkeypatch):
     ]}
     import copy as _copy
     mw(**{"request": req, "original_request": _copy.deepcopy(req), "session_id": sid, "api_mode": "codex_responses"})
-    os.environ["HERMES_SESSION_ID"] = sid
     # Hide via /nav itself.
-    out = ctx.commands["nav"](f"hide call_1 {sid}")
+    out = ctx.commands["nav"]("hide call_1", session_id=sid)
     assert "hidden" in out.lower() and "failed" not in out.lower(), out
-    listed = ctx.commands["nav"](sid)
+    listed = ctx.commands["nav"]("", session_id=sid)
     assert "items (1)" in listed and "[hidden]" in listed, listed
     assert "call_1" in listed and "item_" in listed
     # Unhide by displayed number with CAS; version must advance.
-    out = ctx.commands["nav"](f"unhide 1 {sid}")
+    out = ctx.commands["nav"]("unhide 1", session_id=sid)
     assert "unhidden" in out.lower(), out
     assert "(v2)" in out, out
-    assert "[visible]" in ctx.commands["nav"](sid)
+    assert "[visible]" in ctx.commands["nav"]("", session_id=sid)
     # Rehide by number; hidden again with version 3.
-    out = ctx.commands["nav"](f"rehide 1 {sid}")
+    out = ctx.commands["nav"]("rehide 1", session_id=sid)
     assert "re-hidden" in out.lower(), out
-    listed = ctx.commands["nav"](sid)
+    listed = ctx.commands["nav"]("", session_id=sid)
     assert "[hidden]" in listed and "version=3" in listed, listed
 
 
@@ -130,10 +127,10 @@ def test_nav_manage_reports_counts(tmp_path, monkeypatch):
     _seed(ctx)
     sid = _seeded_session_id()
     # Unhide first so manage has a visible row to re-hide.
-    ctx.commands["nav"](f"unhide 1 {sid}")
+    ctx.commands["nav"]("unhide 1", session_id=sid)
     out = ctx.commands["nav"]("manage auto call_1", session_id=sid)
     assert "applied" in out.lower(), out
-    assert "[hidden]" in ctx.commands["nav"](sid)
+    assert "[hidden]" in ctx.commands["nav"]("", session_id=sid)
 
 
 def test_nav_summarizes_numbered_read_file_envelope_and_rewrites_only_the_request_copy(tmp_path, monkeypatch):
@@ -211,3 +208,29 @@ def test_nav_works_when_host_context_has_no_tools_dictionary(tmp_path, monkeypat
     assert "Hidden " in nav("hide-msg 1")
     assert "Unhidden " in nav("unhide-msg 1")
     assert "not_found" in nav("hide missing")
+
+
+def test_nav_requires_core_session_id_and_rejects_env_and_arg_fallbacks(tmp_path, monkeypatch):
+    monkeypatch.setenv("SESSION_NAVIGATION_STATE_PATH", str(tmp_path / "state.sqlite3"))
+    ctx = _register()
+    _seed(ctx)
+    seeded = _seeded_session_id()
+
+    monkeypatch.setenv("HERMES_SESSION_ID", seeded)
+    monkeypatch.setenv("SESSION_ID", seeded)
+
+    # Empty, omitted, or whitespace-only session_id from core always returns no session,
+    # even when HERMES_SESSION_ID / SESSION_ID or a target session id argument is passed.
+    for raw_args in ("", "list", "status", "messages", "hide call_1", "unhide 1", "manage auto call_1", seeded, f"{seeded} unhide 1"):
+        for kwargs in ({}, {"session_id": ""}, {"session_id": "   "}, {"session": seeded}, {"sid": seeded}):
+            resp = ctx.commands["nav"](raw_args, **kwargs)
+            assert "no session" in resp.lower(), (raw_args, kwargs, resp)
+
+    # Seeded session remains untouched and hidden.
+    listed = ctx.commands["nav"]("", session_id=seeded)
+    assert "items (1)" in listed and "[hidden]" in listed
+
+    # Supplying another session's id as first argument while bound to session-b never targets seeded.
+    cross = ctx.commands["nav"](seeded, session_id="session-b")
+    assert "Usage:" in cross or "no session" in cross.lower()
+    assert "[hidden]" in ctx.commands["nav"]("", session_id=seeded)
