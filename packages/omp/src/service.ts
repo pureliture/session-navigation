@@ -4,6 +4,8 @@ import {
   EngineError,
   Store,
   bytes,
+  compressionIsWorthwhile,
+  evidenceIndexes,
   hasSummaryInjection,
   invocationDigest,
   itemId,
@@ -32,6 +34,17 @@ import { recordOmpPerf, sanitizeOmpErrorCode } from "./diagnostics.ts";
 export const MAX_SCOPES = 32;
 export const MAX_CHUNK_RECORDS = 64;
 export const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+export const VERIFICATION_REJECTION_TTL_SECONDS = 1800;
+const SUMMARY_RECOVERABLE_REJECTIONS = new Set([
+  "verification_failed",
+  "evidence_dominates",
+  "not_worthwhile",
+]);
+
+type CleanupRejection = {
+  error: string;
+  expiresAt: number;
+};
 
 export interface Reply {
   ok: boolean;
@@ -123,8 +136,12 @@ export class OmpService {
   readonly engine: Engine;
   readonly snapshots = new Map<string, Snapshot>();
   private readonly instanceId = randomUUID();
+  private readonly cleanupRejections = new Map<string, Map<string, CleanupRejection>>();
 
-  constructor(readonly store: Store) {
+  constructor(
+    readonly store: Store,
+    private readonly now: () => number = () => performance.now() / 1000,
+  ) {
     this.engine = new Engine(store);
   }
 
@@ -517,6 +534,21 @@ export class OmpService {
     return meta.staticRefusal;
   }
 
+  private candidateCleanupErrorWithMaps(
+    scope: string,
+    record: RecordInput,
+    allowHidden: boolean,
+    identities: ReadonlyMap<string, ReadonlySet<string>>,
+    visibilityMap: ReadonlyMap<string, string>,
+    includeRejected: boolean,
+  ): string | undefined {
+    const error = this.cleanupErrorWithMaps(scope, record, allowHidden, identities, visibilityMap);
+    if (error || includeRejected) return error;
+    const rejection = this.cleanupRejections.get(scope)?.get(record.call_id);
+    if (!rejection || rejection.expiresAt <= this.now()) return undefined;
+    return rejection.error;
+  }
+
   private listItems(scope: string, session: string, params: Record<string, unknown>): Reply {
     const query = safeString(params.query);
     const items = this.engine.listItems(scope, query);
@@ -577,6 +609,9 @@ export class OmpService {
       Number(limit),
       Array.isArray(wanted) ? wanted : undefined,
       params.include_hidden === true,
+      undefined,
+      undefined,
+      params.include_rejected === true,
     );
     return {
       ok: true,
@@ -592,6 +627,7 @@ export class OmpService {
     includeHidden = false,
     identitiesArg?: ReadonlyMap<string, ReadonlySet<string>>,
     visibilityMapArg?: ReadonlyMap<string, string>,
+    includeRejected = false,
   ) {
     const identities = identitiesArg ?? this.store.identitiesForScope(scope);
     const visibilityMap = visibilityMapArg ?? this.store.itemVisibilityMap(scope);
@@ -601,12 +637,13 @@ export class OmpService {
       .filter(
         (record) =>
           (!wantedSet || wantedSet.has(record.call_id)) &&
-          !this.cleanupErrorWithMaps(
+          !this.candidateCleanupErrorWithMaps(
             scope,
             record,
             includeHidden,
             identities,
             visibilityMap,
+            includeRejected,
           ),
       );
     return {
@@ -740,8 +777,8 @@ export class OmpService {
       compacted = renderCompaction(id, [], { summary: stepOnly }, facts, false);
       excerptLines = [];
     }
-    if (bytes(compacted) >= origBytes) {
-      return { ok: false, error: "verification_failed" };
+    if (!compressionIsWorthwhile(origBytes, bytes(compacted))) {
+      return { ok: false, error: "not_worthwhile" };
     }
     const nextItem: Item = {
       item_id: id,
@@ -795,24 +832,35 @@ export class OmpService {
     const eligible = lines.flatMap((line, index) =>
       length(line) > 0 && length(line) <= 240 ? [index] : [],
     );
-    if (!eligible.length) return { ok: false, error: "verification_failed" };
+    const evidence = evidenceIndexes(lines);
+    const evidenceBytes = evidence.reduce((sum, index) => sum + bytes(lines[index]), 0);
+    if (evidenceBytes > this.engine.config.max_evidence_bytes) {
+      return { ok: false, error: "evidence_dominates" };
+    }
+    if (!eligible.length && !evidence.length) return { ok: false, error: "verification_failed" };
     const retention = Array.isArray(keepLines)
       ? normalizeKeepLines(record.content, keepLines as Json[])
       : { accepted: [], ignored: [], normalized: [] };
-    const selected = [...new Set([...eligible.slice(0, 3), ...eligible.slice(-2)])];
+    const evidenceIndexSet = new Set(evidence);
+    const discretionary = new Set(
+      [...eligible.slice(0, 3), ...eligible.slice(-2)].filter((index) => !evidenceIndexSet.has(index)),
+    );
     lines.forEach((line, index) => {
       if (
+        !evidenceIndexSet.has(index) &&
         length(line) <= 240 &&
-        retention.accepted.some((part) => line.includes(part)) &&
-        !selected.includes(index)
+        retention.accepted.some((part) => line.includes(part))
       ) {
-        selected.push(index);
+        discretionary.add(index);
       }
     });
-    selected.sort((left, right) => left - right);
+    const selected = [...new Set([...evidence, ...discretionary])].sort((left, right) => left - right);
     const excerptLines = selected.map((index) => lines[index]);
-    const excerptBytes = excerptLines.reduce((sum, line) => sum + bytes(line) + 1, 0);
-    if (excerptBytes > 3072) {
+    const discretionaryBytes = [...discretionary].reduce(
+      (sum, index) => sum + bytes(lines[index]) + 1,
+      0,
+    );
+    if (discretionaryBytes > 3072) {
       return {
         ok: false,
         error: retention.accepted.length ? "keep_lines_too_broad" : "verification_failed",
@@ -833,10 +881,10 @@ export class OmpService {
     const compacted = useSummary
       ? summaryRendered!
       : renderCompaction(id, excerptLines, undefined, facts, false);
-    if (bytes(compacted) >= bytes(record.content)) {
+    if (!compressionIsWorthwhile(bytes(record.content), bytes(compacted))) {
       return {
         ok: false,
-        error: "verification_failed",
+        error: "not_worthwhile",
         keep_lines_ignored: retention.ignored,
         keep_lines_normalized: retention.normalized,
       };
@@ -1020,6 +1068,37 @@ export class OmpService {
           ? { keep_lines_normalized: result.keep_lines_normalized }
           : {}),
       });
+    }
+    const scopeRejections = this.cleanupRejections.get(scope);
+    if (scopeRejections) {
+      for (const item of items) {
+        if (item.ok && typeof item.tool_call_id === "string") {
+          scopeRejections.delete(item.tool_call_id);
+        }
+      }
+    }
+    if (action === "auto") {
+      const now = this.now();
+      for (const item of items) {
+        const error = typeof item.error === "string" ? item.error : undefined;
+        if (
+          item.ok ||
+          typeof item.tool_call_id !== "string" ||
+          !error ||
+          !(error === "protected_error" || SUMMARY_RECOVERABLE_REJECTIONS.has(error))
+        ) {
+          continue;
+        }
+        const expiresAt = SUMMARY_RECOVERABLE_REJECTIONS.has(error)
+          ? now + VERIFICATION_REJECTION_TTL_SECONDS
+          : Infinity;
+        let rejections = this.cleanupRejections.get(scope);
+        if (!rejections) {
+          rejections = new Map<string, CleanupRejection>();
+          this.cleanupRejections.set(scope, rejections);
+        }
+        rejections.set(item.tool_call_id, { error, expiresAt });
+      }
     }
     const appliedItems = items.filter((item) => item.ok);
     const applied = appliedItems.length;

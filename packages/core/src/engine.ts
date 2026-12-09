@@ -31,6 +31,7 @@ import {
   normalizeKeepLines,
   requiredEvidence,
   selectRule,
+  selectRuleDetailed,
   selectableText,
 } from "./policy.ts";
 import { isJsonLike, refusalReasonForRecord } from "./json-protection.ts";
@@ -199,10 +200,18 @@ export class Engine {
         }
       : this.config;
     const selectorBytes = projected ? FILES_EXCERPT_BYTES : 3072;
-    const baseline = selectRule(source, keepLines, selectorConfig, projection?.required, selectorBytes);
+    const baselineSelection = selectRuleDetailed(source, keepLines, selectorConfig, projection?.required, selectorBytes);
+    const baseline = baselineSelection.lines;
     if (!baseline && (!options.summarizer || options.allow_fallback !== false)) {
-      return { ok: false, error: keepLines.length && selectRule(source, [], selectorConfig, projection?.required, selectorBytes)
-        ? "keep_lines_too_broad" : "verification_failed" };
+      const error = keepLines.length && selectRule(source, [], selectorConfig, projection?.required, selectorBytes)
+        ? "keep_lines_too_broad" : "verification_failed";
+      return {
+        ok: false,
+        error:
+          error === "verification_failed" && projection === undefined && baselineSelection.refusal
+            ? baselineSelection.refusal
+            : error,
+      };
     }
     const reservationKey = `${scopeKey(scope)}\0${itemIdentity}`;
     if (this.pending.has(reservationKey)) {

@@ -75,12 +75,14 @@ export interface Result {
   keep_lines_ignored?: Json[];
   keep_lines_normalized?: Json[];
 }
+export const MAX_EVIDENCE_BYTES = 8192;
 export interface Config {
   min_chars: number;
   max_pending: number;
   head_excerpts: number;
   tail_excerpts: number;
   max_evidence_excerpts: number;
+  max_evidence_bytes: number;
   max_excerpt_line_length: number;
   max_invocation_bytes: number;
 }
@@ -90,6 +92,7 @@ export const defaults: Config = {
   head_excerpts: 3,
   tail_excerpts: 2,
   max_evidence_excerpts: 20,
+  max_evidence_bytes: MAX_EVIDENCE_BYTES,
   max_excerpt_line_length: 240,
   max_invocation_bytes: 2048,
 };

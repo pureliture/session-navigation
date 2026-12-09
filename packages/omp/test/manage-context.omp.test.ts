@@ -43,7 +43,7 @@ test("packed OMP package projects original, hidden, restored and summarized outg
     return stdout;
   }
   await command([process.execPath, "pm", "pack", "--destination", dir], packageDirectory);
-  const tarball = join(dir, "pureliterature-manage-context-omp-0.1.1.tgz");
+  const tarball = join(dir, "pureliterature-manage-context-omp-0.1.2.tgz");
   expect(existsSync(tarball)).toBe(true);
   await command([process.execPath, "add", "--ignore-scripts", tarball], pluginsDirectory);
   const installed = join(pluginsDirectory, "node_modules/@pureliterature/manage-context-omp");

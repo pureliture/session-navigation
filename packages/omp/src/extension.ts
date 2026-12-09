@@ -822,7 +822,12 @@ async function activateExtension(pi: ExtensionAPI, options: ExtensionOptions, st
         const slice = wanted.slice(offset, offset + MAX_CHUNK_RECORDS);
         const eligible = await tool(
           "list_candidates",
-          { tool_call_ids: slice, limit: slice.length, include_hidden: action === "summarize" },
+          {
+            tool_call_ids: slice,
+            limit: slice.length,
+            include_hidden: action === "summarize",
+            include_rejected: true,
+          },
           ctx,
           signal,
         );

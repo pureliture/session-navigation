@@ -277,7 +277,7 @@ test("OMP registers essential top-level tools and shares item identity with Pase
     "export const PINNED_FACT = 42;",
     ...Array.from(
       { length: 40 },
-      (_, i) => `src/module-${i}.ts:10: export interface State { status: 'idle' | 'running'; window: number; reason?: string }`,
+      (_, i) => `ordinary output row ${i} repetitive filler text without structured punctuation or evidence markers`,
     ),
   ].join("\n");
   const messages = [
