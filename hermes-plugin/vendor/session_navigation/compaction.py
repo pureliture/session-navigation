@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from session_navigation.policy import (
     MAX_EXCERPT_LINE,
+    compression_is_worthwhile,
     excerpts_are_exact,
     keep_lines_retained,
     line_previews_are_exact,
@@ -77,16 +78,26 @@ def evaluate_compaction(
         )
 
     rendered = render_for(choice)
-    if getattr(choice, "source", None) == "llm" and len(rendered.encode("utf-8")) > len(original.encode("utf-8")) * 0.8:
+    original_bytes = len(original.encode("utf-8"))
+    rendered_bytes = len(rendered.encode("utf-8"))
+
+    def insufficient_compression_error() -> str:
+        if not compression_is_worthwhile(original_bytes, rendered_bytes):
+            return "not_worthwhile"
+        return "compression_insufficient"
+
+    if getattr(choice, "source", None) == "llm" and rendered_bytes > original_bytes * 0.8:
         if not allow_fallback:
-            return None, None, "compression_insufficient"
+            return None, None, insufficient_compression_error()
         choice = baseline
         rendered = render_for(choice)
-    if len(rendered) >= len(original) and choice is not baseline:
+        rendered_bytes = len(rendered.encode("utf-8"))
+    if rendered_bytes >= original_bytes and choice is not baseline:
         if not allow_fallback:
-            return None, None, "compression_insufficient"
+            return None, None, insufficient_compression_error()
         choice = baseline
         rendered = render_for(choice)
+        rendered_bytes = len(rendered.encode("utf-8"))
 
     if getattr(choice, "source", None) == "llm":
         check_source, check_required = original, required
@@ -129,8 +140,11 @@ def evaluate_compaction(
         or not required_ok
         or not previews_ok
         or not keep_ok
-        or len(rendered) >= len(original)
     ):
         return None, None, "verification_failed"
+
+    rendered_bytes = len(rendered.encode("utf-8"))
+    if not compression_is_worthwhile(original_bytes, rendered_bytes):
+        return None, None, "not_worthwhile"
 
     return choice, rendered, None

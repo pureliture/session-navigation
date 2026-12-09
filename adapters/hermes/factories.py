@@ -108,11 +108,12 @@ AUTO_SUMMARY_TOKEN_BUDGET = 32_768
 AUTO_SUMMARY_DEADLINE_SECONDS = 60.0
 SUMMARIZE_DEADLINE_SECONDS = 180.0
 _RETRYABLE_CLEANUP_ERRORS = frozenset({"in_progress", "version_conflict", "pending_full", "request_failed", "summary_deadline"})
+_SUMMARY_RECOVERABLE_REJECTIONS = frozenset({"verification_failed", "evidence_dominates", "not_worthwhile"})
 _KNOWN_MANAGE_ROW_ERRORS = frozenset({
     "not_found", "ambiguous", "invalid_invocation", "internal_target", "unsupported_tool", "unsupported_arguments",
     "not_long", "protected_error", "sensitive_invocation", "invocation_too_large", "invalid_invocation_order",
     "content_tampered", "pending_full", "in_progress", "version_conflict", "invocation_conflict",
-    "verification_failed", "evidence_line_too_long", "summarizer_unavailable", "summary_deadline", "summary_budget", "input_too_large",
+    "verification_failed", "evidence_line_too_long", "evidence_dominates", "not_worthwhile", "summarizer_unavailable", "summary_deadline", "summary_budget", "input_too_large",
     "invalid_response", "db_error", "db_full", "destructive_command", "destructive_check_failed",
     "keep_lines_conflict", "keep_lines_too_broad", "already_hidden", "request_failed", "missing_text",
     "invalid_json", "invalid_schema", "timeout", "rate_limited", "context_length_exceeded",
@@ -594,24 +595,46 @@ def _apply_hide_for_manage(state: PluginState, scope: Scope, entry: Any, keep_li
     if not result.ok and result.error == "verification_failed" and refusal_reason_for_record(record, state.engine.config) is None:
         from session_navigation.model import ContextItem
         from session_navigation.policy import (
-            MAX_EXCERPT_BYTES, MAX_EXCERPT_LINE, normalize_keep_lines,
-            render_compaction, selectable_text, verified_facts,
+            MAX_EXCERPT_BYTES, MAX_EXCERPT_LINE, compression_is_worthwhile,
+            normalize_keep_lines, render_compaction, required_evidence_indexes, selectable_text, verified_facts,
         )
         source = selectable_text(record.content)
         lines = source.splitlines()
         eligible = [idx for idx, line in enumerate(lines) if 0 < len(line) <= MAX_EXCERPT_LINE]
-        if eligible and (keep_lines is None or isinstance(keep_lines, list)):
+        evidence_indexes = required_evidence_indexes(lines)
+        evidence_bytes = sum(len(lines[idx].encode("utf-8")) for idx in evidence_indexes)
+        if evidence_bytes > state.engine.config.max_evidence_bytes:
+            return False, "evidence_dominates", None, diagnostics
+        if (eligible or evidence_indexes) and (keep_lines is None or isinstance(keep_lines, list)):
             accepted, ignored, normalized = normalize_keep_lines(record.content, keep_lines) if isinstance(keep_lines, list) else ([], [], [])
             if ignored:
                 diagnostics["keep_lines_ignored"] = list(ignored)
             if normalized:
                 diagnostics["keep_lines_normalized"] = list(normalized)
-            selected = sorted({*eligible[:3], *eligible[-2:], *(idx for idx, line in enumerate(lines) if len(line) <= MAX_EXCERPT_LINE and any(part in line for part in accepted))})
+            evidence_index_set = set(evidence_indexes)
+            discretionary = {
+                idx
+                for idx in (*eligible[:3], *eligible[-2:])
+                if idx not in evidence_index_set
+            }
+            discretionary.update(
+                idx
+                for idx, line in enumerate(lines)
+                if idx not in evidence_index_set
+                and len(line) <= MAX_EXCERPT_LINE
+                and any(part in line for part in accepted)
+            )
+            selected = sorted({*evidence_indexes, *discretionary})
             excerpt = tuple(lines[idx] for idx in selected)
-            excerpt_bytes = sum(len(line.encode("utf-8")) + 1 for line in excerpt)
+            discretionary_bytes = sum(len(lines[idx].encode("utf-8")) + 1 for idx in discretionary)
             item_id = _item_id(scope.scope_key(), record.call_id, record.content_sha256, record.invocation_digest, record.result_position)
             compacted = render_compaction(item_id, excerpt, facts=verified_facts(record.content), options_omitted=bool(omitted))
-            if excerpt_bytes <= MAX_EXCERPT_BYTES and len(compacted.encode("utf-8")) < len(record.content.encode("utf-8")):
+            worthwhile = compression_is_worthwhile(
+                len(record.content.encode("utf-8")), len(compacted.encode("utf-8"))
+            )
+            if discretionary_bytes <= MAX_EXCERPT_BYTES and not worthwhile:
+                return False, "not_worthwhile", None, diagnostics
+            if discretionary_bytes <= MAX_EXCERPT_BYTES and worthwhile:
                 existing = state.engine.store.get(scope, item_id)
                 stored = ContextItem(
                     item_id=item_id,
@@ -635,7 +658,7 @@ def _apply_hide_for_manage(state: PluginState, scope: Scope, entry: Any, keep_li
                 if saved.ok:
                     state.presentations.record_compacted(scope.scope_key(), item_id, len(record.content.encode("utf-8")))
                     return True, None, item_id, diagnostics
-            elif accepted and excerpt_bytes > MAX_EXCERPT_BYTES:
+            elif accepted and discretionary_bytes > MAX_EXCERPT_BYTES:
                 return False, "keep_lines_too_broad", None, diagnostics
     if not result.ok or result.plan is None:
         return False, result.error or "not_found", None, diagnostics
@@ -653,6 +676,7 @@ def _apply_sequence_summary_for_manage(
     from session_navigation.model import ContextItem, ToolResultRecord, compute_invocation_digest
     from session_navigation.policy import (
         MAX_EXCERPT_LINE,
+        compression_is_worthwhile,
         render_compaction,
         required_evidence_lines,
         verified_facts,
@@ -707,8 +731,8 @@ def _apply_sequence_summary_for_manage(
             item_id, (), summary_text={"summary": step_only}, facts=facts, options_omitted=bool(omitted)
         )
         excerpt = ()
-    if len(compacted.encode("utf-8")) >= orig_bytes:
-        return False, "verification_failed", None
+    if not compression_is_worthwhile(orig_bytes, len(compacted.encode("utf-8"))):
+        return False, "not_worthwhile", None
     existing = state.engine.store.get(scope, item_id)
     stored = ContextItem(
         item_id=item_id,
@@ -899,7 +923,7 @@ def make_manage_handler(state: PluginState) -> Callable[..., str]:
                 recovery_ids = {
                     call_id
                     for call_id, (error, expires_at) in state.cleanup_rejections.get(scope.scope_key(), {}).items()
-                    if error == "verification_failed" and expires_at <= now and call_id in eligible_by_id
+                    if error in _SUMMARY_RECOVERABLE_REJECTIONS and expires_at <= now and call_id in eligible_by_id
                 }
             summary_gate = None
             if action == "auto":
@@ -1110,11 +1134,11 @@ def make_manage_handler(state: PluginState) -> Callable[..., str]:
         if action == "auto":
             for row in results:
                 error = row.get("error")
-                if row.get("ok") or error not in ("verification_failed", "protected_error"):
+                if row.get("ok") or not (error == "protected_error" or error in _SUMMARY_RECOVERABLE_REJECTIONS):
                     continue
                 expires_at = (
                     time.monotonic() + VERIFICATION_REJECTION_TTL_SECONDS
-                    if error == "verification_failed"
+                    if error in _SUMMARY_RECOVERABLE_REJECTIONS
                     else float("inf")
                 )
                 state.cleanup_rejections.setdefault(scope.scope_key(), {})[row["tool_call_id"]] = (error, expires_at)

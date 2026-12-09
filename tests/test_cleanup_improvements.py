@@ -419,6 +419,12 @@ def test_git_diff_stat_with_more_than_8_and_more_than_20_evidence_lines_hides_an
     res_30 = json.loads(hide({"tool_call_id": "g30"}, session_id="s-git"))
     assert res_14["ok"] is True, res_14
     assert res_30["ok"] is True, res_30
+    scope = adapter.factories.scope_for(state, "s-git")
+    for result, count in ((res_14, 14), (res_30, 30)):
+        item = state.engine.store.get(scope, result["item_id"])
+        assert item is not None
+        for i in range(count):
+            assert f" src/module_{i:02d}/handler.py | 12 ++++++------" in item.excerpt_lines
     # Candidates list must now be completely empty (0 stranded eligible items!)
     cands = json.loads(adapter.plugin.make_list_handler(state)({"view": "candidates"}, session_id="s-git"))
     assert cands["items"] == []

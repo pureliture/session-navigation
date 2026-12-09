@@ -304,6 +304,8 @@ def _manage_error_event_fields(caplog):
         ("protected_error", "protected_error", "gate"),
         ("summary_deadline", "summary_deadline", "timeout"),
         ("version_conflict", "version_conflict", "engine"),
+        ("evidence_dominates", "evidence_dominates", "engine"),
+        ("not_worthwhile", "not_worthwhile", "engine"),
     ],
 )
 def test_manage_error_stage_and_code_mapping(raw, normalized, stage):
