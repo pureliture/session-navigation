@@ -174,14 +174,16 @@ def test_hide_action_never_reports_hide_reasons():
     assert "hide_reasons" not in result
 
 
-def test_window_utilization_gate_defers_without_consuming_credit():
-    reminders = BoundaryReminders()
+def test_reminders_fire_regardless_of_window_utilization():
     candidates = [{"tool_call_id": "c", "tool_name": "read_file", "hint": "x.txt", "bytes_size": 40_000, "turn": 1}]
-    note, reason, total, total_bytes = reminders.note_with_reason(
+    low_utilization = BoundaryReminders()
+    note, reason, total, total_bytes = low_utilization.note_with_reason(
         "util", "turn-1", 100_000, 900_000, candidates, after_tool=True,
     )
-    assert (note, reason, total, total_bytes) == (None, "below_window_utilization", 1, 40_000)
-    note, reason, _total, _total_bytes = reminders.note_with_reason(
+    assert note is not None and (reason, total, total_bytes) == ("fired", 1, 40_000)
+
+    high_utilization = BoundaryReminders()
+    note, reason, _total, _total_bytes = high_utilization.note_with_reason(
         "util", "turn-1", 300_000, 900_000, candidates, after_tool=True,
     )
     assert note is not None and reason == "fired"

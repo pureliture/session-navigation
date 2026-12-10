@@ -23,8 +23,7 @@
   선택은 128 KiB capped source budget과 estimate 기반 32,768 token budget을
   따르며 auto/summarize deadline을 적용한다. 행별 `hide_reason`과 상위
   `summarized`, `hidden`, `hide_reasons`, `llm_calls`, `llm_tokens`, `elapsed_ms`를
-  보고한다. cleanup reminder는 measured prompt utilization이 25% 미만이면 credit을
-  소비하지 않고 미룬다.
+  보고한다.
 - `manage_context` aggregate 결과는 상위 `status`(`success`/`partial_success`/
   `failed`), 실패 행의 allowlist 기반 `retryable`/`cause`를 추가하고, 현재
   transcript 안에서 28자 이상의 unique strict prefix만 canonical ID로 해석한다.
