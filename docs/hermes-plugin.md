@@ -176,9 +176,7 @@ or install software while handling a session.
 Cleanup is deliberately batched, not periodic. A boundary note is considered on
 an outgoing request only after tool results are present, the latest boundary is
 a tool result rather than a cleanup tool, and the eligible results account for
-at least 32 KiB of new or unfired bytes. When prompt-token usage and the context
-window are both known, notes also defer below 25% window utilization without
-consuming the reminder credit. At most four notes are emitted per wave, and
+at least 32 KiB of new or unfired bytes. At most four notes are emitted per wave, and
 repeated requests with the same step are suppressed. Rule-based hides therefore
 appear in uneven batches: a long tool-heavy turn can hide many items at once,
 while a short or cleanup-ended turn hides none. Hermes background review fork는

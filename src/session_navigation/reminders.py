@@ -10,7 +10,6 @@ MAX_ID_CHARS = 128
 MAX_NOTES_PER_WAVE = 4
 ELIGIBLE_BYTE_STEP = 100 * 1024
 WORTHWHILE_BYTES = 32 * 1024
-MIN_WINDOW_UTILIZATION = 0.25
 
 
 class _SessionReminderState:
@@ -164,9 +163,6 @@ class BoundaryReminders:
             return None, "below_worthwhile_bytes", total, total_bytes
         if state.unfired_credit < WORTHWHILE_BYTES:
             return None, "below_unfired_credit", total, total_bytes
-        if (type(_tokens) is int and _tokens > 0 and type(_window) is int and _window > 0
-                and _tokens / _window < MIN_WINDOW_UTILIZATION):
-            return None, "below_window_utilization", total, total_bytes
         if state.notes_in_wave >= MAX_NOTES_PER_WAVE:
             return None, "wave_cap_reached", total, total_bytes
         if step_key is not None and state.last_fired_step == step_key:
