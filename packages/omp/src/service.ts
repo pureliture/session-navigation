@@ -28,18 +28,34 @@ import {
   type Result,
   type Row,
 } from "../../core/src/index.ts";
-import { ompInvocationArgs, safeString } from "./context.ts";
+import {
+  MANAGE_SKIP_CODES,
+  isManageSkipCode,
+  ompInvocationArgs,
+  safeString,
+  summarizeManageItems,
+} from "./context.ts";
 import { recordOmpPerf, sanitizeOmpErrorCode } from "./diagnostics.ts";
 
 export const MAX_SCOPES = 32;
 export const MAX_CHUNK_RECORDS = 64;
 export const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
 export const VERIFICATION_REJECTION_TTL_SECONDS = 1800;
+export { MANAGE_SKIP_CODES, isManageSkipCode };
 const SUMMARY_RECOVERABLE_REJECTIONS = new Set([
   "verification_failed",
   "evidence_dominates",
   "not_worthwhile",
 ]);
+
+type OmpApplyResult = Result & { skipped?: boolean };
+
+function classifyApplyResult(result: OmpApplyResult): OmpApplyResult {
+  if (!result.ok && (result.skipped === true || isManageSkipCode(result.error))) {
+    return result.skipped === true ? result : { ...result, skipped: true };
+  }
+  return result;
+}
 
 type CleanupRejection = {
   error: string;
@@ -75,12 +91,14 @@ function identity(scope: string, record: RecordInput): string {
   );
 }
 
-function mutationReply(result: Result): Reply {
+function mutationReply(result: OmpApplyResult): Reply {
+  const classified = classifyApplyResult(result);
   return {
-    ok: result.ok,
-    error: result.error ?? null,
-    item_id: result.plan?.item_id ?? result.item?.item_id ?? null,
-    version: result.item?.version ?? null,
+    ok: classified.ok,
+    ...(classified.skipped ? { skipped: true } : {}),
+    error: classified.error ?? null,
+    item_id: classified.plan?.item_id ?? classified.item?.item_id ?? null,
+    version: classified.item?.version ?? null,
   };
 }
 
@@ -678,7 +696,7 @@ export class OmpService {
     text: unknown,
     keepLines?: unknown,
     expectedVersion?: unknown,
-  ): Promise<Result> {
+  ): Promise<OmpApplyResult> {
     const existing = this.store.get(scope, identity(scope, record));
     if (expectedVersion !== undefined && expectedVersion !== (existing?.version ?? 0))
       return { ok: false, error: "version_conflict" };
@@ -691,10 +709,12 @@ export class OmpService {
       if (!res.ok && res.error === "verification_failed" && !refusalReasonForRecord(record, this.engine.config)) {
         return this.explicitManageFallback(scope, record, undefined, keepLines, expectedVersion);
       }
-      return res;
+      return classifyApplyResult(res);
     }
     if (existing && ["llm", "llm_summary"].includes(existing.compaction_source))
-      return this.engine.summarize(scope, record, async () => { throw new Error("cached summary"); });
+      return classifyApplyResult(
+        await this.engine.summarize(scope, record, async () => { throw new Error("cached summary"); }),
+      );
     if (typeof text !== "string" || !text.trim())
       return { ok: false, error: "summarizer_unavailable" };
     const validated = validateSummary(
@@ -704,7 +724,7 @@ export class OmpService {
       record.invocation,
     );
     if (!validated) return { ok: false, error: "verification_failed" };
-    return this.engine.summarize(scope, record, async () => validated);
+    return classifyApplyResult(await this.engine.summarize(scope, record, async () => validated));
   }
 
   private applySequenceSummary(
@@ -713,7 +733,7 @@ export class OmpService {
     summaryText: unknown,
     expectedVersion?: unknown,
     failureReason?: unknown,
-  ): Result {
+  ): OmpApplyResult {
     const id = identity(scope, record);
     const existing = this.store.get(scope, id);
     if (expectedVersion !== undefined && expectedVersion !== (existing?.version ?? 0))
@@ -778,7 +798,7 @@ export class OmpService {
       excerptLines = [];
     }
     if (!compressionIsWorthwhile(origBytes, bytes(compacted))) {
-      return { ok: false, error: "not_worthwhile" };
+      return { ok: false, skipped: true, error: "not_worthwhile" };
     }
     const nextItem: Item = {
       item_id: id,
@@ -820,7 +840,7 @@ export class OmpService {
     summaryText: unknown,
     keepLines: unknown,
     expectedVersion?: unknown,
-  ): Result {
+  ): OmpApplyResult {
     if (keepLines !== undefined && !Array.isArray(keepLines))
       return { ok: false, error: "invalid_keep_lines" };
     const id = identity(scope, record);
@@ -835,7 +855,7 @@ export class OmpService {
     const evidence = evidenceIndexes(lines);
     const evidenceBytes = evidence.reduce((sum, index) => sum + bytes(lines[index]), 0);
     if (evidenceBytes > this.engine.config.max_evidence_bytes) {
-      return { ok: false, error: "evidence_dominates" };
+      return { ok: false, skipped: true, error: "evidence_dominates" };
     }
     if (!eligible.length && !evidence.length) return { ok: false, error: "verification_failed" };
     const retention = Array.isArray(keepLines)
@@ -884,6 +904,7 @@ export class OmpService {
     if (!compressionIsWorthwhile(bytes(record.content), bytes(compacted))) {
       return {
         ok: false,
+        skipped: true,
         error: "not_worthwhile",
         keep_lines_ignored: retention.ignored,
         keep_lines_normalized: retention.normalized,
@@ -1004,6 +1025,7 @@ export class OmpService {
           tool_call_id: callId,
           ...(record ? { tool_name: record.invocation.tool_name } : {}),
           ok: false,
+          ...(isManageSkipCode(error) ? { skipped: true } : {}),
           error,
         });
         continue;
@@ -1048,6 +1070,8 @@ export class OmpService {
         savedItem && ["llm", "llm_summary"].includes(savedItem.compaction_source)
           ? "summarize"
           : "hide";
+      const itemError = result.error ?? "not_found";
+      const itemSkipped = !result.ok && (result.skipped === true || isManageSkipCode(itemError));
       items.push({
         tool_call_id: callId,
         tool_name: record.invocation.tool_name,
@@ -1060,7 +1084,10 @@ export class OmpService {
               compacted_bytes: bytes(result.plan!.replacement_text),
               original_bytes: bytes(record.content),
             }
-          : { error: result.error ?? "not_found" }),
+          : {
+              ...(itemSkipped ? { skipped: true } : {}),
+              error: itemError,
+            }),
         ...(result.keep_lines_ignored?.length
           ? { keep_lines_ignored: result.keep_lines_ignored }
           : {}),
@@ -1100,22 +1127,8 @@ export class OmpService {
         rejections.set(item.tool_call_id, { error, expiresAt });
       }
     }
-    const appliedItems = items.filter((item) => item.ok);
-    const applied = appliedItems.length;
-    const compactedBytes = appliedItems.reduce(
-      (sum, item) => sum + (typeof item.compacted_bytes === "number" ? item.compacted_bytes : 0),
-      0,
-    );
-    const originalBytes = appliedItems.reduce(
-      (sum, item) => sum + (typeof item.original_bytes === "number" ? item.original_bytes : 0),
-      0,
-    );
     return {
-      ok: applied === items.length,
-      applied,
-      failed: items.length - applied,
-      compacted_bytes: compactedBytes,
-      original_bytes: originalBytes,
+      ...summarizeManageItems(items),
       items,
     };
   }

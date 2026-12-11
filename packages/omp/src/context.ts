@@ -178,6 +178,69 @@ export type Reply = {
   patches?: Patch[];
   [key: string]: unknown;
 };
+export const MANAGE_SKIP_CODES: Record<string, true> = {
+  already_hidden: true,
+  evidence_dominates: true,
+  not_worthwhile: true,
+};
+
+/** Return whether an error/refusal code represents an expected policy skip. */
+export function isManageSkipCode(code: unknown): code is string {
+  return typeof code === "string" && MANAGE_SKIP_CODES[code] === true;
+}
+
+/** Return whether a per-item manage result is an expected skip rather than an error. */
+export function isManageItemSkipped(item: Record<string, unknown>): boolean {
+  return !item.ok && (item.skipped === true || isManageSkipCode(item.error));
+}
+
+export interface ManageSummary {
+  ok: boolean;
+  applied: number;
+  skipped: number;
+  failed: number;
+  compacted_bytes: number;
+  original_bytes: number;
+}
+
+export interface ManagePartition {
+  applied: Record<string, unknown>[];
+  skipped: Record<string, unknown>[];
+  failed: Record<string, unknown>[];
+}
+
+/** Partition manage_context items mutually exclusively into applied, skipped, and failed. */
+export function partitionManageItems(
+  items: readonly Record<string, unknown>[],
+): ManagePartition {
+  const applied: Record<string, unknown>[] = [];
+  const skipped: Record<string, unknown>[] = [];
+  const failed: Record<string, unknown>[] = [];
+  for (const item of items) {
+    if (item.ok) applied.push(item);
+    else if (isManageItemSkipped(item)) skipped.push(item);
+    else failed.push(item);
+  }
+  return { applied, skipped, failed };
+}
+
+export function summarizeManageItems(items: readonly Record<string, unknown>[]): ManageSummary {
+  const { applied, skipped, failed } = partitionManageItems(items);
+  let compacted_bytes = 0;
+  let original_bytes = 0;
+  for (const item of applied) {
+    if (typeof item.compacted_bytes === "number") compacted_bytes += item.compacted_bytes;
+    if (typeof item.original_bytes === "number") original_bytes += item.original_bytes;
+  }
+  return {
+    ok: failed.length === 0,
+    applied: applied.length,
+    skipped: skipped.length,
+    failed: failed.length,
+    compacted_bytes,
+    original_bytes,
+  };
+}
 export type Patch = { call_id: string; sha256: string; text: string };
 export type RecordItem = {
   call_id: string;
