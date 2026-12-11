@@ -178,6 +178,57 @@ export type Reply = {
   patches?: Patch[];
   [key: string]: unknown;
 };
+export const MANAGE_SKIP_CODES: ReadonlySet<string> = new Set([
+  "evidence_dominates",
+  "not_worthwhile",
+]);
+
+/** Return whether an error/refusal code represents an expected policy skip. */
+export function isManageSkipCode(code: unknown): code is string {
+  return typeof code === "string" && MANAGE_SKIP_CODES.has(code);
+}
+
+/** Return whether a per-item manage result is an expected skip rather than an error. */
+export function isManageItemSkipped(item: Record<string, unknown>): boolean {
+  return !item.ok && (item.skipped === true || isManageSkipCode(item.error));
+}
+
+export interface ManageSummary {
+  ok: boolean;
+  applied: number;
+  skipped: number;
+  failed: number;
+  compacted_bytes: number;
+  original_bytes: number;
+}
+
+/** Partition manage_context items mutually exclusively into applied, skipped, and failed. */
+export function summarizeManageItems(items: readonly Record<string, unknown>[]): ManageSummary {
+  let applied = 0;
+  let skipped = 0;
+  let failed = 0;
+  let compacted_bytes = 0;
+  let original_bytes = 0;
+  for (const item of items) {
+    if (item.ok) {
+      applied += 1;
+      if (typeof item.compacted_bytes === "number") compacted_bytes += item.compacted_bytes;
+      if (typeof item.original_bytes === "number") original_bytes += item.original_bytes;
+    } else if (isManageItemSkipped(item)) {
+      skipped += 1;
+    } else {
+      failed += 1;
+    }
+  }
+  return {
+    ok: failed === 0,
+    applied,
+    skipped,
+    failed,
+    compacted_bytes,
+    original_bytes,
+  };
+}
 export type Patch = { call_id: string; sha256: string; text: string };
 export type RecordItem = {
   call_id: string;

@@ -9,10 +9,12 @@ import {
   MAX_CHUNK_RECORDS,
   SUMMARY_TIMEOUT_MS,
   dropHiddenMessages,
+  isManageItemSkipped,
   ompInvocationArgs,
   prepareRequest,
   messageText,
   safeString,
+  summarizeManageItems,
   toolResultText,
   hash,
   type Candidate,
@@ -470,12 +472,14 @@ async function activateExtension(pi: ExtensionAPI, options: ExtensionOptions, st
     if (!Array.isArray(value.items)) return JSON.stringify(value);
     const items = value.items as Record<string, unknown>[];
     const applied = items.filter((item) => Boolean(item.ok));
-    const failed = items.filter((item) => !item.ok);
+    const skipped = items.filter((item) => isManageItemSkipped(item));
+    const failed = items.filter((item) => !item.ok && !isManageItemSkipped(item));
     const sumCount = applied.filter((item) => item.mode === "summarize").length;
     const hideCount = applied.length - sumCount;
     const parts: string[] = [];
     if (hideCount > 0) parts.push(`${hideCount} hide`);
     if (sumCount > 0) parts.push(`${sumCount} summarize`);
+    if (skipped.length > 0) parts.push(`${skipped.length} skipped`);
     if (failed.length > 0) parts.push(`${failed.length} failed`);
     const postTotal = applied.reduce(
       (sum, item) => sum + (typeof item.compacted_bytes === "number" ? item.compacted_bytes : 0),
@@ -503,6 +507,9 @@ async function activateExtension(pi: ExtensionAPI, options: ExtensionOptions, st
             ? ` · ${fmtBytePair(item.compacted_bytes, item.original_bytes)}`
             : "";
         lines.push(`- [${mode}] ${toolName}${hint}${size}`);
+      } else if (isManageItemSkipped(item)) {
+        const reason = typeof item.error === "string" ? item.error : "skipped";
+        lines.push(`- [skipped: ${reason}] ${toolName}${hint}`);
       } else {
         const err = typeof item.error === "string" ? item.error : "failed";
         lines.push(`- [failed: ${err}] ${toolName}${hint}`);
@@ -891,22 +898,8 @@ async function activateExtension(pi: ExtensionAPI, options: ExtensionOptions, st
         if (entry && typeof entry === "object") items.push(entry as Record<string, unknown>);
       }
     }
-    const appliedItems = items.filter((item) => Boolean(item.ok));
-    const applied = appliedItems.length;
-    const compactedBytes = appliedItems.reduce(
-      (sum, item) => sum + (typeof item.compacted_bytes === "number" ? item.compacted_bytes : 0),
-      0,
-    );
-    const originalBytes = appliedItems.reduce(
-      (sum, item) => sum + (typeof item.original_bytes === "number" ? item.original_bytes : 0),
-      0,
-    );
     return {
-      ok: applied === items.length,
-      applied,
-      failed: items.length - applied,
-      compacted_bytes: compactedBytes,
-      original_bytes: originalBytes,
+      ...summarizeManageItems(items),
       items,
     };
   }

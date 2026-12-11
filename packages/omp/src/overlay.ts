@@ -112,6 +112,11 @@ export function registerOverlay(
             };
             const finishMutation = async (res: any) => {
               if (!res?.ok) {
+                if (res?.skipped === true) {
+                  notice = res?.error ? `skipped: ${res.error}` : "skipped";
+                  tui?.requestRender?.();
+                  return;
+                }
                 if (res?.error === "version_conflict") {
                   notice = "version_conflict";
                   await reload();
@@ -139,6 +144,14 @@ export function registerOverlay(
                 notice = String(res?.error ?? "failed");
                 tui?.requestRender?.();
                 return;
+              }
+              if (res?.applied === 0 && Array.isArray(res?.items)) {
+                const firstSkip = res.items.find((item: any) => !item?.ok && item?.skipped === true);
+                if (firstSkip) {
+                  notice = firstSkip.error ? `skipped: ${firstSkip.error}` : "skipped";
+                  tui?.requestRender?.();
+                  return;
+                }
               }
               notice = "";
               await reload();
