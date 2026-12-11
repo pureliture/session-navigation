@@ -44,7 +44,8 @@ export const VERIFICATION_REJECTION_TTL_SECONDS = 1800;
 export { MANAGE_SKIP_CODES, isManageSkipCode };
 const SUMMARY_RECOVERABLE_REJECTIONS = new Set([
   "verification_failed",
-  ...MANAGE_SKIP_CODES,
+  "evidence_dominates",
+  "not_worthwhile",
 ]);
 
 type OmpApplyResult = Result & { skipped?: boolean };

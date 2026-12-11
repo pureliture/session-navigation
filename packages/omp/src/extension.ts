@@ -10,6 +10,7 @@ import {
   SUMMARY_TIMEOUT_MS,
   dropHiddenMessages,
   isManageItemSkipped,
+  partitionManageItems,
   ompInvocationArgs,
   prepareRequest,
   messageText,
@@ -471,9 +472,7 @@ async function activateExtension(pi: ExtensionAPI, options: ExtensionOptions, st
   function formatManageText(value: Reply): string {
     if (!Array.isArray(value.items)) return JSON.stringify(value);
     const items = value.items as Record<string, unknown>[];
-    const applied = items.filter((item) => Boolean(item.ok));
-    const skipped = items.filter((item) => isManageItemSkipped(item));
-    const failed = items.filter((item) => !item.ok && !isManageItemSkipped(item));
+    const { applied, skipped, failed } = partitionManageItems(items);
     const sumCount = applied.filter((item) => item.mode === "summarize").length;
     const hideCount = applied.length - sumCount;
     const parts: string[] = [];

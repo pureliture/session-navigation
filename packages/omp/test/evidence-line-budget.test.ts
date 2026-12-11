@@ -264,6 +264,18 @@ test("manage_context separates managed, skipped, and true failures across mixed,
     expect(mixedText).toContain("- [skipped: evidence_dominates] read dominant.txt");
     expect(mixedText).toContain("- [failed: not_found] missing");
 
+    const alreadyHidden = await tools.manage_context.execute(
+      "test-already-hidden",
+      { tool_call_ids: ["hideable"], action: "hide" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(alreadyHidden.details).toMatchObject({ ok: true, applied: 0, skipped: 1, failed: 0 });
+    const alreadyHiddenText = alreadyHidden.content[0].text as string;
+    expect(alreadyHiddenText.startsWith("0 managed (1 skipped)")).toBe(true);
+    expect(alreadyHiddenText).toContain("- [skipped: already_hidden] read");
+
     await events.session_shutdown();
   } finally {
     cleanup();
