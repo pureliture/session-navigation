@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -43,7 +43,8 @@ test("packed OMP package projects original, hidden, restored and summarized outg
     return stdout;
   }
   await command([process.execPath, "pm", "pack", "--destination", dir], packageDirectory);
-  const tarball = join(dir, "pureliterature-manage-context-omp-0.1.2.tgz");
+  const packedVersion = JSON.parse(readFileSync(join(packageDirectory, "package.json"), "utf8")).version;
+  const tarball = join(dir, `pureliterature-manage-context-omp-${packedVersion}.tgz`);
   expect(existsSync(tarball)).toBe(true);
   await command([process.execPath, "add", "--ignore-scripts", tarball], pluginsDirectory);
   const installed = join(pluginsDirectory, "node_modules/@pureliterature/manage-context-omp");
