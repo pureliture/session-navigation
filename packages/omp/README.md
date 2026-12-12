@@ -43,6 +43,10 @@ in chat history and are restored by Unhide without re-execution.
 The `/manage-context` TUI overlay offers the same operations interactively
 in the main session.
 
+![Illustrative /manage-context overlay render](https://raw.githubusercontent.com/pureliture/session-navigation/b57cfb1ba6739cdc246d5173c4aabb6c4281be29/docs/media/omp-manage-context.png)
+
+*Illustrative render of the `/manage-context` overlay — a synthetic example, not a screenshot of a live session.*
+
 Minimal flow:
 
 ```jsonc
