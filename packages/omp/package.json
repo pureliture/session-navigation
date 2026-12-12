@@ -1,6 +1,19 @@
 {
   "name": "@pureliterature/manage-context-omp",
   "version": "0.1.3",
+  "description": "Reversible request-side context management for OMP (@oh-my-pi/pi-coding-agent). Installs manage_context, hide_context, summarize_context, list_context_items, unhide_context, and the /manage-context TUI overlay.",
+  "keywords": [
+    "omp",
+    "oh-my-pi",
+    "pi-coding-agent",
+    "manage-context",
+    "context-management",
+    "session-navigation"
+  ],
+  "homepage": "https://github.com/pureliture/session-navigation#omp-oh-my-pi-extension",
+  "bugs": {
+    "url": "https://github.com/pureliture/session-navigation/issues"
+  },
   "license": "MIT",
   "type": "module",
   "omp": {
