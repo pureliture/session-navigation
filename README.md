@@ -95,10 +95,10 @@ The durable fix requires host support. See the draft upstream API proposal at `d
 ### OMP (oh-my-pi) extension
 
 Tested with `@oh-my-pi/pi-coding-agent` **18.18.3** and **Bun 1.4.4**.
-Requires Bun **>=1.4.4**, the oldest verified Bun runtime. After npm publication:
+Requires Bun **>=1.4.4**, the oldest verified Bun runtime:
 
 ```bash
-omp plugin install @pureliterature/manage-context-omp@0.1.1
+omp plugin install @pureliterature/manage-context-omp
 ```
 
 Before publication or for development, build and install the checkout:
@@ -116,10 +116,9 @@ omp --extension "$PWD/packages/omp"
 ```
 
 For a packed local archive, run `bun pm pack` in `packages/omp`, then
-`bun add /absolute/path/to/pureliterature-manage-context-omp-0.1.1.tgz` in `~/.omp/plugins` (create
+`bun add /absolute/path/to/pureliterature-manage-context-omp-<version>.tgz` in `~/.omp/plugins` (create
 that directory first). Restart OMP and check `omp plugin list`. OMP 18.18.3
-does **not** accept local tarballs via `omp plugin install`. No npm publication
-is claimed by these preparation instructions.
+does **not** accept local tarballs via `omp plugin install`.
 
 Before migrating, remove/disable the old manually copied
 `~/.omp/agent/extensions/session-navigation.ts` in every affected profile; an
@@ -132,28 +131,31 @@ See [OMP packaging and migration](packages/omp/README.md) for packed-archive ins
 ### Hermes plugin
 
 Requires **Hermes >=0.20.1** (API-availability floor; live verification used the
-newer source below). After catalog approval:
+newer source below). Install from the official Hermes plugin catalog (catalog key
+`session-navigation`; installed manifest ID `manage-context`):
 
 ```bash
-hermes plugins install manage-context
+hermes plugins install session-navigation
+hermes plugins enable manage-context
+hermes config set plugins.entries.manage-context.settings.enabled true
 ```
 
-Until approval, install the public Git repository as below. The catalog and Git
+Or install directly from the public Git repository at a reviewed 40-character commit SHA. The catalog and Git
 routes both use `hermes-plugin/`, not the repository root or the Python wheel.
 
 Live ACP verification used Hermes source commit `cdf7ea4d0893e3cdd4ea9b2c12a554bda1164dd8` (earlier plugin tests used `109fd8161a509db5a00942152ba48882e446e8b0`). The `hermes-plugin/` directory contains the standalone manifest, loader, MIT LICENSE, `THIRD_PARTY_NOTICES.md`, and vendored Python engine/adapter. Hermes requires Python through its own managed runtime; Paseo and OMP do not. No shared CLI installation is needed.
 
 ```bash
-hermes plugins install pureliture/session-navigation/hermes-plugin --ref main --no-enable
+hermes plugins install pureliture/session-navigation/hermes-plugin --ref <REVIEWED_40_CHAR_SHA> --no-enable
 hermes plugins enable manage-context
 hermes config set plugins.entries.manage-context.settings.enabled true
 ```
 
-Install and enable it in the intended Hermes profile. For a pinned installation, replace `--ref main` with a reviewed **40-character commit SHA**. Host-level plugin activation and the plugin's `settings.enabled` are separate. The latter defaults to `false`: until enabled, tools return `disabled` and do not record or modify requests. Start a new session after configuration. If a gateway is running, follow the host's restart instructions.
+Install and enable it in the intended Hermes profile. Use a reviewed **40-character commit SHA** with `--ref` for reproducible direct-Git installs. Host-level plugin activation and the plugin's `settings.enabled` are separate. The latter defaults to `false`: until enabled, tools return `disabled` and do not record or modify requests. Start a new session after configuration. If a gateway is running, follow the host's restart instructions.
 
 `hermes-plugin/vendor/` contains the engine and adapter's runtime copies. With `python_runtime: external`, the repository's `pyproject.toml` is not installed into Hermes's shared environment. Installing a Python wheel alone does not register the Hermes plugin.
 
-After updating, restart any running **Hermes gateway completely**, as well as reopening the CLI. Plugin reload does not clear Python's global `session_navigation` / `session_navigation_hermes` module cache. If the fingerprint of already loaded engine or adapter source differs from the deployed vendor copy, the plugin refuses to load and asks for a restart. Other versions installed in the shared environment are subject to the same check; the plugin does not forcibly replace those modules. Subdirectory admission validation passes, but catalog approval is still pending; see [distribution](#distribution-and-publication). For an older root installation, preserve state and reinstall from the subdirectory as described in [the Hermes guide](docs/hermes-plugin.md).
+After updating, restart any running **Hermes gateway completely**, as well as reopening the CLI. Plugin reload does not clear Python's global `session_navigation` / `session_navigation_hermes` module cache. If the fingerprint of already loaded engine or adapter source differs from the deployed vendor copy, the plugin refuses to load and asks for a restart. Other versions installed in the shared environment are subject to the same check; the plugin does not forcibly replace those modules. The `hermes-plugin/` catalog entry is merged in `NousResearch/hermes-agent` and updates land via pinned SHA-bump PRs; see [distribution](#distribution-and-publication). For an older root installation, preserve state and reinstall from the subdirectory as described in [the Hermes guide](docs/hermes-plugin.md).
 
 ### Upgrade / migration
 
@@ -178,6 +180,8 @@ After updating, restart any running **Hermes gateway completely**, as well as re
 
 ## Usage
 
+Installing the **OMP** or **Hermes** plugin registers five context tools (`manage_context`, `hide_context`, `summarize_context`, `list_context_items`, and `unhide_context`), plus `/manage-context` (interactive TUI overlay) in OMP and `/nav` in Hermes.
+
 In Paseo, use Hide / Summarize / Unhide on rows and inspect originals and replacements in Preview. OMP's `/manage-context` opens an interactive list. In Hermes, use these commands in the same conversation:
 
 ```text
@@ -195,8 +199,13 @@ After completing a unit of work, the agent can select results that are no longer
 
 ```text
 list_context_items({view: "candidates", limit: 30})
-manage_context({tool_call_ids: ["selected-id-1", "selected-id-2"], action: "hide"})
+manage_context({tool_call_ids: ["selected-id-1"], action: "hide", keep_lines: ["AssertionError"]})
+manage_context({tool_call_ids: ["selected-id-2"], action: "auto"})
+manage_context({tool_call_ids: ["selected-id-3"], action: "summarize"})
+unhide_context({item_id: "<item_id>"})
 ```
+
+- `manage_context` cleans chosen `tool_call_ids` (`hide`, `auto`, or `summarize`; `keep_lines` retains single-line substrings on `hide` only), `unhide_context` restores originals by `item_id` without re-execution, and `hide_context` / `summarize_context` act on a single `tool_call_id`.
 
 - A nonempty list of IDs is required, with no count limit. This is not a tool for summarizing an entire session at once.
 - The candidate list is a discovery tool that shows visible eligible results newest first. Eligible IDs outside the list can also be selected.
@@ -262,16 +271,16 @@ is the single read-only parity check also used by the Python suite. The Python p
 
 ## Distribution and publication
 
-The project release, Paseo npm package, and Hermes catalog entry target **0.1.0**;
-the OMP npm package targets **0.1.1**. This is not a claim that packages are
-published or catalog entries approved. Release only a reviewed, merged commit.
+The Paseo npm package is at **0.1.1**, the Hermes catalog entry is at **0.1.0**,
+and the OMP package is at **0.1.3** in this repository (`latest` on npm is
+**0.1.2** until `0.1.3` is published). Release only a reviewed, merged commit.
 There is no automated GitHub Actions publishing workflow.
 
-| Host | 현재 공개 경로 또는 release candidate channel | 설치 명령 |
+| Host | Distribution channel | Install command |
 | --- | --- | --- |
-| OMP | Public npm `@pureliterature/manage-context-omp@0.1.1` | `omp plugin install @pureliterature/manage-context-omp@0.1.1` |
+| OMP | Public npm `@pureliterature/manage-context-omp` | `omp plugin install @pureliterature/manage-context-omp` |
 | Paseo | [Reviewed Paseo listing](https://paseo.sh/plugins/pureliture/session-navigation) | `paseo plugin add pureliture/session-navigation` |
-| Hermes | Official plugin catalog, `subdir: hermes-plugin` at a full 40-character SHA | `hermes plugins install manage-context` |
+| Hermes | Official plugin catalog (`session-navigation`, `subdir: hermes-plugin` at a full 40-character SHA) | `hermes plugins install session-navigation` |
 
 Both npm packages bundle their worker/core and include MIT LICENSE. The core
 workspace package stays private. Paseo's runtime plugin ID remains `paseo-plugin`
@@ -286,7 +295,7 @@ with zero runtime private-import warnings; competing `llm_request` middlewares
 remain unobservable through public APIs, so safe coexistence is not guaranteed.
 The repository root is no longer a plugin installation unit. Its fixture corpus
 still produces dangerous scanner findings; no strings were concealed or scanner
-rules bypassed to obtain the subdirectory result. A passing validator does not guarantee catalog admission.
+rules bypassed to obtain the subdirectory result. Catalog updates land via reviewed 40-character SHA-bump PRs.
 
 See [the release checklist](docs/release/checklist.md),
 [Paseo listing update guide](docs/release/paseo-submission.md),

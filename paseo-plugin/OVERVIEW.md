@@ -8,7 +8,9 @@ Previewing does not change the chat and does not require an adapter. Text previe
 
 ## Keep the original when you hide a long result
 
-With a compatible Oh My Pi or Hermes adapter, you can **Hide** or **Summarize** eligible results to shorten what goes into the next request. **Preview** shows the original and the shorter text that will go to the AI. Choose **Unhide** to put the original back in the AI's context without running the tool again. The original stays in the chat history; Hide does not erase sensitive data.
+With the optional Oh My Pi or Hermes adapter installed, both you and the agent can shorten eligible tool outputs while keeping originals in chat history. Installing either adapter adds the `manage_context` tool (alongside `hide_context`, `summarize_context`, `list_context_items`, and `unhide_context`), plus `/manage-context` in Oh My Pi and `/nav` in Hermes.
+
+Use **Hide** (deterministic rules) or **Summarize** (session model) from Paseo or through `manage_context` to reduce what goes into the next model request. **Preview** shows both the shorter text sent to the model and the preserved original. Choose **Unhide** (or `unhide_context`) to restore the original without running the tool again. Hide does not erase sensitive data. See the [OMP and Hermes setup guide](https://github.com/pureliture/session-navigation#installation) to set up an adapter.
 
 ## Requirements and data
 

@@ -19,7 +19,7 @@
   <a href="#사용법">사용법</a> ·
   <a href="#데이터와-안전-경계">데이터와 안전</a> ·
   <a href="#구조">구조</a> ·
-  <a href="#배포--게시-계획">배포</a>
+  <a href="#배포--게시-현황">배포</a>
 </p>
 
 </div>
@@ -32,9 +32,9 @@
 Paseo의 우측 Explorer 패널, OMP(oh-my-pi) 확장, Hermes 플러그인에서 사용합니다.
 원본 대화 기록을 삭제하지 않고 **모델에 보내는 요청 사본만** 바꿉니다.
 
-현재 소스 체크아웃으로 설치할 수 있습니다. npm·PyPI·공식 플러그인 카탈로그에
-게시된 릴리스가 있다는 뜻은 아닙니다. 아래 Git 설치 예시는 이 기능이 `main`에
-병합된 뒤를 기준으로 하며, 재현 가능한 설치에는 검토한 커밋이나 릴리스 태그를 사용하세요.
+Paseo 레지스트리, npm(`@pureliterature/manage-context-omp`), 공식 Hermes 플러그인
+카탈로그(`session-navigation`) 또는 소스 체크아웃에서 설치할 수 있습니다. 직접 Git
+설치 시 재현 가능한 설치에는 검토한 40자리 커밋 SHA나 릴리스 태그를 사용하세요.
 
 | 사용자가 겪는 문제 | Session Navigation의 방식 |
 | --- | --- |
@@ -111,20 +111,19 @@ SDK와 실제 검증 대상은 **Paseo 0.15.3**이며 manifest는 `>=0.15.3`을 
 내장 TypeScript Worker를 사용하므로 Python은 필요하지 않습니다.
 
 Paseo 설정 최상위에 `pluginsEnabled: true`를 지정하고 데몬을 재시작하세요.
-npm 게시와 레지스트리 승인 이후의 표준 설치는 다음과 같습니다.
+공식 Paseo 레지스트리에서 설치하는 표준 명령은 다음과 같습니다.
 
 ```bash
 paseo plugin add pureliture/session-navigation
 ```
 
-레지스트리 승인 전에는 게시된 npm 버전을 직접 지정합니다.
+npm 버전을 직접 지정하려면 다음과 같이 설치합니다.
 
 ```bash
-paseo plugin add npm:@pureliterature/session-navigation-paseo@0.1.0
+paseo plugin add npm:@pureliterature/session-navigation-paseo@0.1.1
 ```
 
-이 문서는 게시·승인이 완료됐다는 뜻이 아닙니다. npm 게시 전에는 소스 체크아웃에서
-의존성을 설치한 후 플러그인 디렉터리를 사용하세요. Git 폴더 직접 설치는 필요한
+소스 체크아웃에서 개발 설치할 때는 의존성을 설치한 후 플러그인 디렉터리를 사용하세요. Git 폴더 직접 설치는 필요한
 `yaml` 런타임 의존성을 설치하지 않으므로 지원하지 않습니다. UI의 기존 상태를
 보존하기 위해 내부 ID는 `paseo-plugin`으로 유지합니다. Hide/Summarize에는 세션
 호스트의 어댑터가 필요합니다.
@@ -171,16 +170,16 @@ synthetic scroll/wheel 이벤트)로 older-history pagination을 유도하는 �
 ### OMP(oh-my-pi) npm 패키지 확장
 
 `@oh-my-pi/pi-coding-agent` **18.18.3**, Bun **1.4.4**에서 검증했습니다.
-Bun 최소 요구 버전은 검증된 최저 버전인 **1.4.4**입니다. npm 게시 후:
+Bun 최소 요구 버전은 검증된 최저 버전인 **1.4.4**입니다.
 
 ```bash
-omp plugin install @pureliterature/manage-context-omp@0.1.1
+omp plugin install @pureliterature/manage-context-omp
 ```
 
-게시 전 개발 설치는 `bun run packages/omp/build.ts` 후
+개발 설치는 `bun run packages/omp/build.ts` 후
 `omp plugin install "$PWD/packages/omp"`로 합니다. OMP 18.18.3은 로컬 tarball을
-직접 받지 않습니다. 패킹한 `pureliterature-manage-context-omp-0.1.1.tgz`는
-해당 프로필의 `~/.omp/plugins`에서 `bun add /absolute/path/to/pureliterature-manage-context-omp-0.1.1.tgz`로
+직접 받지 않습니다. 패킹한 `pureliterature-manage-context-omp-<version>.tgz`는
+해당 프로필의 `~/.omp/plugins`에서 `bun add /absolute/path/to/pureliterature-manage-context-omp-<version>.tgz`로
 설치하고 OMP를 재시작하세요. Python과 별도 core 게시물은 필요하지 않습니다.
 
 이전 Python-spawning 사본인 **`~/.omp/agent/extensions/session-navigation.ts`를 모든 해당
@@ -193,8 +192,15 @@ upstream **pi**와의 호환성은 검증하지 않았습니다.
 ### Hermes Python 플러그인
 
 최소 요구 버전은 **Hermes >=0.20.1**입니다(API 제공 시점 기준이며 해당 구버전의 live acceptance는 별도 검증하지 않았습니다).
-카탈로그 승인 후에는 `hermes plugins install manage-context`으로 설치합니다.
-승인 전에는 아래 Git 설치를 사용하세요. wheel 설치만으로 호스트에 등록되지는 않습니다.
+공식 Hermes 플러그인 카탈로그에서 설치할 때는 카탈로그 키 `session-navigation`으로 설치하고, 플러그인 manifest ID `manage-context`로 활성화합니다.
+
+```bash
+hermes plugins install session-navigation
+hermes plugins enable manage-context
+hermes config set plugins.entries.manage-context.settings.enabled true
+```
+
+Git 저장소에서 직접 설치할 때는 아래와 같이 `hermes-plugin/` 하위 디렉터리와 검토한 40자리 커밋 SHA를 사용하세요. wheel 설치만으로 호스트에 등록되지는 않습니다.
 
 실제 ACP 검증에는 Hermes 소스 `cdf7ea4d0893e3cdd4ea9b2c12a554bda1164dd8`을,
 이전 플러그인 검사에는 `109fd8161a509db5a00942152ba48882e446e8b0`을 사용했습니다.
@@ -202,12 +208,12 @@ upstream **pi**와의 호환성은 검증하지 않았습니다.
 Python은 Hermes 자체 관리 런타임으로 제공하며 공통 CLI 설치는 필요하지 않습니다.
 
 ```bash
-hermes plugins install pureliture/session-navigation/hermes-plugin --ref main --no-enable
+hermes plugins install pureliture/session-navigation/hermes-plugin --ref <REVIEWED_40_CHAR_SHA> --no-enable
 hermes plugins enable manage-context
 hermes config set plugins.entries.manage-context.settings.enabled true
 ```
 
-원하는 Hermes 프로필에서 설치·활성화하세요. 고정 설치에는 `--ref main` 대신 검토한
+원하는 Hermes 프로필에서 설치·활성화하세요. 재현 가능한 직접 Git 설치에는 검토한
 **40자리 커밋 SHA**를 사용합니다. 호스트 활성화와 내부 `settings.enabled`는 별개입니다.
 내부 설정은 기본 `false`이며 비활성 상태에서는 도구가 `disabled`를 반환하고 요청을 기록하거나
 변경하지 않습니다. 설정 후 새 세션을 시작하세요.
@@ -218,7 +224,7 @@ Python wheel만 설치해서는 Hermes 플러그인이 등록되지 않습니다
 업데이트 후 CLI와 **Hermes gateway를 완전히 재시작**해야 합니다. 단순 plugin reload는
 Python 모듈 캐시를 비우지 않습니다. 로드된 소스와 vendor의 fingerprint가 다르면 플러그인은
 로드를 거부하며 재시작을 요청하고 다른 설치본을 강제로 덮어쓰지 않습니다.
-`hermes-plugin/`의 admission 검증은 통과하지만 카탈로그 승인은 아직 대기 중입니다.
+`hermes-plugin/` 카탈로그 항목은 `NousResearch/hermes-agent`에 병합되어 있으며 업데이트는 고정 SHA bump PR로 반영됩니다.
 이전 루트 설치는 상태 DB를 보존하고 하위 디렉터리 경로로 다시 설치하세요([안내](hermes-plugin.md)).
 
 ### 업그레이드 / 마이그레이션
@@ -241,8 +247,9 @@ Python 모듈 캐시를 비우지 않습니다. 로드된 소스와 vendor의 fi
 
 ## 사용법
 
-Paseo에서는 행의 Hide / Summarize / Unhide를 사용하고 Preview에서 원본과 대체문을 확인합니다.
-OMP의 `/manage-context`는 대화형 목록을 엽니다. Hermes에서는 다음 명령을 같은 대화에서 사용합니다.
+OMP 또는 Hermes 플러그인을 설치하면 5개의 컨텍스트 도구(`manage_context`, `hide_context`, `summarize_context`, `list_context_items`, `unhide_context`)가 함께 등록되며, OMP에서는 `/manage-context` 대화형 오버레이를, Hermes에서는 `/nav` 명령을 사용할 수 있습니다.
+
+Paseo에서는 행의 Hide / Summarize / Unhide를 사용하고 Preview에서 원본과 대체문을 확인합니다. OMP의 `/manage-context`는 대화형 목록을 엽니다. Hermes에서는 다음 명령을 같은 대화에서 사용합니다.
 
 ```text
 /nav list
@@ -260,8 +267,13 @@ OMP의 `/manage-context`는 대화형 목록을 엽니다. Hermes에서는 다�
 
 ```text
 list_context_items({view: "candidates", limit: 30})
-manage_context({tool_call_ids: ["선택한-id-1", "선택한-id-2"], action: "hide"})
+manage_context({tool_call_ids: ["선택한-id-1"], action: "hide", keep_lines: ["AssertionError"]})
+manage_context({tool_call_ids: ["선택한-id-2"], action: "auto"})
+manage_context({tool_call_ids: ["선택한-id-3"], action: "summarize"})
+unhide_context({item_id: "<item_id>"})
 ```
+
+- `manage_context`는 선택한 `tool_call_ids`를 정리하며(`hide`, `auto`, `summarize`; `keep_lines`는 `hide` 전용으로 한 줄 부분 문자열 보존), `unhide_context`는 도구 재실행 없이 `item_id`로 원본을 복원하고, `hide_context` / `summarize_context`는 단일 `tool_call_id`를 처리합니다.
 
 - 비어 있지 않은 ID 목록이 필수이며 개수 상한은 없습니다. 세션 전체를 한 번에 요약하는 도구가 아닙니다.
 - 후보 목록은 보이는 적격 결과를 최신순으로 보여주는 발견 도구입니다. 목록 밖의 적격 ID도 선택할 수 있습니다.
@@ -335,18 +347,17 @@ Python 원본은 `src/session_navigation/`와 `adapters/hermes/`에 유지합니
 `__pycache__`를 제거한 뒤 `diff -ru`로 비교하세요.
 Python 패키지는 wheel/sdist가 빌드되지만 PyPI 게시 자동화는 아직 없습니다.
 
-## 배포 / 게시 계획
+## 배포 / 게시 현황
 
-프로젝트 릴리스, Paseo npm 패키지, Hermes 카탈로그 항목은 **0.1.0**을 대상으로 하고,
-OMP npm 패키지는 **0.1.1**을 대상으로 합니다. 아래 경로는 게시·승인 완료를 주장하지 않습니다.
+Paseo npm 패키지는 **0.1.1**, Hermes 카탈로그 항목은 **0.1.0**, 저장소의
+OMP 패키지는 **0.1.3**(npm `latest`는 **0.1.2**)입니다. 자동 게시 워크플로는 없습니다.
 
-- **OMP:** npm `@pureliterature/manage-context-omp@0.1.1`.
-- **Paseo:** npm `@pureliterature/session-navigation-paseo@0.1.0` 게시 후 검토 레지스트리
-  `pureliture/session-navigation`으로 제출합니다. MIT LICENSE와 내장 Worker가 tarball에 포함됩니다.
-- **Hermes:** 공식 카탈로그에서 `subdir: hermes-plugin`과 **40자리 SHA**를 고정합니다.
+- **OMP:** npm `@pureliterature/manage-context-omp` (`omp plugin install @pureliterature/manage-context-omp`).
+- **Paseo:** [Paseo 레지스트리 `pureliture/session-navigation`](https://paseo.sh/plugins/pureliture/session-navigation) (`paseo plugin add pureliture/session-navigation`) 및 npm `@pureliterature/session-navigation-paseo@0.1.1`. MIT LICENSE와 내장 Worker가 포함됩니다.
+- **Hermes:** 공식 카탈로그 키 `session-navigation` (`hermes plugins install session-navigation`, `subdir: hermes-plugin` + **40자리 SHA** 고정).
   다섯 도구, `post_api_request`/`subagent_start` 훅,
   `llm_request`/`tool_request` 미들웨어 및 `>=0.20.1`을 선언합니다.
-  커밋된 `hermes-plugin/`에 대한 의존성 준비 포함 validate는 런타임 private import 경고 없이 통과합니다. 다만 공개 middleware 열거 API 부재로 다른 `llm_request` middleware와의 안전한 공존이나 배타적 소유권은 보장되지 않으며, 카탈로그 등재에는 사람의 심사가 필요합니다.
+  커밋된 `hermes-plugin/`에 대한 의존성 준비 포함 validate는 런타임 private import 경고 없이 통과합니다. 다만 공개 middleware 열거 API 부재로 다른 `llm_request` middleware와의 안전한 공존이나 배타적 소유권은 보장되지 않으며, 카탈로그 핀 갱신에는 사람의 심사가 필요합니다.
   저장소 루트는 더 이상 설치 단위가 아니며 fixture의 dangerous scanner 결과도 그대로입니다.
   탐지 문자열을 숨기거나 scanner 규칙을 우회하지 않았습니다.
 

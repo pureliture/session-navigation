@@ -56,7 +56,8 @@ Automatic cleanup reminders may also force a `manage_context` call for you when 
 ```jsonc
 // 1) Discover candidates, 2) batch-clean, 3) restore if needed
 list_context_items({view: "candidates"})
-manage_context({tool_call_ids: ["<id>", "<id>"], action: "auto", keep_lines: ["<line to keep>"]})
+manage_context({tool_call_ids: ["<id>"], action: "hide", keep_lines: ["<line to keep>"]})  // keep_lines: hide only
+manage_context({tool_call_ids: ["<id>", "<id>"], action: "auto"})
 unhide_context({item_id: "<id>"})   // or: /nav unhide <id>
 ```
 
