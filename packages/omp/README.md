@@ -7,22 +7,49 @@ originals without re-execution. Only outgoing request copies are changed.
 ## Install
 
 Requires **Bun >=1.4.4** (1.4.4 is tested; older Bun releases are unverified).
-OMP가 실제로 로드한 SQLite **3.51.3 이상**이 필요합니다. 상태 DB가 DELETE
-모드여도 같은 기준을 적용합니다. WAL 수정이 백포트된 SQLite 3.44.6과 3.50.7도
-이 최소 버전 정책에서는 허용하지 않습니다. 버전을 확인할 수 없거나 지원하지
-않으면 manage-context는 활성화되지 않으며 모델 요청을 차단합니다. 이전에
-숨긴 컨텍스트를 동의 없이 원문으로 전송하지 않기 위한 동작입니다.
-macOS에서 Bun은 기본적으로 시스템 SQLite를 사용합니다. 새 SQLite를 설치하는
-것만으로는 선택되지 않으며, OMP가 첫 SQLite DB를 열기 전에 지정해야 합니다.
-manage-context Worker에서는 나중에 바꿀 수 없습니다. 플랫폼별 동작은
-https://bun.sh/docs/runtime/sqlite 를 참조하세요.
-After npm publication:
+The SQLite version actually loaded by OMP must be **3.51.3 or newer**; the
+same minimum applies even when the state DB is in DELETE mode. SQLite 3.44.6
+and 3.50.7, which carry the WAL fix backports, are not accepted under this
+minimum-version policy. If the version cannot be determined or is
+unsupported, manage-context does not activate and blocks model requests, so
+previously hidden context is never sent in original form without consent. On
+macOS, Bun uses the system SQLite by default; installing a newer SQLite alone
+does not select it, and it must be specified before OMP opens its first
+SQLite DB — it cannot be changed later in the manage-context Worker. See
+https://bun.sh/docs/runtime/sqlite for platform-specific behavior.
 
 ```sh
-omp plugin install @pureliterature/manage-context-omp@0.1.1
+omp plugin install @pureliterature/manage-context-omp
 ```
 
-This release preparation does not claim npm publication has occurred.
+## What you get (`manage_context` tools & `/manage-context`)
+
+Installing the package registers five tools (main sessions only; subagents
+are unsupported). Only outgoing request copies are changed — originals stay
+in chat history and are restored by Unhide without re-execution.
+
+- `manage_context` — batch-clean agent-chosen results: `action: "hide"`
+  (deterministic rules), `"summarize"` (session LLM), or `"auto"` (summary
+  with rule fallback); `keep_lines` keeps single-line substrings (hide only,
+  1024 bytes per target).
+- `hide_context` — hide one result (`tool_call_id`) with rule excerpts; no LLM.
+- `summarize_context` — summarize one result (`tool_call_id`) with the
+  session LLM; no rule fallback.
+- `list_context_items` — list session items to find ids: `view: "candidates"`
+  for cleanup candidates, `"items"` for all items (`query`, `limit` optional).
+- `unhide_context` — restore an original by `item_id` without re-executing
+  the tool.
+
+The `/manage-context` TUI overlay offers the same operations interactively
+in the main session.
+
+Minimal flow:
+
+```jsonc
+list_context_items { "view": "candidates" }                       // 1. find ids
+manage_context     { "action": "auto", "tool_call_ids": ["<id>"] }  // 2. clean
+unhide_context     { "item_id": "<id>" }                           // 3. restore if needed
+```
 
 ## Build and install from source
 
@@ -46,7 +73,7 @@ into OMP's plugin dependency directory, then restart OMP:
 ```sh
 mkdir -p "$HOME/.omp/plugins"
 cd "$HOME/.omp/plugins"
-bun add /absolute/path/to/pureliterature-manage-context-omp-0.1.1.tgz
+bun add /absolute/path/to/pureliterature-manage-context-omp-<version>.tgz
 omp plugin list
 ```
 

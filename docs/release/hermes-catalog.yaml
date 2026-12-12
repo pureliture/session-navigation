@@ -1,29 +1,29 @@
-# Draft: replace the SHA placeholder after the release-prep changes are merged.
-# Target file in NousResearch/hermes-agent: plugin-catalog/manage-context.yaml
-name: manage-context
-title: Manage Context
+# Mirror of the merged upstream entry in NousResearch/hermes-agent:
+# plugin-catalog/session-navigation.yaml (PR #161061, merged 2026-12-11).
+# The pinned source SHA below (3355b1f…) is the session-navigation release
+# the catalog installs from `subdir: hermes-plugin`. Keep this mirror in sync
+# when the upstream pin is bumped; the description additionally names all
+# five tools and the /nav command.
+name: session-navigation
+title: Session navigation
 repo: https://github.com/pureliture/session-navigation
-sha: <FILL_AFTER_MERGE>
+sha: 3355b1fa681b1229090a48b5a2721b5edf597ee3
 subdir: hermes-plugin
-description: >-
-  Reversible request-side context management using deterministic Hide, session-model
-  Summarize and exact Unhide. Disclosure: stores selected session originals and
-  replacements in local SQLite; Summarize sends selected originals through the
-  configured Hermes model provider. Uses only public Hermes plugin surfaces. No
-  telemetry, credential-file access or self-updater.
+description: "Reversible request-side context management for Hermes sessions: deterministic Hide, session-model Summarize and exact Unhide via hide_context, summarize_context, unhide_context, batch manage_context (auto/hide/summarize) and list_context_items, plus the /nav command. Disclosure — stores selected session originals and replacements in local SQLite under the active profile's plugin-data (sharing with a local Paseo host only when share_with_paseo is turned on); Summarize, and a short cleanup-intent check on user turns, send text through the configured Hermes model provider; when enabled it can force the model to call manage_context to clean up old tool outputs; mid-session hide, summarize and unhide edits invalidate the provider prompt cache from the first changed position onward (batched to mitigate). No telemetry."
 maintainer: pureliture
 tier: community
 category: memory
 requires_hermes: ">=0.20.1"
 version: "0.1.0"
-docs_url: https://github.com/pureliture/session-navigation/blob/main/docs/hermes-plugin.md
+docs_url: https://github.com/pureliture/session-navigation/blob/3355b1fa681b1229090a48b5a2721b5edf597ee3/docs/hermes-plugin.md
 readme: false
 platforms: []
 known_issues:
-  - Competing `llm_request` middlewares cannot be enumerated via a public Hermes API; safe coexistence and exclusive rewrite ownership are not guaranteed.
-  - Local `next ≈` footer token estimates are rough Unicode-aware approximations (display-only) and may drift from actual model tokenization or future Hermes releases.
+  - Competing llm_request middlewares cannot be enumerated via a public Hermes API; safe coexistence and exclusive rewrite ownership are not guaranteed.
+  - Mid-session Hide/Summarize/Unhide request-copy edits invalidate the provider prompt-cache prefix from the first changed position onward; cleanup reminders are batched to mitigate overhead.
+  - Local next approximation footer token estimates are rough Unicode-aware approximations (display-only) and may drift from actual model tokenization or future Hermes releases.
   - Requires both host activation and settings.enabled true; settings default to false.
-  - Local state must be shared with Paseo; cross-machine synchronization is not provided.
+  - Local SQLite state is isolated per Hermes profile by default; opt-in sharing with Paseo (settings.share_with_paseo or SESSION_NAVIGATION_STATE_PATH) is local-only and cross-machine synchronization is not provided.
 capabilities:
   provides_tools:
     - hide_context

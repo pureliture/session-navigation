@@ -2,7 +2,7 @@ name: manage-context
 version: 0.1.0
 manifest_version: 1
 requires_hermes: ">=0.20.1"
-description: Request-side tool-result summarization for Hermes sessions. Replaces large already-transmitted tool results with short summaries on the outgoing request copy only; the model restores originals through unhide_context.
+description: Reversible request-side context management for Hermes sessions. Provides manage_context, hide_context, summarize_context, list_context_items, unhide_context, and the /nav command to hide or summarize large tool results on outgoing request copies only while keeping originals restorable.
 author: Session Navigation Contributors
 license: MIT
 homepage: https://github.com/pureliture/session-navigation

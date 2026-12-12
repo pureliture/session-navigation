@@ -7,15 +7,21 @@ release. Recorded live checks used Hermes source
 
 ## Install
 
-After official catalog approval:
+The plugin is listed in the official Hermes plugin catalog (merged
+2026-12-11, PR #161061, merge `541b1c09…`, pinned source
+`3355b1fa681b1229090a48b5a2721b5edf597ee3`):
 
 ```sh
-hermes plugins install manage-context
+hermes plugins install session-navigation
 hermes plugins enable manage-context
 hermes config set plugins.entries.manage-context.settings.enabled true
 ```
 
-Until catalog approval, install the public repository at a reviewed commit:
+Catalog key vs manifest ID: the catalog installs under the key
+`session-navigation`, while the plugin manifest ID is `manage-context` —
+hence `install session-navigation` but `enable manage-context`.
+
+Direct-Git install of the public repository at a reviewed commit:
 
 ```sh
 hermes plugins install pureliture/session-navigation/hermes-plugin --ref <REVIEWED_40_CHAR_SHA> --no-enable
@@ -28,6 +34,36 @@ Do this in the intended Hermes profile. Host activation and the plugin's
 storage is the default (`share_with_paseo` defaults to `false`). Start a new
 session after enabling. Fully restart Hermes **and its gateway** after updating:
 a reload cannot replace already imported Python modules.
+
+### What you get (`manage_context` tools & `/nav`)
+
+Five tools are registered:
+
+- `manage_context({tool_call_ids: [...], action: "auto"|"hide"|"summarize", keep_lines?: [...]})`
+  — batch-clean agent-chosen tool results (`auto` = session-LLM summary with rule fallback,
+  `hide` = rules only, `summarize` = session LLM; `keep_lines` keeps single-line substrings visible, hide only).
+- `list_context_items({})` — list stored results; `list_context_items({view: "candidates"})`
+  discovers visible cleanup IDs (optional `query`/`limit`, default limit 30).
+- `hide_context` — rule-hide one tool result.
+- `summarize_context` — LLM-summarize one tool result via the session model.
+- `unhide_context` — restore the exact original by item id, without rerunning the host tool.
+
+`/nav` is the text fallback in the same conversation:
+`/nav [list|hide <id>|unhide <id>|rehide <id>|summarize <id>|manage [auto|hide|summarize] <ids...>]`,
+plus `/nav hide-msg <N>` / `/nav unhide-msg <N>` for prompt/response messages (hide only).
+Automatic cleanup reminders may also force a `manage_context` call for you when cleanup is allowed.
+
+```jsonc
+// 1) Discover candidates, 2) batch-clean, 3) restore if needed
+list_context_items({view: "candidates"})
+manage_context({tool_call_ids: ["<id>"], action: "hide", keep_lines: ["<line to keep>"]})  // keep_lines: hide only
+manage_context({tool_call_ids: ["<id>", "<id>"], action: "auto"})
+unhide_context({item_id: "<id>"})   // or: /nav unhide <id>
+```
+
+State is profile-isolated by default (`share_with_paseo` defaults to `false`);
+sharing with a local Paseo host is opt-in only.
+
 
 For ACP/Paseo sessions, Hermes does not use the top-level `toolsets` list. Add
 the plugin toolset to the ACP platform explicitly:
@@ -67,66 +103,78 @@ provider, subject to the 32,768-byte cap. There is no separate summarization
 account or model fallback. Explicit Summarize upgrades a rule Hide, reuses an
 accepted summary without another call, and retries factual validation once.
 A failed upgrade returns an error and preserves the existing Hide replacement.
-`manage_context(action="auto")`는 모든 결과를 모델에 보내지 않는다. 4 KiB 미만
-결과는 `small_result`로 규칙 숨김하고, 그보다 큰 결과도 prompt token 사용량과
-context window가 모두 측정되어 utilization이 50% 이상일 때만 모델 경로의 후보가
-된다. 사용량이 없거나 낮으면 `low_context_pressure`, production sequence
-summarizer가 없거나 custom per-item summarizer가 budget 계약을 받을 수 없으면
-`summary_unavailable`로 규칙 숨김한다. 선택된 결과는 큰 것부터 최대 128 KiB의
-capped source budget 안에서 배치하고 overflow는 `summary_budget`으로 남긴다.
-production sequence 경로는 retry feedback와 출력 예약을 포함하는 estimate 기반
-32,768 token budget도 적용한다. 이것은 provider가 강제하는 billing 한도가 아니라
-실험적 Auto 경로를 제한하는 로컬 추정치다. Auto는 60초, explicit Summarize는
-180초 deadline을 사용하며, Auto에서 deadline에 잘린 행은 `summary_deadline` 규칙
-숨김, explicit Summarize는 같은 error로 실패한다. `manage_context` aggregate
-결과는 기존 `ok`/`error`를 유지하면서 상위 `status`(`success`/`partial_success`/
-`failed`), 실패 행의 `retryable`/`cause`, Auto 규칙 숨김 행의 `hide_reason`, 그리고
-적용 가능한 경우 상위 `summarized`, `hidden`, `hide_reasons`, `llm_calls`,
-`llm_tokens`, `elapsed_ms`를 보고한다. `verification_failed`는 같은 ID를 그대로
-재시도하라는 신호가 아니므로 retryable이 아니다. 요청한 ID가 없더라도 28자 이상의
-prefix가 현재 transcript의 정확히 하나의 ID에만 strict prefix로 맞으면 그 canonical
-ID로 해석하고, 짧거나 모호한 prefix는 `not_found`다. Hermes summary와 cleanup-intent
-모델 호출은 측정된 provider usage가 있을 때만 SQLite `calls` ledger에 token 수와
-cost를 기록한다. cache read/write token과 latency는 ledger schema에 추가하지 않고
-로컬 structured log에만 남기며, 요청/결과 본문이나 raw provider ID는 로그에 쓰지
-않는다.
+`manage_context(action="auto")` does not send every result to the model.
+Results under 4 KiB are rule-hidden as `small_result`; larger results become
+model-path candidates only when both prompt token usage and context window
+are measured and utilization is at least 50%. With no or low usage they are
+rule-hidden as `low_context_pressure`, and with no production sequence
+summarizer, or when a custom per-item summarizer cannot accept the budget
+contract, they are rule-hidden as `summary_unavailable`. Selected results
+are batched largest-first within a capped source budget of at most 128 KiB;
+overflow remains as `summary_budget`. The production sequence path also
+applies a 32,768-token budget estimated including retry feedback and output
+reservation. This is a local estimate that limits the experimental Auto
+path, not a provider-enforced billing limit. Auto uses a 60-second deadline
+and explicit Summarize 180 seconds; Auto rows cut off by the deadline are
+rule-hidden as `summary_deadline`, while explicit Summarize fails with the
+same error. The `manage_context` aggregate result keeps the existing
+`ok`/`error` fields while also reporting a top-level `status`
+(`success`/`partial_success`/`failed`), per-failure-row `retryable`/`cause`,
+`hide_reason` on Auto rule-hide rows, and, when applicable, top-level
+`summarized`, `hidden`, `hide_reasons`, `llm_calls`, `llm_tokens`, and
+`elapsed_ms`. `verification_failed` is not retryable — it is not a signal to
+retry the same ID unchanged. Even when the requested ID does not exist, a
+prefix of 28+ characters that strictly matches exactly one ID in the current
+transcript resolves to that canonical ID; shorter or ambiguous prefixes are
+`not_found`. Hermes summary and cleanup-intent model calls record token
+counts and cost in the SQLite `calls` ledger only when measured provider
+usage is available. Cache read/write tokens and latency are not added to
+the ledger schema and remain only in local structured logs, and
+request/result bodies and raw provider IDs are never written to logs.
 
-규칙 Hide의 required evidence line은 240자를 넘어도 자르지 않고 원문 그대로
-excerpt에 포함한다. evidence line들의 UTF-8 바이트 합이 8,192바이트를 초과하면
-`evidence_dominates`로 거부한다. evidence는 이 별도 budget을 사용하고, 비-evidence
-excerpt/preview는 기존 3,072바이트 budget을 유지한다. 최종 replacement의 UTF-8
-바이트가 원문의 90% 이상이면 `not_worthwhile`로 거부하며, 정확히 90%도 거부다.
-비-evidence 장문 line만 기존 head/tail bounded preview를 사용한다.
-`evidence_line_too_long`은 하위 호환 코드로 남지만 긴 evidence를 이유로 새로
-발생하지는 않는다.
+Rule Hide required evidence lines are included in excerpts verbatim, never
+truncated even beyond 240 characters. If the UTF-8 byte sum of the evidence
+lines exceeds 8,192 bytes the item is rejected as `evidence_dominates`.
+Evidence uses this separate budget, while non-evidence excerpts/previews
+keep the existing 3,072-byte budget. If the final replacement is at least
+90% of the original's UTF-8 byte size it is rejected as `not_worthwhile` —
+exactly 90% is also rejected. Only non-evidence long lines use the existing
+head/tail bounded preview. `evidence_line_too_long` remains as a
+backward-compatible code but is no longer newly raised for long evidence.
 
 #### Structured error events
 
-`manage_context.error`는 새 파일이나 새 포맷을 만들지 않고 기존
-`manage-context event=<name> key=value` structured logger를 그대로 사용한다.
-Hermes 기본 로깅에서는 INFO 이상이 profile-aware `<HERMES_HOME>/logs/agent.log`
-에 기록된다. 기본 홈은 `~/.hermes/logs/agent.log`, named profile은
-`~/.hermes/profiles/<profile>/logs/agent.log`다. `gateway.error.log`는 stderr
-타임스탬프 파일이므로 이 이벤트의 기준 경로가 아니다.
+`manage_context.error` creates no new file or format; it reuses the existing
+`manage-context event=<name> key=value` structured logger. With default
+Hermes logging, INFO and above go to the profile-aware
+`<HERMES_HOME>/logs/agent.log` (default home `~/.hermes/logs/agent.log`,
+named profile `~/.hermes/profiles/<profile>/logs/agent.log`).
+`gateway.error.log` is a stderr timestamp file and is not the reference path
+for this event.
 
-이벤트 한 줄은 512자 상한 안에서 `at`(UTC ISO-8601), `code`, `tool`, `mode`,
-`duration_ms`, `adapter`, `hermes_version`, `plugin_version`, `session_hash`,
-`stage`만 가진다. `tool`은 `manage_context`(요청 검증/실행), `batch`
-(`manage_context` 행 오류와 단일 summarize 실행), `hide`, `unhide`, `middleware`
-(`llm_request` middleware와 그 registration/persistence bookkeeping)다. `mode`는
-`hide|summarize|restore|auto`, `stage`는 `validate|gate|engine|timeout|unknown`다.
-middleware 오류는 `mode=auto`, `stage=engine`으로 기록하고, 같은 요청에서 연쇄된
-실패가 있어도 구조화 이벤트는 최대 1개만 남긴다. 이후 실패는 기존 비구조화
-로그에만 남긴다. `session_hash`는 원본 session id를 저장하지 않고 UTF-8로
-인코딩한 값의 SHA-256 앞 12자만 사용한다. `hermes_version`은 호스트가 공개한
-버전을 얻지 못하면 `unknown`이다. 코드 정규화는 식별자형 문자열을 제거하기 위해
-`tool_call_id`를 `target_id`, `message`/`body`를 `content`로 치환한다. middleware
-예외 클래스는 안정적인 코드로 정규화한다(예: `DBError`→`db_error`,
-`EngineProtocolError`→`engine_protocol`). 메시지 본문, tool args, prompt,
-세션 원문, token, 원본 session id, 원본 tool-call id는 기록하지 않는다.
-로깅 실패는 삼켜서 도구 반환/예외 흐름을 바꾸지 않는다.
+Each event line stays within a 512-character cap and carries only `at`
+(UTC ISO-8601), `code`, `tool`, `mode`, `duration_ms`, `adapter`,
+`hermes_version`, `plugin_version`, `session_hash`, and `stage`. `tool` is
+`manage_context` (request validation/execution), `batch`
+(`manage_context` per-row errors and single summarize execution), `hide`,
+`unhide`, or `middleware` (`llm_request` middleware and its
+registration/persistence bookkeeping). `mode` is
+`hide|summarize|restore|auto` and `stage` is
+`validate|gate|engine|timeout|unknown`. Middleware errors are recorded as
+`mode=auto`, `stage=engine`, and at most one structured event is kept per
+request even when failures chain within it; later failures go only to the
+existing unstructured log. `session_hash` never stores the raw session id —
+only the first 12 characters of the SHA-256 of its UTF-8 encoding.
+`hermes_version` is `unknown` when the host does not publish a version.
+Code normalization replaces `tool_call_id` with `target_id` and
+`message`/`body` with `content` to strip identifier-like strings;
+middleware exception classes are normalized to stable codes (e.g.
+`DBError`→`db_error`, `EngineProtocolError`→`engine_protocol`). Message
+bodies, tool args, prompts, session originals, tokens, raw session ids,
+and raw tool-call ids are never recorded. Logging failures are swallowed
+and never change tool return or exception flow.
 
-예시(민감정보 없음):
+Example (no sensitive data):
 
 ```text
 manage-context event=manage_context.error at=2026-12-08T10:03:36.223Z code=target_ids_required tool=manage_context mode=auto duration_ms=2 adapter=hermes hermes_version=0.23.4 plugin_version=0.1.0 session_hash=6171b6f06b4b stage=validate
@@ -179,15 +227,17 @@ a tool result rather than a cleanup tool, and the eligible results account for
 at least 32 KiB of new or unfired bytes. At most four notes are emitted per wave, and
 repeated requests with the same step are suppressed. Rule-based hides therefore
 appear in uneven batches: a long tool-heavy turn can hide many items at once,
-while a short or cleanup-ended turn hides none. Hermes background review fork는
-호스트가 생성한 최신 user 문장이 검증된 세 가지 prefix 중 하나로 시작하고
-호스트의 tool-policy trailer로 끝날 때만 proactive하게 식별한다. 알 수 없는
-호스트 버전이나 custom prompt는 이 방법으로 인증하지 않으며, 요청 tail에서 확인된
-navigation 도구 거부 출력이 fallback compatibility guard다. 제한된 요청은 transcript
-recording, target publication, parent-session adapter write, reminder, forced
-cleanup, usage tracking을 생략하지만 hidden-item projection과 supervision
-rewriting은 유지한다. 이 판별은 보안 경계가 아니라 비용·상태 오염을 줄이는
-호환성 guard다.
+while a short or cleanup-ended turn hides none. Hermes background review
+forks are only proactively identified when the
+latest user sentence generated by the host starts with one of three verified
+prefixes and ends with the host's tool-policy trailer. Unknown host versions
+or custom prompts are not authenticated this way, and a navigation-tool
+refusal output confirmed in the request tail is the fallback compatibility
+guard. Restricted requests skip transcript recording, target publication,
+parent-session adapter writes, reminders, forced cleanup, and usage
+tracking, but keep hidden-item projection and supervision rewriting. This
+discrimination is a compatibility guard to reduce cost and state pollution,
+not a security boundary.
 
 Tool availability is fixed when an ACP session is created. Changing
 `platform_toolsets.acp`, enabling the plugin, or installing an updated plugin
@@ -306,8 +356,7 @@ Evaluation harnesses and developer probes also import private APIs but are
 outside the installed subdirectory and are not loaded or scanned as runtime
 plugin files. See the [review disclosure](release/hermes-pr-body.md) for
 limitations and scan details. A passing validator (`ok: true`, `security scan —
-safe`) neither guarantees catalog admission nor guarantees middleware
-coexistence.
+safe`) does not by itself guarantee middleware coexistence.
 
 Canonical engine/adapter sources remain in `src/session_navigation/` and
 `adapters/hermes/`. Synchronize with `uv run python tools/sync_hermes_vendor.py`;
