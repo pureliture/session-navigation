@@ -1,7 +1,9 @@
-# Add manage-context 0.1.0 — catalog PR draft
+# Add session-navigation 0.1.0 — catalog entry (merged)
 
-**Draft only. No catalog PR has been opened.**
-Replace `<FILL_AFTER_MERGE>` with the full reviewed merge SHA in the entry.
+Merged as NousResearch/hermes-agent PR #161061 on 2026-12-11
+(merge `541b1c09…`), pinning source SHA
+`3355b1fa681b1229090a48b5a2721b5edf597ee3`. This file is retained as the
+review disclosure for that entry; update it in place when the pin is bumped.
 The distribution unit is `hermes-plugin/`, selected by `subdir: hermes-plugin`.
 It contains the manifest, loader, MIT LICENSE, THIRD_PARTY_NOTICES.md and vendored Python runtime only.
 Canonical engine/adapter sources remain in `src/session_navigation/` and
@@ -107,7 +109,7 @@ are verdict-neutral under the unmodified scanner (`safe`).
   repository are not executed by the Hermes plugin. The encoded Paseo worker
   is generated JavaScript text, with corresponding readable source in the repo.
 
-## Evidence to attach at the pinned release SHA
+## Evidence recorded at the pinned release SHA
 
 ```sh
 hermes plugins validate --install-deps /path/to/session-navigation/hermes-plugin
@@ -117,8 +119,7 @@ Clean committed-subdirectory validation passes with `ok: true`, `security scan �
 matching capabilities, and zero runtime private-import/attribute warnings (while
 retaining the four verdict-neutral medium notes: three `sudo_usage` notes in
 `vendor/session_navigation/policy.py` and one `unicode_escape_chain` note in
-`vendor/session_navigation_hermes/usage.py`). Attach a fresh log at the exact
-merged SHA before submission. See the release checklist for wheel, parity,
+`vendor/session_navigation_hermes/usage.py`). Validation was recorded at the
+exact merged SHA above. See the release checklist for wheel, parity,
 conformance and host checks. A passing validator (`ok: true`, `security scan — safe`)
-is neither a guarantee of catalog admission nor a guarantee of safe coexistence
-with other `llm_request` middlewares; catalog admission still requires human review.
+is not a guarantee of safe coexistence with other `llm_request` middlewares.

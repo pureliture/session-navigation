@@ -68,8 +68,7 @@ hermes plugins validate --install-deps "$PWD/hermes-plugin"
   all five tools, two hooks and both middleware callbacks in an isolated home.
 - [ ] Confirm `hermes plugins validate --install-deps` reports zero runtime
   private-import/attribute warnings on `hermes-plugin/`; safe scanner output and
-  clean validation do not guarantee catalog acceptance or safe middleware
-  coexistence.
+  clean validation do not guarantee safe middleware coexistence.
 - [ ] Use a clean host profile to load the OMP tarball via Bun in its plugin
   dependency directory; OMP 18.18.3 does not install local tarballs directly.
 - [ ] Confirm post-publication installation and a running Paseo plugin on a
@@ -108,25 +107,28 @@ paseo plugin add pureliture/session-navigation
 paseo plugin ls
 ```
 
-## 5. Submit Hermes catalog entry — explicit publisher PR
+## 5. Hermes catalog entry — merged; SHA-bump updates only
 
-From your writable fork checkout of `NousResearch/hermes-agent`, with this
+The catalog entry already merged upstream (NousResearch/hermes-agent
+PR #161061, 2026-12-11, pinned source SHA in
+`docs/release/hermes-catalog.yaml`). For a future pin bump, from your
+writable fork checkout of `NousResearch/hermes-agent`, with this
 release checkout's path exported, prepare only the catalog file:
 
 ```sh
 SESSION_NAVIGATION_REPO=/absolute/path/to/session-navigation
 RELEASE_SHA="$(git -C "$SESSION_NAVIGATION_REPO" rev-parse HEAD)"
 test "${#RELEASE_SHA}" -eq 40
-git switch -c add-manage-context-0.1.0
-sed "s/<FILL_AFTER_MERGE>/$RELEASE_SHA/g" \
+git switch -c bump-session-navigation-pin
+sed "s/3355b1fa681b1229090a48b5a2721b5edf597ee3/$RELEASE_SHA/g" \
   "$SESSION_NAVIGATION_REPO/docs/release/hermes-catalog.yaml" \
-  > plugin-catalog/manage-context.yaml
+  > plugin-catalog/session-navigation.yaml
 hermes plugins validate --install-deps "$SESSION_NAVIGATION_REPO/hermes-plugin"
 git diff --check
-git add plugin-catalog/manage-context.yaml
-git commit -m "Add manage-context 0.1.0 to catalog"
-git push -u origin add-manage-context-0.1.0
-gh pr create --repo NousResearch/hermes-agent --title "Add manage-context 0.1.0" \
+git add plugin-catalog/session-navigation.yaml
+git commit -m "Bump session-navigation catalog pin"
+git push -u origin bump-session-navigation-pin
+gh pr create --repo NousResearch/hermes-agent --title "Bump session-navigation catalog pin" \
   --body-file "$SESSION_NAVIGATION_REPO/docs/release/hermes-pr-body.md"
 ```
 
@@ -138,16 +140,17 @@ disables inline README rendering because its runtime-only subdirectory has no
 README; `docs_url` links the repository's installation guide. Wait for CI and
 maintainer review; never self-mark the entry verified/official.
 
-After approval/merge, in the intended profile:
+After the catalog bump merges, in the intended profile (catalog key
+`session-navigation`; manifest ID `manage-context`):
 
 ```sh
-hermes plugins install manage-context
+hermes plugins install session-navigation
 hermes plugins enable manage-context
 hermes config set plugins.entries.manage-context.settings.enabled true
 ```
 
 Fully restart Hermes and its gateway. Future updates need another reviewed
-40-character SHA-bump PR and `hermes plugins update manage-context`.
+40-character SHA-bump PR and `hermes plugins update session-navigation`.
 
 No PyPI publication or separate core publication is required for these channels.
 Keep any API keys, npm credentials and private raw evaluation artifacts out of
