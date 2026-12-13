@@ -115,8 +115,6 @@ def _format_row(num: int, item: dict[str, Any]) -> str:
 
 
 def _list_text(state: Any, session_id: str) -> str:
-    if not session_id:
-        return "Session navigation: no session."
     result = _call_tool(state, "list_context_items", {}, session_id)
     if not result.get("ok", False):
         err = result.get("error", "unknown_error")
@@ -125,7 +123,7 @@ def _list_text(state: Any, session_id: str) -> str:
             return "Session navigation: DB error (" + err + "); choices: " + ", ".join(choices)
         return "Session navigation: " + str(err)
     rows = _rows_from_result(result)
-    lines = ["Session navigation items (" + str(len(rows)) + ") [session=" + (session_id or "—") + "]:"]
+    lines = [f"Session navigation items ({len(rows)}) [session={session_id}]:"]
     lines.append("  N [status]   tool/call id           item_id                tokens cost version")
     if rows:
         for num, item in enumerate(rows, 1):
@@ -139,7 +137,7 @@ def _list_text(state: Any, session_id: str) -> str:
 def _message_rows(state: Any, session_id: str) -> tuple[Any, list[dict[str, Any]]]:
     from .factories import scope_for
 
-    scope = scope_for(state, session_id) if session_id else None
+    scope = scope_for(state, session_id)
     if scope is None:
         return None, []
     has_existing = getattr(state, "has_existing_store", None)
@@ -157,7 +155,7 @@ def _message_rows(state: Any, session_id: str) -> tuple[Any, list[dict[str, Any]
 
 def _messages_text(state: Any, session_id: str) -> str:
     _scope, rows = _message_rows(state, session_id)
-    lines = ["Prompts/responses (" + str(len(rows)) + ") [session=" + (session_id or "—") + "]:"]
+    lines = [f"Prompts/responses ({len(rows)}) [session={session_id}]:"]
     for num, unit in enumerate(rows, 1):
         status = "hidden" if unit.get("visibility") == "hidden" else "visible"
         role_label = "agent" if unit.get("kind") == "assistant" else str(unit.get("kind", ""))
