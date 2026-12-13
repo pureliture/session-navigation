@@ -113,6 +113,7 @@ AUTO_SUMMARY_DEADLINE_SECONDS = 60.0
 SUMMARIZE_DEADLINE_SECONDS = 180.0
 _RETRYABLE_CLEANUP_ERRORS = frozenset({"in_progress", "version_conflict", "pending_full", "request_failed", "summary_deadline"})
 _SUMMARY_RECOVERABLE_REJECTIONS = frozenset({"verification_failed", "evidence_dominates", "not_worthwhile"})
+_MANAGE_SKIP_CODES = frozenset({"evidence_dominates", "not_worthwhile", "already_hidden"})
 _KNOWN_MANAGE_ROW_ERRORS = frozenset({
     "not_found", "ambiguous", "invalid_invocation", "internal_target", "unsupported_tool", "unsupported_arguments",
     "not_long", "protected_error", "sensitive_invocation", "invocation_too_large", "invalid_invocation_order",
@@ -558,11 +559,15 @@ def make_hide_handler(state: PluginState) -> Callable[..., str]:
                         "visibility_version": stored_fb.version if stored_fb is not None else 1,
                     })
                 if err_fb:
+                    if err_fb in _MANAGE_SKIP_CODES:
+                        return _dump({"ok": False, "error": err_fb, "skipped": True, "status": "skipped"})
                     return _dump({"ok": False, "error": err_fb})
         if not result.ok or result.plan is None:
             err = result.error or "not_found"
             if err == "db_error":
                 return _dump({"ok": False, "error": err, "choices": ["abort_request", "send_original"]})
+            if err in _MANAGE_SKIP_CODES:
+                return _dump({"ok": False, "error": err, "skipped": True, "status": "skipped"})
             return _dump({"ok": False, "error": err})
         _guarded_register(state, scope, True)
         original_bytes = 0
@@ -601,6 +606,8 @@ def make_summarize_handler(state: PluginState) -> Callable[..., str]:
             err = result.error or "not_found"
             if err == "db_error":
                 return _dump({"ok": False, "error": err, "choices": ["abort_request", "send_original"]})
+            if err in _MANAGE_SKIP_CODES:
+                return _dump({"ok": False, "error": err, "skipped": True, "status": "skipped"})
             return _dump({"ok": False, "error": err})
         _guarded_register(state, scope, True)
         original_bytes = 0
@@ -1332,29 +1339,38 @@ def make_manage_handler(state: PluginState) -> Callable[..., str]:
                     else float("inf")
                 )
                 state.cleanup_rejections.setdefault(scope.scope_key(), {})[row["tool_call_id"]] = (error, expires_at)
-        applied_rows = [r for r in results if r["ok"]]
+        applied_rows = [r for r in results if r.get("ok")]
+        skipped_rows = [
+            r for r in results
+            if not r.get("ok") and (r.get("skipped") is True or r.get("error") in _MANAGE_SKIP_CODES)
+        ]
+        skipped_ids = {id(r) for r in skipped_rows}
+        failed_rows = [r for r in results if not r.get("ok") and id(r) not in skipped_ids]
+        for row in skipped_rows:
+            row["skipped"] = True
         applied = len(applied_rows)
+        skipped = len(skipped_rows)
         if applied > 0:
             _guarded_register(state, scope, True)
-        failed = len(results) - applied
+        failed = len(failed_rows)
         total_post = sum(int(r.get("compacted_bytes", 0)) for r in applied_rows)
         total_pre = sum(int(r.get("original_bytes", 0)) for r in applied_rows)
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        for row in results:
-            if row.get("ok") is False:
-                log_manage_context_error(
-                    logger,
-                    code=row.get("error"),
-                    tool="batch",
-                    mode=action,
-                    duration_ms=elapsed_ms,
-                    session_id=session_id,
-                )
+        for row in failed_rows:
+            log_manage_context_error(
+                logger,
+                code=row.get("error"),
+                tool="batch",
+                mode=action,
+                duration_ms=elapsed_ms,
+                session_id=session_id,
+            )
         status = "success" if not failed else ("partial_success" if applied else "failed")
         payload: dict[str, Any] = {
             "ok": failed == 0,
             "status": status,
             "applied": applied,
+            "skipped": skipped,
             "failed": failed,
             "compacted_bytes": total_post,
             "original_bytes": total_pre,
@@ -1379,10 +1395,10 @@ def make_manage_handler(state: PluginState) -> Callable[..., str]:
         payload["elapsed_ms"] = elapsed_ms
         log_event(
             logger, "manage", action=action, requested=len(wanted_ids),
-            status=status, retryable_failed=sum(1 for row in results if row.get("ok") is False and row.get("retryable") is True),
-            applied=applied, failed=failed, summarized=summarized, hidden=hidden,
+            status=status, retryable_failed=sum(1 for row in failed_rows if row.get("retryable") is True),
+            applied=applied, skipped=skipped, failed=failed, summarized=summarized, hidden=hidden,
             hide_reasons=_compact_code_counts(applied_rows, "hide_reason"),
-            errors=_compact_code_counts([row for row in results if not row.get("ok")], "error"),
+            errors=_compact_code_counts(failed_rows, "error"),
             original_bytes=total_pre, compacted_bytes=total_post,
             llm_calls=(sequence_report.get("llm_calls", 0) if sequence_report is not None else 0),
             llm_tokens=(sequence_report.get("llm_tokens", 0) if sequence_report is not None else 0),

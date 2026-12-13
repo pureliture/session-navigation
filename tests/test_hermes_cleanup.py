@@ -190,6 +190,110 @@ def test_manage_mixed_failure_status_retryable_cause_and_early_error_shape():
     assert early == {"ok": False, "error": "tool_call_ids_required", "status": "failed", "retryable": False}
 
 
+def _stub_summarize_outcomes(monkeypatch, outcomes):
+    from types import SimpleNamespace
+
+    def fake(*args, **_kwargs):
+        call_id = args[3]
+        error = outcomes[call_id]
+        if error is None:
+            return SimpleNamespace(
+                ok=True, error=None,
+                plan=SimpleNamespace(item_id=f"item-{call_id}"),
+            )
+        return SimpleNamespace(ok=False, error=error, plan=None)
+
+    monkeypatch.setattr(adapter.factories, "_engine_summarize", fake)
+
+
+def test_manage_skip_only_batch_is_success_and_not_logged(monkeypatch, caplog):
+    import logging
+
+    ctx = FakeCtx(config={"enabled": True})
+    state = adapter.plugin.register(ctx)
+    session = "manage-skip-only"
+    _seed_calls(ctx, session, ["skip-a", "skip-b"])
+    state.summarizer = object()
+    _stub_summarize_outcomes(monkeypatch, {
+        "skip-a": "evidence_dominates",
+        "skip-b": "already_hidden",
+    })
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    result = json.loads(ctx.tools["manage_context"]["handler"](
+        {"tool_call_ids": ["skip-a", "skip-b"], "action": "summarize"}, session_id=session,
+    ))
+    assert result["ok"] is True
+    assert result["status"] == "success"
+    assert (result["applied"], result["skipped"], result["failed"]) == (0, 2, 0)
+    rows = {row["tool_call_id"]: row for row in result["items"]}
+    assert rows["skip-a"]["error"] == "evidence_dominates"
+    assert rows["skip-b"]["error"] == "already_hidden"
+    for row in rows.values():
+        assert row["ok"] is False
+        assert row["skipped"] is True
+        assert row["retryable"] is False
+    assert "event=manage_context.error" not in caplog.text
+
+
+def test_manage_applied_plus_skips_plus_not_found(monkeypatch, caplog):
+    import logging
+
+    ctx = FakeCtx(config={"enabled": True})
+    state = adapter.plugin.register(ctx)
+    session = "manage-applied-skip-notfound"
+    _seed_calls(ctx, session, ["good-call", "skip-call"])
+    state.summarizer = object()
+    _stub_summarize_outcomes(monkeypatch, {
+        "good-call": None,
+        "skip-call": "evidence_dominates",
+    })
+    caplog.set_level(logging.INFO, logger=adapter.factories.logger.name)
+    result = json.loads(ctx.tools["manage_context"]["handler"](
+        {"tool_call_ids": ["good-call", "skip-call", "missing-call"], "action": "summarize"},
+        session_id=session,
+    ))
+    assert result["ok"] is False
+    assert result["status"] == "partial_success"
+    assert (result["applied"], result["skipped"], result["failed"]) == (1, 1, 1)
+    rows = {row["tool_call_id"]: row for row in result["items"]}
+    assert rows["good-call"]["ok"] is True
+    assert "skipped" not in rows["good-call"]
+    assert rows["skip-call"]["ok"] is False
+    assert rows["skip-call"]["skipped"] is True
+    assert rows["skip-call"]["error"] == "evidence_dominates"
+    assert rows["missing-call"]["error"] == "not_found"
+    assert "skipped" not in rows["missing-call"]
+    assert "event=manage_context.error" in caplog.text
+    assert "evidence_dominates" not in caplog.text
+
+
+def test_single_hide_and_summarize_skip_shape(monkeypatch):
+    from types import SimpleNamespace
+
+    ctx = FakeCtx(config={"enabled": True})
+    state = adapter.plugin.register(ctx)
+    session = "single-skip-shape"
+    _seed_calls(ctx, session, ["one-call"])
+    state.summarizer = object()
+    monkeypatch.setattr(
+        adapter.factories, "_engine_compact",
+        lambda *_args, **_kwargs: SimpleNamespace(ok=False, error="not_worthwhile", plan=None, item=None),
+    )
+    hidden = json.loads(ctx.tools["hide_context"]["handler"](
+        {"tool_call_id": "one-call"}, session_id=session))
+    assert hidden == {
+        "ok": False, "error": "not_worthwhile", "skipped": True, "status": "skipped",
+    }
+    monkeypatch.setattr(
+        adapter.factories, "_engine_summarize",
+        lambda *_args, **_kwargs: SimpleNamespace(ok=False, error="already_hidden", plan=None),
+    )
+    summarized = json.loads(ctx.tools["summarize_context"]["handler"](
+        {"tool_call_id": "one-call"}, session_id=session))
+    assert summarized == {
+        "ok": False, "error": "already_hidden", "skipped": True, "status": "skipped",
+    }
+
 def test_manage_verification_and_unknown_external_failure_metadata(monkeypatch):
     from types import SimpleNamespace
 
@@ -267,7 +371,8 @@ def test_auto_terminal_failures_are_not_readvertised(tmp_path, monkeypatch):
         session_id=session))
     assert result["ok"] is False
     assert result["applied"] == 1
-    assert result["failed"] == 2
+    assert result["failed"] == 1
+    assert result["skipped"] == 1
     errors = {item["tool_call_id"]: item.get("error") for item in result["items"] if not item["ok"]}
     assert errors == {"uncompactable": "not_worthwhile", "projection_protected": "protected_error"}
 
