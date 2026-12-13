@@ -118,7 +118,8 @@ def test_partial_manage_tracks_only_applied_savings(setup, monkeypatch, action):
     assert nav(ctx).endswith(suffix)
     assert nav(ctx, "messages").endswith(suffix)
     repeated = json.loads(handler(params, session_id=SESSION))
-    assert (repeated["applied"], repeated["failed"]) == (0, 2)
+    assert (repeated["applied"], repeated["skipped"], repeated["failed"]) == (0, 1, 1)
+    assert repeated["ok"] is False
     assert nav(ctx).endswith(suffix)
     nav(ctx, "unhide " + item.item_id)
     assert "next ≈" not in nav(ctx)
