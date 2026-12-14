@@ -124,6 +124,30 @@ const OMP_HINT =
 const HERMES_BASE_HINT =
   "Manage tool results and cleanup hints across Hermes profiles.";
 
+export const MAX_DISPLAYED_UNVERIFIED_SCOPES = 3;
+
+/** Format a capped summary of unverified Hermes scopes using the server total when provided. */
+export function formatUnverifiedScopesHint(
+  unverifiedScopes?: readonly string[],
+  unverifiedScopeCount?: number,
+): string | null {
+  const scopes = unverifiedScopes ?? [];
+  const totalCount = Math.max(unverifiedScopeCount ?? scopes.length, scopes.length);
+  if (totalCount === 0) {
+    return null;
+  }
+  const shown = scopes.slice(0, MAX_DISPLAYED_UNVERIFIED_SCOPES);
+  if (shown.length === 0) {
+    return `Unverified scopes: ${totalCount} unverified scope(s).`;
+  }
+  const remaining = totalCount - shown.length;
+  if (remaining <= 0) {
+    return `Unverified scopes: ${shown.join(", ")}.`;
+  }
+  const separator = shown.length === 1 ? " " : ", ";
+  return `Unverified scopes: ${shown.join(", ")}${separator}and ${remaining} more unverified scope(s).`;
+}
+
 export function SettingsScreen({ theme }: PluginSurfaceProps) {
   const queryClient = useQueryClient();
   const settings = useOutlineSettings();
@@ -208,8 +232,12 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
           `Profiles: ${hermes.profiles.map((p) => `${p.profile}=${p.enabled ? "on" : "off"}`).join(", ")}.`,
         );
       }
-      if (hermes.unverifiedScopes && hermes.unverifiedScopes.length > 0) {
-        hermesHintParts.push(`Unverified scopes: ${hermes.unverifiedScopes.join(", ")}.`);
+      const unverifiedScopesHint = formatUnverifiedScopesHint(
+        hermes.unverifiedScopes,
+        hermes.unverifiedScopeCount,
+      );
+      if (unverifiedScopesHint) {
+        hermesHintParts.push(unverifiedScopesHint);
       }
       if (hermes.partialUpdate && hermes.rollbackFailedFiles && hermes.rollbackFailedFiles.length > 0) {
         hermesHintParts.push(
