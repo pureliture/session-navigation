@@ -4,7 +4,14 @@ import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, 
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { acquireHermesToggleLock, inspectHermesPluginInstall, inspectHermesToggle, patchHermesConfigYaml, readHermesPluginEnabled } from "./adapterToggles.ts";
+import {
+  MAX_UNVERIFIED_SCOPES,
+  acquireHermesToggleLock,
+  inspectHermesPluginInstall,
+  inspectHermesToggle,
+  patchHermesConfigYaml,
+  readHermesPluginEnabled,
+} from "./adapterToggles.ts";
 import {
   Store,
   EngineError,
@@ -34,6 +41,7 @@ import { hermesFilterInvocation, loadHermesTimeline } from "./hermesHistory.ts";
 import { MAX_HISTORY_BYTES } from "./historyLimits.ts";
 import { bindAgents } from "./mapping.ts";
 import {
+  AdapterTogglesResultSchema,
   DbChoiceResultSchema,
   ListResultSchema,
   MutationResultSchema,
@@ -2197,6 +2205,7 @@ test("Hermes Off pauses via DB control only, preserves config.yaml for legacy pr
   });
   expect(staleInspect.hermes.unverifiedScopes).toContain(legacyScope);
   expect(staleInspect.hermes.unverifiedScopes).toContain(atlasStaleScope);
+  expect(staleInspect.hermes.unverifiedScopeCount).toBe(staleInspect.hermes.unverifiedScopes?.length);
 
   // 3. Even after all known scopes register current capabilities, protectionVerified stays false
   //    and unhide recovery remains available while paused via DB control.
@@ -3446,4 +3455,64 @@ test("Hermes manage-context entry key and install dir are preferred with legacy 
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("Hermes get-adapter-toggles caps unverifiedScopes at MAX_UNVERIFIED_SCOPES and reports unverifiedScopeCount", async () => {
+  const { home, store, service } = fixture([], false);
+  const hermesRoot = join(home, ".hermes");
+  const atlasDir = join(hermesRoot, "profiles", "atlas");
+  mkdirSync(atlasDir, { recursive: true });
+  const enabledYaml = "plugins:\n  entries:\n    manage-context:\n      settings:\n        enabled: true\n";
+  writeFileSync(join(hermesRoot, "config.yaml"), enabledYaml, "utf8");
+  writeFileSync(join(atlasDir, "config.yaml"), enabledYaml, "utf8");
+  const bundleFingerprint = installRepoHermesPlugin(home);
+
+  for (let i = 1; i <= 50; i++) {
+    const scopeKey = `hermes:atlas:2026-${String(i).padStart(3, "0")}:unknown`;
+    const seeded = seed(store, `item_hermes_many_${i}`, scopeKey);
+    expect(store.put(scopeKey, { ...seeded, visibility: "hidden", version: 2 }, 1).ok).toBe(true);
+  }
+
+  const res = await service.handle("session-nav.get-adapter-toggles", {});
+  const parsed = AdapterTogglesResultSchema.parse(res);
+  // 50 hidden scopes + profile:default + profile:atlas + hermes:runtime:unverified = 53
+  expect(parsed.hermes.unverifiedScopes).toHaveLength(MAX_UNVERIFIED_SCOPES);
+  expect(parsed.hermes.unverifiedScopeCount).toBe(53);
+  expect(parsed.hermes.protectionVerified).toBe(false);
+  expect(parsed.hermes.canDisable).toBe(true);
+  expect(parsed.hermes.warning).toContain("Older Hermes sessions may keep running");
+
+  // When 0 scopes are unverified, both unverifiedScopes and unverifiedScopeCount stay omitted.
+  const verifiedCaps = {
+    hide: true,
+    summarize: true,
+    unhide: true,
+    protection_only: true,
+    bundle_fingerprint: bundleFingerprint,
+  };
+  const cleanInspect = inspectHermesToggle(home, true, {
+    control: { enabled: true, revision: 1, updated_at: 1000 },
+    hiddenScopes: [],
+    boundScopes: [],
+    registeredSessions: [
+      {
+        scope_key: "hermes:default:s1:unknown",
+        adapter_protocol: 1,
+        capabilities: verifiedCaps,
+        enabled: true,
+        last_seen: 1000,
+      },
+      {
+        scope_key: "hermes:atlas:s2:unknown",
+        adapter_protocol: 1,
+        capabilities: verifiedCaps,
+        enabled: true,
+        last_seen: 1000,
+      },
+    ],
+    now: 1000,
+  });
+  expect(cleanInspect.unverifiedScopes).toBeUndefined();
+  expect(cleanInspect.unverifiedScopeCount).toBeUndefined();
+  expect(cleanInspect.protectionVerified).toBe(false);
 });

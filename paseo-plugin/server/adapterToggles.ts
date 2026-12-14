@@ -30,6 +30,8 @@ import {
   type Pair,
 } from "yaml";
 
+export const MAX_UNVERIFIED_SCOPES = 20;
+
 export interface HermesProfileToggleState {
   profile: string;
   configPath: string;
@@ -64,6 +66,7 @@ export interface HermesToggleStatus {
   pluginInstalled?: boolean;
   protectionSupportedOnDisk?: boolean;
   unverifiedScopes?: string[];
+  unverifiedScopeCount?: number;
   profiles?: HermesProfileToggleState[];
   rolledBack?: boolean;
   partialUpdate?: boolean;
@@ -1138,6 +1141,7 @@ export function inspectHermesToggle(
   const canDisable = true;
 
   let unverifiedScopes: string[] = [];
+  let unverifiedScopeCount = 0;
   if (runtime) {
     const now = runtime.now ?? Date.now() / 1000;
     const isRegVerified = (reg: HermesRuntimeSessionInfo): boolean =>
@@ -1200,7 +1204,9 @@ export function inspectHermesToggle(
       unverified.add("hermes:runtime:unverified");
     }
 
-    unverifiedScopes = [...unverified];
+    const allUnverified = [...unverified];
+    unverifiedScopeCount = allUnverified.length;
+    unverifiedScopes = allUnverified.slice(0, MAX_UNVERIFIED_SCOPES);
   }
 
   const journalUpdatedFiles = pendingJournal
@@ -1248,7 +1254,7 @@ export function inspectHermesToggle(
     protectionVerified,
     pluginInstalled: install.pluginInstalled,
     protectionSupportedOnDisk: install.protectionSupportedOnDisk,
-    ...(unverifiedScopes.length > 0 ? { unverifiedScopes } : {}),
+    ...(unverifiedScopeCount > 0 ? { unverifiedScopes, unverifiedScopeCount } : {}),
     profiles,
     ...(hasPendingJournal ? { partialUpdate: true } : {}),
     ...(journalUpdatedFiles && journalUpdatedFiles.length > 0 ? { updatedFiles: journalUpdatedFiles } : {}),

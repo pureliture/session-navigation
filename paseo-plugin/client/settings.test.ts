@@ -797,6 +797,74 @@ describe("Outline settings & Session Navigation SettingsScreen", () => {
     expect(joined).toContain("Re-run a turn in the unverified scope.");
   });
 
+  test("SettingsScreen caps rendered hermes unverifiedScopes to 3 and summarizes total from unverifiedScopeCount", async () => {
+    const { SettingsScreen, formatUnverifiedScopesHint } = await import("./settingsScreen");
+    setUseOutlineSettingsOverride(() => ({
+      status: "ready",
+      revision: "rev-1",
+      values: { followVisibleSession: true, openPreviewOnRowClick: false, deepJumpTimeLimitSeconds: 10 },
+      saving: false,
+      saveError: null,
+      save: async () => true,
+      reset: async () => true,
+      reload: async () => {},
+    }));
+
+    const fiftyScopes = Array.from(
+      { length: 50 },
+      (_, i) => `hermes:atlas:2026-${String(i + 1).padStart(3, "0")}:unknown`,
+    );
+
+    // Server-capped 20 items with total unverifiedScopeCount=50 must report 47 remaining, not 17.
+    currentToggleData = {
+      ok: true,
+      omp: { installed: true, enabled: true, statusText: "Active" },
+      hermes: {
+        installed: true,
+        enabled: true,
+        profileCount: 1,
+        statusText: "1 profile (enabled).",
+        unverifiedScopes: fiftyScopes.slice(0, 20),
+        unverifiedScopeCount: 50,
+      },
+    };
+    const cappedText = collectText(expandTree(SettingsScreen({ theme: TEST_THEME }))).join("\n");
+    expect(cappedText).toContain(
+      "Unverified scopes: hermes:atlas:2026-001:unknown, hermes:atlas:2026-002:unknown, hermes:atlas:2026-003:unknown, and 47 more unverified scope(s).",
+    );
+    expect(cappedText).not.toContain("hermes:atlas:2026-004:unknown");
+    expect(cappedText).not.toContain("hermes:atlas:2026-020:unknown");
+
+    // Raw 50-element fallback without unverifiedScopeCount still caps display at 3 and computes 47 more.
+    currentToggleData = {
+      ok: true,
+      omp: { installed: true, enabled: true, statusText: "Active" },
+      hermes: {
+        installed: true,
+        enabled: true,
+        profileCount: 1,
+        statusText: "1 profile (enabled).",
+        unverifiedScopes: fiftyScopes,
+      },
+    };
+    const fallbackText = collectText(expandTree(SettingsScreen({ theme: TEST_THEME }))).join("\n");
+    expect(fallbackText).toContain(
+      "Unverified scopes: hermes:atlas:2026-001:unknown, hermes:atlas:2026-002:unknown, hermes:atlas:2026-003:unknown, and 47 more unverified scope(s).",
+    );
+    expect(fallbackText).not.toContain("hermes:atlas:2026-004:unknown");
+    expect(fallbackText).not.toContain("hermes:atlas:2026-050:unknown");
+
+    // Boundary and count-only formatting cases.
+    expect(formatUnverifiedScopesHint(fiftyScopes.slice(0, 3), 3)).toBe(
+      "Unverified scopes: hermes:atlas:2026-001:unknown, hermes:atlas:2026-002:unknown, hermes:atlas:2026-003:unknown.",
+    );
+    expect(formatUnverifiedScopesHint(fiftyScopes.slice(0, 4), 4)).toBe(
+      "Unverified scopes: hermes:atlas:2026-001:unknown, hermes:atlas:2026-002:unknown, hermes:atlas:2026-003:unknown, and 1 more unverified scope(s).",
+    );
+    expect(formatUnverifiedScopesHint([], 5)).toBe("Unverified scopes: 5 unverified scope(s).");
+    expect(formatUnverifiedScopesHint([], 0)).toBeNull();
+  });
+
   test("SettingsScreen surfaces outline errors on all outline controls and offers reload on settings error", async () => {
     const { SettingsScreen } = await import("./settingsScreen");
 

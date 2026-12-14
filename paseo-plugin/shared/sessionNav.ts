@@ -287,6 +287,7 @@ export const HermesAdapterToggleSchema = z.object({
   pluginInstalled: z.boolean().optional(),
   protectionSupportedOnDisk: z.boolean().optional(),
   unverifiedScopes: z.array(z.string()).optional(),
+  unverifiedScopeCount: z.number().int().nonnegative().optional(),
   profiles: z.array(HermesProfileToggleStateSchema).optional(),
   rolledBack: z.boolean().optional(),
   partialUpdate: z.boolean().optional(),
