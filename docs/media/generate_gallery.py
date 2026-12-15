@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Generate Session Navigation editorial promo and Paseo gallery images.
 
+Uses Chrome headless 2x rendering + Pillow LANCZOS downscaling on an original
+"Archival Editorial Paper & Ink" visual system (#F4F1EA dot-grid paper,
+Charter serif display typography, Avenir Next sans copy, SF Mono specs,
+cobalt/vermilion accents, and flat spec-plate frames).
+
 Usage:
     uv run --no-project --with pillow python docs/media/generate_gallery.py
 """
@@ -46,157 +51,174 @@ html, body {
   width: __W__px;
   height: __H__px;
   overflow: hidden;
-  background: #0C1014;
-  color: #F8FAFC;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Helvetica Neue", sans-serif;
+  background: #F4F1EA;
+  color: #11161C;
+  font-family: "Avenir Next", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
-.canvas {
+.sheet {
   position: relative;
   width: __W__px;
   height: __H__px;
-  background: __BG__;
+  background-color: #F4F1EA;
+  background-image: radial-gradient(#D9D2C4 1.15px, transparent 1.15px);
+  background-size: 24px 24px;
   overflow: hidden;
 }
-.frame-top {
+.masthead {
   position: absolute;
-  top: 108px;
-  left: 96px;
-  right: 96px;
-  height: 1px;
-  background: rgba(248, 250, 252, 0.09);
-}
-.frame-left, .frame-right {
-  position: absolute;
-  top: 84px;
-  bottom: 44px;
-  width: 1px;
-  background: rgba(248, 250, 252, 0.045);
-}
-.frame-left { left: 96px; }
-.frame-right { right: 96px; }
-.frame-tick {
-  position: absolute;
-  top: 107px;
-  left: 96px;
-  width: 28px;
-  height: 2.5px;
-  background: #F8FAFC;
-}
-.frame-cross {
-  position: absolute;
-  top: 98px;
-  right: 90px;
-  font-size: 16px;
-  line-height: 16px;
-  color: rgba(248, 250, 252, 0.25);
-  font-weight: 300;
-}
-.brand {
-  position: absolute;
-  top: 44px;
-  left: 96px;
-  display: flex;
-  align-items: center;
-  gap: 14px;
-}
-.brand img {
-  width: 38px;
-  height: 38px;
-  border-radius: 9px;
-}
-.brand-name {
-  font-size: 22px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  color: #F8FAFC;
-}
-.kicker {
-  font-size: 13px;
-  font-weight: 700;
-  letter-spacing: 0.18em;
-  text-transform: uppercase;
-}
-.headline {
-  font-size: 56px;
-  font-weight: 700;
-  line-height: 1.07;
-  letter-spacing: -0.03em;
-  color: #F8FAFC;
-}
-.punchline {
-  font-size: 38px;
-  font-weight: 600;
-  line-height: 1.15;
-  letter-spacing: -0.025em;
-  margin-top: 18px;
-}
-.window {
-  background: #14181D;
-  border: 1px solid rgba(248, 250, 252, 0.11);
-  border-radius: 16px;
-  box-shadow: 0 36px 90px rgba(0, 0, 0, 0.72), 0 8px 24px rgba(0, 0, 0, 0.45);
-  overflow: hidden;
-}
-.titlebar {
-  height: 38px;
-  background: #1A1F26;
-  border-bottom: 1px solid rgba(248, 250, 252, 0.08);
+  top: 34px;
+  left: 72px;
+  right: 72px;
+  height: 52px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 16px;
-  position: relative;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #D5CEC0;
 }
-.dots {
+.brand-lockup {
   display: flex;
-  gap: 8px;
   align-items: center;
+  gap: 13px;
 }
-.dot {
-  width: 11px;
-  height: 11px;
-  border-radius: 50%;
+.brand-lockup img {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  box-shadow: 0 3px 10px rgba(17, 22, 28, 0.16);
 }
-.dot-r { background: #FF5F56; }
-.dot-y { background: #FFBD2E; }
-.dot-g { background: #27C93F; }
-.title-pill {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
-  padding: 3px 14px;
-  border-radius: 999px;
-  background: rgba(248, 250, 252, 0.05);
-  border: 1px solid rgba(248, 250, 252, 0.08);
-  font-size: 12.5px;
-  font-weight: 500;
-  color: #CBD5E1;
-  letter-spacing: -0.01em;
-}
-.callout-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 11px;
-  background: #F8FAFC;
-  color: #0F172A;
-  border-radius: 999px;
-  padding: 11px 22px;
-  font-size: 16.5px;
+.brand-title {
+  font-size: 19px;
   font-weight: 700;
-  letter-spacing: -0.015em;
-  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.65);
-  white-space: nowrap;
+  letter-spacing: -0.02em;
+  color: #11161C;
 }
-.pill-dot {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  flex-shrink: 0;
+.index-stamp {
+  font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: #4B5563;
+  background: #FFFFFF;
+  border: 1px solid #D5CEC0;
+  border-radius: 6px;
+  padding: 5px 12px;
+}
+.serif {
+  font-family: Charter, Georgia, "Times New Roman", serif;
 }
 .mono {
   font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+}
+.display-headline {
+  font-family: Charter, Georgia, "Times New Roman", serif;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.07;
+  color: #11161C;
+}
+.paper-card {
+  background: #FFFFFF;
+  border: 1px solid #D5CEC0;
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(17, 22, 28, 0.07);
+}
+.spec-bezel {
+  background: #14181E;
+  border: 1px solid #1E242C;
+  border-radius: 12px;
+  box-shadow: 0 22px 48px rgba(17, 22, 28, 0.18);
+  overflow: hidden;
+}
+.spec-bar {
+  height: 34px;
+  background: #1B2028;
+  border-bottom: 1px solid #2A313D;
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.spec-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.spec-square {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+.spec-label {
+  font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: #CBD5E1;
+  text-transform: uppercase;
+}
+.spec-tag {
+  font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: #93C5FD;
+  background: rgba(37, 99, 235, 0.16);
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  border-radius: 4px;
+  padding: 2px 8px;
+  text-transform: uppercase;
+}
+.index-rail {
+  background: #FFFFFF;
+  border: 1px solid #D5CEC0;
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(17, 22, 28, 0.07);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 24px 28px;
+}
+.rail-items {
+  display: flex;
+  flex-direction: column;
+}
+.rail-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 18px 0;
+  border-bottom: 1px solid #E8E2D5;
+}
+.rail-row:first-child {
+  padding-top: 2px;
+}
+.rail-row:last-child {
+  border-bottom: none;
+  padding-bottom: 2px;
+}
+.rail-num {
+  font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 5px;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.rail-title {
+  font-size: 18.5px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: #11161C;
+  margin-bottom: 5px;
+}
+.rail-desc {
+  font-size: 15px;
+  line-height: 1.46;
+  color: #4B5563;
 }
 """
 
@@ -205,7 +227,7 @@ html, body {
 class SlideSpec:
     width: int
     height: int
-    bg_css: str
+    stamp_text: str
     body_html: str
     extra_css: str
     outputs: tuple[Path, ...]
@@ -220,7 +242,7 @@ def find_chrome() -> str:
     )
 
 
-def file_to_data_uri(img: Image.Image, fmt: str = "PNG") -> str:
+def image_to_data_uri(img: Image.Image, fmt: str = "PNG") -> str:
     buf = io.BytesIO()
     img.save(buf, format=fmt)
     encoded = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -235,20 +257,49 @@ def load_embedded_assets() -> tuple[str, str]:
         raise FileNotFoundError(f"Missing hero capture: {HERO_CAPTURE_PATH}")
 
     with Image.open(ICON_PATH) as icon_im:
-        icon_uri = file_to_data_uri(icon_im.convert("RGBA"), fmt="PNG")
+        icon_uri = image_to_data_uri(icon_im.convert("RGBA"), fmt="PNG")
 
     with Image.open(HERO_CAPTURE_PATH) as capture_im:
         cropped = capture_im.crop(HERO_CROP_BOX).convert("RGB")
-        capture_uri = file_to_data_uri(cropped, fmt="PNG")
+        capture_uri = image_to_data_uri(cropped, fmt="PNG")
 
     return icon_uri, capture_uri
+
+
+def make_rail_row(
+    num: str,
+    title: str,
+    desc: str,
+    fg_color: str,
+    bg_tint: str,
+) -> str:
+    return (
+        '<div class="rail-row">'
+        f'<span class="rail-num" style="color:{fg_color};background:{bg_tint};">{html.escape(num)}</span>'
+        "<div>"
+        f'<div class="rail-title">{html.escape(title)}</div>'
+        f'<div class="rail-desc">{html.escape(desc)}</div>'
+        "</div>"
+        "</div>"
+    )
+
+
+def make_spec_bar(color: str, label: str, tag: str) -> str:
+    return (
+        '<div class="spec-bar">'
+        '<div class="spec-left">'
+        f'<span class="spec-square" style="background:{color};"></span>'
+        f'<span class="spec-label">{html.escape(label)}</span>'
+        "</div>"
+        f'<span class="spec-tag">{html.escape(tag)}</span>'
+        "</div>"
+    )
 
 
 def build_html_doc(slide: SlideSpec, icon_uri: str) -> str:
     css = (
         BASE_CSS.replace("__W__", str(slide.width))
         .replace("__H__", str(slide.height))
-        .replace("__BG__", slide.bg_css)
         + "\n"
         + slide.extra_css
     )
@@ -259,15 +310,13 @@ def build_html_doc(slide: SlideSpec, icon_uri: str) -> str:
 <style>{css}</style>
 </head>
 <body>
-  <div class="canvas">
-    <div class="frame-left"></div>
-    <div class="frame-right"></div>
-    <div class="frame-top"></div>
-    <div class="frame-tick"></div>
-    <div class="frame-cross">+</div>
-    <div class="brand">
-      <img src="{icon_uri}" alt="Session Navigation icon" />
-      <span class="brand-name">Session Navigation</span>
+  <div class="sheet">
+    <div class="masthead">
+      <div class="brand-lockup">
+        <img src="{icon_uri}" alt="Session Navigation icon" />
+        <span class="brand-title">Session Navigation</span>
+      </div>
+      <div class="index-stamp">{html.escape(slide.stamp_text)}</div>
     </div>
     {slide.body_html}
   </div>
@@ -276,7 +325,13 @@ def build_html_doc(slide: SlideSpec, icon_uri: str) -> str:
 """
 
 
-def render_slide(chrome_bin: str, slide: SlideSpec, icon_uri: str, tmp_dir: Path, idx: int) -> None:
+def render_slide(
+    chrome_bin: str,
+    slide: SlideSpec,
+    icon_uri: str,
+    tmp_dir: Path,
+    idx: int,
+) -> None:
     html_path = tmp_dir / f"slide_{idx}.html"
     shot_path = tmp_dir / f"shot_{idx}.png"
     html_path.write_text(build_html_doc(slide, icon_uri), encoding="utf-8")
@@ -314,534 +369,813 @@ def render_slide(chrome_bin: str, slide: SlideSpec, icon_uri: str, tmp_dir: Path
                 )
             else:
                 resized.save(out_path, format="PNG", optimize=True)
-            print(f"Wrote {out_path.relative_to(REPO_ROOT)} ({resized.width}x{resized.height})")
-
-
-def make_callout(dot_color: str, label: str, extra_style: str = "") -> str:
-    style_attr = f' style="{extra_style}"' if extra_style else ""
-    return (
-        f'<div class="callout-pill"{style_attr}>'
-        f'<span class="pill-dot" style="background:{dot_color};"></span>'
-        f"<span>{html.escape(label)}</span>"
-        f"</div>"
-    )
-
-
-def make_window_header(title: str, right_html: str = "") -> str:
-    return f"""
-    <div class="titlebar">
-      <div class="dots">
-        <span class="dot dot-r"></span>
-        <span class="dot dot-y"></span>
-        <span class="dot dot-g"></span>
-      </div>
-      <div class="title-pill">{html.escape(title)}</div>
-      <div style="display:flex;align-items:center;gap:10px;">{right_html}</div>
-    </div>
-    """
+            print(
+                f"Wrote {out_path.relative_to(REPO_ROOT)} ({resized.width}x{resized.height})"
+            )
 
 
 def build_slides(capture_uri: str) -> list[SlideSpec]:
     # 1. Hero banner (1600x900)
+    hero_rail = "\n".join(
+        [
+            make_rail_row(
+                "01",
+                "Outline & Preview",
+                "Browse replies and grouped tool runs beside your Paseo chat without an adapter.",
+                "#1D4ED8",
+                "#DBEAFE",
+            ),
+            make_rail_row(
+                "02",
+                "Reversible Hide & Unhide",
+                "Shorten verbose outputs on the next model request while preserving every byte.",
+                "#C2410C",
+                "#FFEDD5",
+            ),
+            make_rail_row(
+                "03",
+                "OMP & Hermes manage_context",
+                "Unlock five context tools, /manage-context TUI, and /nav session commands.",
+                "#15803D",
+                "#DCFCE7",
+            ),
+        ]
+    )
     slide_hero = SlideSpec(
         width=1600,
         height=900,
-        bg_css=(
-            "radial-gradient(ellipse 68% 58% at 50% 62%, rgba(148, 197, 183, 0.13), transparent 70%), "
-            "radial-gradient(circle at 18% 22%, rgba(99, 102, 241, 0.08), transparent 45%), "
-            "#0C1014"
-        ),
+        stamp_text="01 / 05 · PASEO · OMP · HERMES",
         extra_css="""
-        .hero-header {
+        .hero-band {
           position: absolute;
-          top: 132px;
-          left: 160px;
-          right: 160px;
-          text-align: center;
+          top: 112px;
+          left: 72px;
+          right: 72px;
+          display: flex;
+          align-items: flex-end;
+          justify-content: space-between;
+          gap: 32px;
         }
-        .hero-title {
-          font-size: 48px;
-          font-weight: 700;
-          letter-spacing: -0.03em;
-          line-height: 1.08;
-          color: #F8FAFC;
-          margin-top: 10px;
+        .hero-pitch {
+          width: 440px;
+          font-size: 17.5px;
+          line-height: 1.48;
+          color: #4B5563;
+          padding-bottom: 4px;
         }
-        .hero-sub {
-          font-size: 30px;
-          font-weight: 600;
-          letter-spacing: -0.02em;
-          color: #94C5B7;
-          margin-top: 8px;
-        }
-        .hero-win {
+        .hero-stage {
           position: absolute;
-          top: 294px;
-          left: 50%;
-          transform: translateX(-50%);
-          width: 774px;
+          top: 262px;
+          left: 72px;
+          right: 72px;
+          height: 584px;
+          display: flex;
+          gap: 28px;
+          align-items: stretch;
         }
-        .hero-win img {
+        .hero-capture {
+          width: 824px;
+          flex-shrink: 0;
+        }
+        .hero-capture img {
           display: block;
-          width: 774px;
+          width: 824px;
           height: auto;
+        }
+        .hero-cmd {
+          background: #F4F1EA;
+          border: 1px solid #D5CEC0;
+          border-radius: 8px;
+          padding: 11px 14px;
+          font-size: 13px;
+          font-weight: 600;
+          color: #11161C;
         }
         """,
         body_html=f"""
-        <div class="hero-header">
-          <div class="kicker" style="color:#94C5B7;">PASEO · OMP · HERMES</div>
-          <div class="hero-title">Navigate long chats. Keep context lean.</div>
-          <div class="hero-sub">Without deleting history.</div>
+        <div class="hero-band">
+          <div class="display-headline" style="font-size:46px;">
+            Navigate long chats.<br/>Trim output <span style="font-style:italic;color:#2563EB;">without losing history.</span>
+          </div>
+          <div class="hero-pitch">
+            Live sidebar outline and read-only Preview inside Paseo, paired with optional OMP and Hermes adapters for reversible context compaction.
+          </div>
         </div>
-        <div class="window hero-win">
-          {make_window_header("Paseo · Session navigation")}
-          <img src="{capture_uri}" alt="Paseo chat beside Session Navigation list" />
+        <div class="hero-stage">
+          <div class="spec-bezel hero-capture">
+            {make_spec_bar("#3B82F6", "PASEO EXPLORER · STOREFRONT DEMO", "LIVE CAPTURE")}
+            <img src="{capture_uri}" alt="Paseo chat beside Session Navigation list" />
+          </div>
+          <div class="index-rail" style="flex:1;">
+            <div class="rail-items">{hero_rail}</div>
+            <div class="hero-cmd mono">$ paseo plugin add pureliture/session-navigation</div>
+          </div>
         </div>
-        {make_callout("#94C5B7", "Outline & Preview", "position:absolute; left:116px; top:484px;")}
-        {make_callout("#10B981", "Hide & Unhide", "position:absolute; right:124px; top:418px;")}
-        {make_callout("#8B5CF6", "manage_context tools", "position:absolute; right:112px; top:568px;")}
         """,
         outputs=(PROMO_DIR / "01-hero.png",),
     )
 
-    # 2. Core features 3x2 grid (1600x1000)
-    feature_cards = [
-        ("#94C5B7", "Session outline", "Browse replies and grouped tool runs right beside your Paseo chat."),
-        ("#7DD3FC", "Read-only Preview", "Inspect full command inputs and outputs without scrolling back."),
-        ("#6EE7B7", "Hide & Summarize", "Trim outgoing prompt copies via keep_lines rules or your session model."),
-        ("#F2B880", "Reversible Unhide", "Originals stay intact in chat history. Restore anytime without rerunning."),
-        ("#A78BFA", "manage_context tools", "Let agents batch-clean finished tool outputs in OMP and Hermes."),
-        ("#5EEAD4", "/manage-context & /nav", "Interactive TUI overlay in OMP and fast commands inside Hermes."),
+    # 2. Asymmetric 2-over-4 Editorial Bento Grid (1600x1000)
+    bento_bottom = [
+        (
+            "03 · TOOLS",
+            "manage_context suite",
+            "Registers manage_context, hide_context, summarize_context, list_context_items, and unhide_context.",
+        ),
+        (
+            "04 · OMP",
+            "/manage-context TUI",
+            "Interactive overlay in OMP to hide, summarize, unhide, re-hide, and batch-manage tool runs.",
+        ),
+        (
+            "05 · HERMES",
+            "/nav chat commands",
+            "Inspect and restore items right in conversation with /nav list, /nav messages, and /nav unhide.",
+        ),
+        (
+            "06 · STORAGE",
+            "Local SQLite engine",
+            "Bundled Node and Bun workers for Paseo and OMP (no Python), plus vendored Python for Hermes.",
+        ),
     ]
-    cards_html = "\n".join(
+    bento_bottom_html = "\n".join(
         f"""
-        <div class="fcard">
-          <div class="fbar" style="background:{accent};"></div>
-          <div class="ftitle">{html.escape(title)}</div>
-          <div class="fdesc">{html.escape(desc)}</div>
+        <div class="paper-card bcard-small">
+          <div class="beyebrow">{html.escape(eyebrow)}</div>
+          <div class="btitle-sm">{html.escape(title)}</div>
+          <div class="bdesc-sm">{html.escape(desc)}</div>
         </div>
         """
-        for accent, title, desc in feature_cards
+        for eyebrow, title, desc in bento_bottom
     )
     slide_features = SlideSpec(
         width=1600,
         height=1000,
-        bg_css=(
-            "radial-gradient(ellipse 64% 58% at 62% 72%, rgba(167, 139, 250, 0.11), transparent 70%), "
-            "radial-gradient(circle at 20% 28%, rgba(148, 197, 183, 0.08), transparent 48%), "
-            "#0C1014"
-        ),
+        stamp_text="02 / 05 · CAPABILITIES",
         extra_css="""
-        .feat-header {
+        .feat-head {
           position: absolute;
-          top: 144px;
-          left: 96px;
-          right: 96px;
+          top: 118px;
+          left: 72px;
+          right: 72px;
+          display: flex;
+          align-items: flex-end;
+          justify-content: space-between;
         }
-        .feat-grid {
+        .feat-sub {
+          font-size: 18px;
+          color: #4B5563;
+          padding-bottom: 6px;
+        }
+        .bento-wrap {
           position: absolute;
-          top: 416px;
-          left: 96px;
-          right: 96px;
-          display: grid;
-          grid-template-columns: repeat(3, 1fr);
-          gap: 24px;
-        }
-        .fcard {
-          position: relative;
-          background: #14191F;
-          border: 1px solid rgba(248, 250, 252, 0.09);
-          border-radius: 16px;
-          padding: 32px 30px 32px 36px;
-          min-height: 224px;
+          top: 266px;
+          left: 72px;
+          right: 72px;
+          bottom: 58px;
           display: flex;
           flex-direction: column;
-          justify-content: center;
-          box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+          gap: 24px;
         }
-        .fbar {
-          position: absolute;
-          left: 0;
-          top: 24px;
-          bottom: 24px;
-          width: 4px;
-          border-radius: 0 4px 4px 0;
+        .bento-top {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 24px;
+          height: 320px;
         }
-        .ftitle {
-          font-size: 27px;
+        .bcard-lead {
+          padding: 30px 32px;
+          display: flex;
+          flex-direction: column;
+          justify-content: space-between;
+        }
+        .bento-bottom {
+          display: grid;
+          grid-template-columns: repeat(4, 1fr);
+          gap: 20px;
+          flex: 1;
+        }
+        .bcard-small {
+          padding: 26px 24px;
+          display: flex;
+          flex-direction: column;
+        }
+        .beyebrow {
+          font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+          font-size: 12px;
+          font-weight: 700;
+          letter-spacing: 0.08em;
+          color: #6B7280;
+          margin-bottom: 14px;
+        }
+        .btitle-lg {
+          font-family: Charter, Georgia, "Times New Roman", serif;
+          font-size: 30px;
           font-weight: 700;
           letter-spacing: -0.02em;
-          color: #F8FAFC;
+          color: #11161C;
           margin-bottom: 12px;
         }
-        .fdesc {
-          font-size: 19px;
-          line-height: 1.45;
-          color: #94A3B8;
-          letter-spacing: -0.005em;
+        .bdesc-lg {
+          font-size: 17px;
+          line-height: 1.5;
+          color: #374151;
+        }
+        .bfoot-chip {
+          align-self: flex-start;
+          font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+          font-size: 12px;
+          font-weight: 600;
+          padding: 5px 11px;
+          border-radius: 6px;
+        }
+        .btitle-sm {
+          font-size: 21px;
+          font-weight: 700;
+          letter-spacing: -0.015em;
+          color: #11161C;
+          margin-bottom: 10px;
+        }
+        .bdesc-sm {
+          font-size: 15.5px;
+          line-height: 1.5;
+          color: #4B5563;
         }
         """,
         body_html=f"""
-        <div class="feat-header">
-          <div class="kicker" style="color:#94C5B7;">EVERYTHING INCLUDED</div>
-          <div class="headline" style="margin-top:16px;">Everything you need to navigate<br/>and trim long sessions.</div>
-          <div class="punchline" style="color:#A78BFA;">Three hosts. One engine.</div>
+        <div class="feat-head">
+          <div class="display-headline" style="font-size:50px;">
+            Six controls across<br/>Paseo, OMP, and Hermes.
+          </div>
+          <div class="feat-sub">One local SQLite store. No standalone daemon.</div>
         </div>
-        <div class="feat-grid">{cards_html}</div>
+        <div class="bento-wrap">
+          <div class="bento-top">
+            <div class="paper-card bcard-lead" style="border-top:4px solid #2563EB;">
+              <div>
+                <div class="beyebrow" style="color:#1D4ED8;">01 · PASEO PANEL</div>
+                <div class="btitle-lg">Session outline &amp; read-only Preview</div>
+                <div class="bdesc-lg">Open a synchronized list of prompts, replies, and grouped tool runs beside your Paseo chat. Click any row to read command inputs and outputs cleanly without scrolling back.</div>
+              </div>
+              <div class="bfoot-chip" style="color:#1D4ED8;background:#DBEAFE;">Works out of the box · Zero adapter needed</div>
+            </div>
+            <div class="paper-card bcard-lead" style="border-top:4px solid #C2410C;">
+              <div>
+                <div class="beyebrow" style="color:#C2410C;">02 · REVERSIBLE COMPACTION</div>
+                <div class="btitle-lg">Hide, Summarize &amp; instant Unhide</div>
+                <div class="bdesc-lg">Trim verbose outputs on the outgoing model copy using deterministic Hide rules (with keep_lines) or session-model Summarize. Host history and original bytes stay intact.</div>
+              </div>
+              <div class="bfoot-chip" style="color:#15803D;background:#DCFCE7;">Originals preserved · Restore without rerunning</div>
+            </div>
+          </div>
+          <div class="bento-bottom">{bento_bottom_html}</div>
+        </div>
         """,
         outputs=(PROMO_DIR / "02-features.png",),
     )
 
     # 3. Outline & Preview showcase + Paseo Gallery #1 (1600x1000)
+    outline_rail = "\n".join(
+        [
+            make_rail_row(
+                "01",
+                "Grouped tool runs",
+                "Expand tool groups right beside the conversation to locate failing commands fast.",
+                "#1D4ED8",
+                "#DBEAFE",
+            ),
+            make_rail_row(
+                "02",
+                "Inspect in Preview",
+                "Read full inputs and test outputs cleanly at the bottom without scrolling back.",
+                "#C2410C",
+                "#FFEDD5",
+            ),
+            make_rail_row(
+                "03",
+                "Optional adapters",
+                "Add OMP or Hermes to unlock Hide, Summarize, Unhide, and agent manage_context.",
+                "#15803D",
+                "#DCFCE7",
+            ),
+        ]
+    )
     slide_outline = SlideSpec(
         width=1600,
         height=1000,
-        bg_css=(
-            "radial-gradient(ellipse 62% 66% at 68% 55%, rgba(148, 197, 183, 0.13), transparent 70%), "
-            "radial-gradient(circle at 18% 82%, rgba(56, 189, 248, 0.06), transparent 45%), "
-            "#0C1014"
-        ),
+        stamp_text="03 / 05 · PASEO OUTLINE & PREVIEW",
         extra_css="""
-        .split-left {
+        .outline-band {
           position: absolute;
-          top: 200px;
-          left: 96px;
-          width: 486px;
-        }
-        .bullet-stack {
-          margin-top: 44px;
+          top: 114px;
+          left: 72px;
+          right: 72px;
           display: flex;
-          flex-direction: column;
-          gap: 14px;
+          align-items: flex-end;
+          justify-content: space-between;
+          gap: 36px;
         }
-        .dark-pill {
-          display: inline-flex;
-          align-items: center;
-          gap: 12px;
-          background: rgba(20, 25, 31, 0.9);
-          border: 1px solid rgba(248, 250, 252, 0.10);
-          border-radius: 12px;
-          padding: 13px 18px;
-          font-size: 17px;
-          color: #E2E8F0;
-          letter-spacing: -0.01em;
+        .outline-note {
+          width: 496px;
+          background: #FFFFFF;
+          border: 1px solid #D5CEC0;
+          border-radius: 10px;
+          padding: 16px 20px;
+          font-size: 16px;
+          line-height: 1.48;
+          color: #374151;
         }
-        .split-win {
+        .outline-stage {
           position: absolute;
-          top: 186px;
-          right: 96px;
-          width: 874px;
+          top: 282px;
+          left: 72px;
+          right: 72px;
+          height: 642px;
+          display: flex;
+          gap: 28px;
+          align-items: stretch;
         }
-        .split-win img {
+        .outline-capture {
+          width: 924px;
+          flex-shrink: 0;
+        }
+        .outline-capture img {
           display: block;
-          width: 874px;
+          width: 924px;
           height: auto;
+        }
+        .outline-foot {
+          font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+          font-size: 12px;
+          color: #4B5563;
+          background: #F4F1EA;
+          border: 1px solid #D5CEC0;
+          border-radius: 7px;
+          padding: 10px 12px;
         }
         """,
         body_html=f"""
-        <div class="split-left">
-          <div class="kicker" style="color:#94C5B7;">PASEO PLUGIN</div>
-          <div class="headline" style="margin-top:16px;">Find past replies<br/>and tool results<br/>beside your chat.</div>
-          <div class="punchline" style="color:#94C5B7;">No scrolling back.</div>
-          <div class="bullet-stack">
-            <div class="dark-pill"><span class="pill-dot" style="background:#94C5B7;"></span>Zero adapter needed for Outline &amp; Preview</div>
-            <div class="dark-pill"><span class="pill-dot" style="background:#7DD3FC;"></span>Expand grouped tool calls and read Output</div>
-            <div class="dark-pill"><span class="pill-dot" style="background:#A78BFA;"></span>Add OMP or Hermes for Hide &amp; manage_context</div>
+        <div class="outline-band">
+          <div class="display-headline" style="font-size:50px;">
+            Find past replies and tool results<br/>
+            <span style="font-style:italic;color:#2563EB;">right beside your Paseo chat.</span>
+          </div>
+          <div class="outline-note">
+            Open <strong style="color:#11161C;">+ &rarr; Session navigation</strong> in Explorer and click any row to inspect its Output in Preview.
           </div>
         </div>
-        <div class="window split-win">
-          {make_window_header("Paseo · Session navigation")}
-          <img src="{capture_uri}" alt="Paseo chat and Session Navigation panel" />
+        <div class="outline-stage">
+          <div class="spec-bezel outline-capture">
+            {make_spec_bar("#3B82F6", "PASEO EXPLORER · STOREFRONT DEMO", "LIVE CAPTURE")}
+            <img src="{capture_uri}" alt="Paseo chat and Session Navigation panel" />
+          </div>
+          <div class="index-rail" style="flex:1;">
+            <div class="rail-items">{outline_rail}</div>
+            <div class="outline-foot">Cmd/Ctrl+K &rarr; Open session navigation &middot; /nav</div>
+          </div>
         </div>
-        {make_callout("#94C5B7", "Inspect in Preview", "position:absolute; right:126px; top:828px;")}
         """,
         outputs=(PROMO_DIR / "03-outline-preview.png", PASEO_COVER_PATH),
     )
 
-    # 4. Hide & Restore comparison + Paseo Gallery #3 (1600x1000)
+    # 4. Side-by-side Hide & Restore comparison + Paseo Gallery #3 (1600x1000)
     slide_hide_restore = SlideSpec(
         width=1600,
         height=1000,
-        bg_css=(
-            "radial-gradient(ellipse 62% 68% at 70% 56%, rgba(110, 231, 183, 0.11), transparent 70%), "
-            "radial-gradient(circle at 22% 76%, rgba(125, 211, 252, 0.07), transparent 45%), "
-            "#0C1014"
-        ),
+        stamp_text="04 / 05 · HIDE & RESTORE",
         extra_css="""
-        .compare-left {
+        .diff-band {
           position: absolute;
-          top: 196px;
-          left: 96px;
-          width: 468px;
+          top: 112px;
+          left: 72px;
+          right: 72px;
+          display: flex;
+          align-items: flex-end;
+          justify-content: space-between;
+          gap: 36px;
         }
-        .pill-list {
-          margin-top: 46px;
+        .kpi-ledger {
+          width: 520px;
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          overflow: hidden;
+        }
+        .kpi-cell {
+          padding: 14px 20px;
+        }
+        .kpi-label {
+          font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+          font-size: 11px;
+          font-weight: 700;
+          letter-spacing: 0.08em;
+          color: #6B7280;
+          text-transform: uppercase;
+        }
+        .kpi-val {
+          font-size: 30px;
+          font-weight: 700;
+          letter-spacing: -0.025em;
+          margin-top: 2px;
+        }
+        .kpi-sub {
+          font-size: 13px;
+          color: #4B5563;
+        }
+        .diff-grid {
+          position: absolute;
+          top: 268px;
+          left: 72px;
+          right: 72px;
+          bottom: 56px;
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 28px;
+        }
+        .plate-left {
+          background: #FFFFFF;
+          border: 1px solid #D5CEC0;
+          border-top: 4px solid #2563EB;
+          border-radius: 12px;
+          box-shadow: 0 12px 32px rgba(17, 22, 28, 0.07);
           display: flex;
           flex-direction: column;
-          align-items: flex-start;
-          gap: 16px;
+          justify-content: space-between;
+          overflow: hidden;
         }
-        .compare-win {
-          position: absolute;
-          top: 164px;
-          right: 96px;
-          width: 896px;
-          padding-bottom: 18px;
-        }
-        .saved-badge {
-          background: rgba(16, 185, 129, 0.16);
-          border: 1px solid rgba(110, 231, 183, 0.36);
-          color: #6EE7B7;
-          font-size: 12.5px;
-          font-weight: 700;
-          padding: 4px 12px;
-          border-radius: 999px;
-        }
-        .unhide-btn {
-          background: #1E293B;
-          border: 1px solid rgba(248, 250, 252, 0.22);
-          color: #F8FAFC;
-          font-size: 12.5px;
-          font-weight: 700;
-          padding: 4px 13px;
-          border-radius: 7px;
-        }
-        .panel-body {
-          padding: 20px 24px 6px 24px;
+        .plate-right {
+          background: #14181E;
+          border: 1px solid #1E242C;
+          border-top: 4px solid #15803D;
+          border-radius: 12px;
+          box-shadow: 0 20px 44px rgba(17, 22, 28, 0.16);
           display: flex;
           flex-direction: column;
-          gap: 16px;
+          justify-content: space-between;
+          overflow: hidden;
+          color: #E2E8F0;
         }
-        .sec-label {
+        .plate-hdr {
+          padding: 16px 24px;
           display: flex;
           align-items: center;
           justify-content: space-between;
-          font-size: 13.5px;
-          font-weight: 600;
-          color: #CBD5E1;
-          margin-bottom: 8px;
         }
-        .sec-tag {
+        .plate-title {
+          font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+          font-size: 12.5px;
+          font-weight: 700;
+          letter-spacing: 0.08em;
+        }
+        .pill-saved {
           font-size: 12px;
-          color: #94A3B8;
-          font-weight: 500;
-        }
-        .code-box {
-          background: #0D1117;
-          border: 1px solid rgba(248, 250, 252, 0.08);
-          border-radius: 10px;
-          padding: 15px 18px;
-          font-size: 13.5px;
-          line-height: 1.58;
-          color: #CBD5E1;
-        }
-        .kept-line {
-          display: inline-block;
-          margin-top: 8px;
-          padding: 4px 9px;
+          font-weight: 700;
+          color: #15803D;
+          background: #DCFCE7;
+          border: 1px solid #86EFAC;
           border-radius: 6px;
-          background: rgba(16, 185, 129, 0.14);
-          border: 1px solid rgba(110, 231, 183, 0.25);
-          color: #6EE7B7;
+          padding: 4px 10px;
+        }
+        .btn-unhide {
+          font-size: 12.5px;
+          font-weight: 700;
+          color: #11161C;
+          background: #F4F1EA;
+          border: 1px solid #C8C0B0;
+          border-radius: 6px;
+          padding: 4px 12px;
+        }
+        .left-body {
+          padding: 20px 24px;
+          display: flex;
+          flex-direction: column;
+          gap: 18px;
+          flex: 1;
+        }
+        .file-meta {
+          display: flex;
+          justify-content: space-between;
+          font-size: 13.5px;
+          color: #4B5563;
           font-weight: 600;
         }
-        .win-footer {
-          padding: 10px 24px 0 24px;
+        .parchment-box {
+          background: #F7F5F0;
+          border: 1px solid #E5DFD3;
+          border-radius: 10px;
+          padding: 18px 20px;
+          font-size: 13.5px;
+          line-height: 1.62;
+          color: #1E293B;
+        }
+        .kept-highlight {
+          margin-top: 12px;
+          padding: 8px 12px;
+          background: #DCFCE7;
+          border: 1px solid #86EFAC;
+          border-radius: 7px;
+          color: #166534;
+          font-weight: 700;
+        }
+        .left-notes {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+          padding-top: 4px;
+        }
+        .note-item {
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          font-size: 14.5px;
+          color: #374151;
+          padding: 10px 14px;
+          background: #FBF9F5;
+          border: 1px solid #E8E2D5;
+          border-radius: 8px;
+        }
+        .note-mark {
+          font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+          font-size: 11.5px;
+          font-weight: 700;
+          color: #1D4ED8;
+        }
+        .dark-code {
+          margin: 20px 24px;
+          background: #0D1117;
+          border: 1px solid #262E3A;
+          border-radius: 10px;
+          padding: 20px 22px;
+          font-size: 13px;
+          line-height: 1.68;
+          color: #CBD5E1;
+          flex: 1;
+        }
+        .plate-foot {
+          padding: 13px 24px;
+          font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
           font-size: 12px;
-          color: #64748B;
           display: flex;
           justify-content: space-between;
         }
         """,
-        body_html=f"""
-        <div class="compare-left">
-          <div class="kicker" style="color:#6EE7B7;">HIDE &amp; RESTORE</div>
-          <div class="headline" style="margin-top:16px;">Hide verbose<br/>tool output.<br/>Keep every byte.</div>
-          <div class="punchline" style="color:#6EE7B7;">Originals stay untouched.</div>
-          <div class="pill-list">
-            {make_callout("#10B981", "Shorter copy sent to model")}
-            {make_callout("#0EA5E9", "One-click Unhide anytime")}
-            {make_callout("#8B5CF6", "Works via UI or manage_context")}
+        body_html="""
+        <div class="diff-band">
+          <div class="display-headline" style="font-size:48px;">
+            Shorten what goes to the model.<br/>
+            <span style="font-style:italic;color:#15803D;">Keep every byte of the original.</span>
+          </div>
+          <div class="paper-card kpi-ledger">
+            <div class="kpi-cell" style="border-right:1px solid #E5DFD3;">
+              <div class="kpi-label">Next request copy</div>
+              <div class="kpi-val" style="color:#2563EB;">142 B</div>
+              <div class="kpi-sub">saved 3.8K tok via Hide</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label">Chat history</div>
+              <div class="kpi-val" style="color:#15803D;">19.6 KiB</div>
+              <div class="kpi-sub">Original preserved intact</div>
+            </div>
           </div>
         </div>
-        <div class="window compare-win">
-          {make_window_header(
-              "Preview · read · inventory-details.txt",
-              '<span class="saved-badge">Hidden · saved 3.8K tok</span><span class="unhide-btn">Unhide</span>',
-          )}
-          <div class="panel-body">
+        <div class="diff-grid">
+          <div class="plate-left">
             <div>
-              <div class="sec-label">
-                <span>Sent to model · 142 B</span>
-                <span class="sec-tag">Next request copy only</span>
+              <div class="plate-hdr" style="border-bottom:1px solid #E5DFD3;">
+                <span class="plate-title" style="color:#1D4ED8;">01 · SENT TO MODEL</span>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span class="pill-saved">Hidden · saved 3.8K tok</span>
+                  <span class="btn-unhide">Unhide</span>
+                </div>
               </div>
-              <div class="code-box mono">
-                <div>[hidden] Original excerpt: Inventory detail: sample entries are available in the workspace; routine diagnostic detail retained for review.</div>
-                <div class="kept-line">Kept lines: &quot;160 checks passed; zero failures; release gate satisfied.&quot;</div>
+              <div class="left-body">
+                <div class="file-meta mono">
+                  <span>read · inventory-details.txt</span>
+                  <span>142 B replacement</span>
+                </div>
+                <div class="parchment-box mono">
+                  <div>[hidden] Original excerpt: Inventory detail: sample entries are available in the workspace; routine diagnostic detail retained for review.</div>
+                  <div class="kept-highlight">keep_lines: &quot;160 checks passed; zero failures; release gate satisfied.&quot;</div>
+                </div>
+                <div class="left-notes">
+                  <div class="note-item"><span class="note-mark">UI / TOOL</span><span>Triggered from Paseo Preview, /manage-context, /nav, or manage_context.</span></div>
+                  <div class="note-item"><span class="note-mark">RESTORE</span><span>Press Unhide or call unhide_context to resend the original without re-running.</span></div>
+                </div>
               </div>
             </div>
-            <div>
-              <div class="sec-label">
-                <span>Original output · 19.6 KiB</span>
-                <span class="sec-tag">Preserved in chat history</span>
-              </div>
-              <div class="code-box mono">
-                <div style="color:#F8FAFC;font-weight:600;">Northstar API — Release Diagnostic Report (inventory-details.txt)</div>
-                <div style="color:#475569;margin-bottom:6px;">──────────────────────────────────────────────────────────────────</div>
-                <div>Owner: Maya Chen (README.md, service.py) &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Port: 8088</div>
-                <div>Check 001..080: schema, auth middleware, health() &nbsp;&nbsp;<span style="color:#6EE7B7;">PASS (80/80)</span></div>
-                <div>Check 081..159: inventory ledger &amp; rollback tests &nbsp;&nbsp;&nbsp;<span style="color:#6EE7B7;">PASS (79/79)</span></div>
-                <div>Check 160: &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;release gate readiness verification &nbsp;<span style="color:#6EE7B7;">PASS (1/1)</span></div>
-                <div style="margin-top:10px;color:#F8FAFC;font-weight:600;">Final verdict: 160 checks passed; zero failures; release gate satisfied.</div>
-              </div>
+            <div class="plate-foot" style="border-top:1px solid #E5DFD3;color:#6B7280;background:#FBF9F5;">
+              <span>Outgoing model copy only</span>
+              <span>Rule Hide or session Summarize</span>
             </div>
           </div>
-          <div class="win-footer mono">
-            <span>item_e85324269d18cddd · v7 · manage_context / unhide_context</span>
-            <span>Original untouched</span>
+          <div class="plate-right">
+            <div style="display:flex;flex-direction:column;flex:1;">
+              <div class="plate-hdr" style="border-bottom:1px solid #262E3A;">
+                <span class="plate-title" style="color:#6EE7B7;">02 · PRESERVED ORIGINAL</span>
+                <span class="mono" style="font-size:12px;color:#6EE7B7;font-weight:700;">19.6 KiB · UNTOUCHED</span>
+              </div>
+              <div class="dark-code mono">
+                <div style="color:#F8FAFC;font-weight:700;">Northstar API &mdash; Release Diagnostic Report (inventory-details.txt)</div>
+                <div style="color:#475569;margin-bottom:10px;">------------------------------------------------------------------</div>
+                <div>Owner: Maya Chen (README.md, service.py) &nbsp;&nbsp;&nbsp;Port: 8088</div>
+                <div>Check 001..080: schema, auth middleware, health() &nbsp;<span style="color:#6EE7B7;">PASS (80/80)</span></div>
+                <div>Check 081..159: inventory ledger &amp; rollback tests &nbsp;<span style="color:#6EE7B7;">PASS (79/79)</span></div>
+                <div>Check 160: &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;release gate readiness check &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:#6EE7B7;">PASS (1/1)</span></div>
+                <div style="margin-top:14px;color:#94A3B8;">[... 154 routine diagnostic lines preserved verbatim in SQLite ...]</div>
+                <div style="margin-top:14px;color:#F8FAFC;font-weight:700;">Final verdict: 160 checks passed; zero failures; release gate satisfied.</div>
+              </div>
+            </div>
+            <div class="plate-foot" style="border-top:1px solid #262E3A;color:#94A3B8;background:#101419;">
+              <span>item_e85324269d18cddd &middot; v7</span>
+              <span>Original intact in host history</span>
+            </div>
           </div>
         </div>
         """,
         outputs=(PROMO_DIR / "04-hide-restore.png", PASEO_COMPARE_PATH),
     )
 
-    # 5. OMP & Hermes manage_context, /manage-context, /nav (1600x1000)
+    # 5. Dual Host Workbench + Shared Tool Bridge (1600x1000)
     slide_omp_hermes = SlideSpec(
         width=1600,
         height=1000,
-        bg_css=(
-            "radial-gradient(ellipse 62% 66% at 70% 56%, rgba(125, 211, 252, 0.11), transparent 70%), "
-            "radial-gradient(circle at 20% 78%, rgba(242, 184, 128, 0.08), transparent 46%), "
-            "#0C1014"
-        ),
+        stamp_text="05 / 05 · OMP & HERMES ADAPTERS",
         extra_css="""
-        .term-left {
+        .adapters-head {
           position: absolute;
-          top: 178px;
-          left: 96px;
-          width: 492px;
+          top: 112px;
+          left: 72px;
+          right: 72px;
         }
-        .install-card {
-          margin-top: 32px;
-          background: #14191F;
-          border: 1px solid rgba(248, 250, 252, 0.11);
-          border-radius: 14px;
-          padding: 18px 20px;
+        .adapters-sub {
+          font-size: 18.5px;
+          color: #4B5563;
+          margin-top: 10px;
+        }
+        .host-grid {
+          position: absolute;
+          top: 244px;
+          left: 72px;
+          right: 72px;
+          height: 468px;
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 24px;
+        }
+        .host-card {
+          padding: 22px 24px;
           display: flex;
           flex-direction: column;
-          gap: 10px;
+          justify-content: space-between;
         }
-        .install-label {
-          font-size: 11.5px;
-          font-weight: 700;
-          letter-spacing: 0.14em;
-          color: #94A3B8;
-          text-transform: uppercase;
+        .host-top {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          margin-bottom: 12px;
         }
-        .install-cmd {
+        .host-label {
+          font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
           font-size: 12px;
-          color: #E2E8F0;
-          background: #0C1014;
-          border: 1px solid rgba(248, 250, 252, 0.08);
-          border-radius: 8px;
-          padding: 10px 12px;
+          font-weight: 700;
+          letter-spacing: 0.08em;
+        }
+        .install-bar {
+          background: #F4F1EA;
+          border: 1px solid #D5CEC0;
+          border-radius: 7px;
+          padding: 9px 12px;
+          font-size: 12.5px;
+          font-weight: 600;
+          color: #11161C;
+          margin-bottom: 14px;
           white-space: nowrap;
         }
-        .term-win {
-          position: absolute;
-          top: 158px;
-          right: 96px;
-          width: 874px;
-          padding-bottom: 20px;
-        }
-        .term-body {
-          padding: 20px 24px 4px 24px;
+        .term-box {
+          background: #14181E;
+          border: 1px solid #1E242C;
+          border-radius: 10px;
+          padding: 16px 18px;
+          flex: 1;
           display: flex;
           flex-direction: column;
-          gap: 16px;
+          justify-content: space-between;
         }
-        .tui-frame {
-          background: #0D1117;
-          border: 1px solid rgba(148, 197, 183, 0.25);
-          border-radius: 10px;
-          padding: 14px 16px;
-          font-size: 13.5px;
-          line-height: 1.65;
-        }
-        .tui-head {
-          color: #94C5B7;
+        .term-cap {
+          font-size: 12px;
           font-weight: 700;
           padding-bottom: 8px;
-          margin-bottom: 8px;
-          border-bottom: 1px solid rgba(248, 250, 252, 0.08);
+          margin-bottom: 10px;
+          border-bottom: 1px solid #262E3A;
         }
-        .tui-row {
-          padding: 3px 10px;
-          border-radius: 6px;
+        .trow {
+          font-size: 12.5px;
+          line-height: 1.65;
           color: #CBD5E1;
           white-space: pre;
+          padding: 3px 8px;
+          border-radius: 5px;
         }
-        .tui-row-sel {
-          background: rgba(148, 197, 183, 0.16);
+        .trow-active {
+          background: rgba(59, 130, 246, 0.22);
           color: #F8FAFC;
           font-weight: 600;
         }
-        .tui-keys {
-          margin-top: 10px;
-          padding-top: 8px;
-          border-top: 1px solid rgba(248, 250, 252, 0.08);
+        .tkeys {
+          margin-top: 12px;
+          padding-top: 10px;
+          border-top: 1px solid #262E3A;
+          font-size: 11px;
+          line-height: 1.5;
           color: #94A3B8;
-          font-size: 12.5px;
+          white-space: pre;
         }
-        .hermes-frame {
-          background: #0D1117;
-          border: 1px solid rgba(248, 250, 252, 0.09);
-          border-radius: 10px;
-          padding: 15px 16px;
-          font-size: 13.5px;
-          line-height: 1.62;
-          color: #CBD5E1;
+        .bridge-card {
+          position: absolute;
+          top: 736px;
+          left: 72px;
+          right: 72px;
+          bottom: 56px;
+          padding: 20px 26px;
+          display: grid;
+          grid-template-columns: 1.45fr 1fr;
+          gap: 24px;
+          align-items: center;
         }
-        .hermes-head {
-          color: #7DD3FC;
+        .bridge-label {
+          font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+          font-size: 11.5px;
           font-weight: 700;
-          padding-bottom: 8px;
-          margin-bottom: 8px;
-          border-bottom: 1px solid rgba(248, 250, 252, 0.08);
+          letter-spacing: 0.08em;
+          color: #4B5563;
+          margin-bottom: 10px;
+        }
+        .bridge-code {
+          background: #14181E;
+          border-radius: 9px;
+          padding: 14px 18px;
+          font-size: 13px;
+          line-height: 1.62;
+          color: #E2E8F0;
         }
         """,
-        body_html=f"""
-        <div class="term-left">
-          <div class="kicker" style="color:#7DD3FC;">OMP &amp; HERMES ADAPTERS</div>
-          <div class="headline" style="margin-top:16px;">Let agents clean<br/>context. Stay<br/>in control.</div>
-          <div class="punchline" style="color:#7DD3FC;font-size:28px;line-height:1.25;">manage_context tool<br/>/manage-context &amp; /nav</div>
-          <div class="install-card">
-            <div class="install-label">Install in OMP or Hermes</div>
-            <div class="install-cmd mono">$ omp plugin install @pureliterature/manage-context-omp</div>
-            <div class="install-cmd mono">$ hermes plugins install session-navigation</div>
+        body_html="""
+        <div class="adapters-head">
+          <div class="display-headline" style="font-size:48px;">Same five tools in OMP and Hermes.</div>
+          <div class="adapters-sub">Install either plugin to unlock <span class="mono" style="color:#11161C;font-weight:600;">manage_context</span>, <span class="mono" style="color:#11161C;font-weight:600;">hide_context</span>, <span class="mono" style="color:#11161C;font-weight:600;">summarize_context</span>, <span class="mono" style="color:#11161C;font-weight:600;">list_context_items</span>, and <span class="mono" style="color:#11161C;font-weight:600;">unhide_context</span>.</div>
+        </div>
+        <div class="host-grid">
+          <div class="paper-card host-card" style="border-top:4px solid #2563EB;">
+            <div>
+              <div class="host-top">
+                <span class="host-label" style="color:#1D4ED8;">OMP EXTENSION · INTERACTIVE TUI</span>
+                <span class="mono" style="font-size:11.5px;color:#4B5563;">Bun worker</span>
+              </div>
+              <div class="install-bar mono">$ omp plugin install @pureliterature/manage-context-omp</div>
+            </div>
+            <div class="term-box mono">
+              <div>
+                <div class="term-cap" style="color:#93C5FD;">OMP &middot; /manage-context overlay (omp:default)</div>
+                <div class="trow trow-active">&gt; 1 [hidden]     read  inventory-details.txt  19.6 KiB -&gt; 142 B</div>
+                <div class="trow">  2 [summarized] bash  pytest tests/ -q       14.2 KiB -&gt; 310 B</div>
+                <div class="trow">  3 [visible]    read  package.json            1.1 KiB</div>
+              </div>
+              <div class="tkeys">Keys: [h] hide  [s] summarize  [u] unhide  [r] re-hide  [m] manage selected  [Esc] close</div>
+            </div>
           </div>
-          <div style="margin-top:26px;">
-            {make_callout("#0EA5E9", "Registers 5 context tools")}
+          <div class="paper-card host-card" style="border-top:4px solid #C2410C;">
+            <div>
+              <div class="host-top">
+                <span class="host-label" style="color:#C2410C;">HERMES PLUGIN · CHAT COMMANDS</span>
+                <span class="mono" style="font-size:11.5px;color:#4B5563;">Managed Python</span>
+              </div>
+              <div class="install-bar mono">$ hermes plugins install session-navigation</div>
+            </div>
+            <div class="term-box mono">
+              <div>
+                <div class="term-cap" style="color:#FDBA74;">Hermes &middot; /nav session commands</div>
+                <div class="trow" style="color:#F8FAFC;font-weight:600;">User&gt; /nav list</div>
+                <div class="trow">  1 [summarized] call_02  item_71c49022  3.8K tok  v1</div>
+                <div class="trow">  2 [hidden]     call_01  item_e8532426  2.9K tok  v1</div>
+                <div class="trow" style="color:#F8FAFC;font-weight:600;margin-top:6px;">User&gt; /nav unhide 1</div>
+                <div class="trow" style="color:#6EE7B7;">  Unhidden item_71c49022 (v2) &mdash; original restored</div>
+              </div>
+              <div class="tkeys">Profile-isolated state.sqlite3 &middot; safe /nav hide &amp; /nav unhide</div>
+            </div>
           </div>
         </div>
-        <div class="window term-win">
-          {make_window_header("OMP /manage-context & Hermes /nav")}
-          <div class="term-body">
-            <div class="tui-frame mono">
-              <div class="tui-head">OMP · /manage-context overlay (omp:default)</div>
-              <div class="tui-row tui-row-sel">&gt; 1 [hidden]     read  inventory-details.txt  19.6 KiB -&gt; 142 B  (keep_lines: 1)</div>
-              <div class="tui-row">  2 [summarized] bash  pytest tests/ -q       14.2 KiB -&gt; 310 B  (session LLM)</div>
-              <div class="tui-row">  3 [visible]    read  package.json            1.1 KiB           (eligible)</div>
-              <div class="tui-keys">Keys: [h] hide &nbsp; [s] summarize &nbsp; [u] unhide &nbsp; [r] re-hide &nbsp; [m] manage selected &nbsp; [Esc] close</div>
+        <div class="paper-card bridge-card">
+          <div>
+            <div class="bridge-label">SHARED AGENT TOOL CALL &middot; BATCH CLEANUP</div>
+            <div class="bridge-code mono">
+              <div style="color:#93C5FD;">manage_context(&#123; tool_call_ids: [&quot;call_01&quot;, &quot;call_02&quot;], action: &quot;auto&quot; &#125;)</div>
+              <div style="color:#6EE7B7;">-&gt; &#123; ok: true, applied: 2, skipped: 0, failed: 0 &#125;</div>
             </div>
-            <div class="hermes-frame mono">
-              <div class="hermes-head">Agent manage_context &amp; Hermes /nav commands</div>
-              <div style="color:#7DD3FC;">Tool: manage_context(&#123; tool_call_ids: [&quot;call_01&quot;, &quot;call_02&quot;], action: &quot;auto&quot; &#125;)</div>
-              <div style="color:#6EE7B7;margin-bottom:10px;">-&gt; &#123; ok: true, applied: 2, skipped: 0, failed: 0 &#125;</div>
-              <div style="color:#F8FAFC;font-weight:600;">User&gt; /nav list</div>
-              <div style="color:#CBD5E1;">  1 [summarized] call_02 &nbsp;item_71c49022 &nbsp;3.8K tok &nbsp;v1</div>
-              <div style="color:#F8FAFC;font-weight:600;margin-top:6px;">User&gt; /nav unhide 1</div>
-              <div style="color:#6EE7B7;">  Unhidden item_71c49022 (v2) — original restored without re-running</div>
+          </div>
+          <div>
+            <div class="bridge-label">REVERSIBLE RESTORE &middot; ZERO RE-RUN</div>
+            <div class="bridge-code mono">
+              <div style="color:#FDBA74;">unhide_context(&#123; item_id: &quot;item_71c49022&quot; &#125;)</div>
+              <div style="color:#6EE7B7;">-&gt; Original restored in next prompt</div>
             </div>
           </div>
         </div>
