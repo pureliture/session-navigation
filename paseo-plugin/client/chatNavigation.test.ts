@@ -1294,6 +1294,45 @@ test("complete history bounds stalled DOM paging to a few seconds", async () => 
   expect(notice).toBe(true);
 });
 
+for (const advances of [true, false]) {
+  test(`virtual travel only accelerates after the mounted gap shrinks (advances=${advances})`, async () => {
+    const root = new Element({ "data-testid": "agent-chat-scroll" });
+    const doc = new Element().add(root);
+    const rows = Array.from({ length: 100 }, (_, i) => row(`prompt-${i}`, "user"));
+    const mounted = new Element({ "data-history-row-id": "prompt-80", "data-index": "80" });
+    root.add(mounted);
+    root.scrollHeight = 10000;
+    root.clientHeight = 300;
+    root.scrollTop = 8000;
+    let clock = 0;
+    const moves: number[] = [];
+    root.scrollTo = ({ top }) => {
+      root.scrollTop = top;
+      if (Math.abs(top - 8000) > 16 && !mounted.scrolled && mounted.attrs["data-history-row-id"] !== "prompt-10") moves.push(clock);
+    };
+    (doc as any).defaultView = {
+      requestAnimationFrame: (callback: () => void) => {
+        queueMicrotask(() => {
+          clock += 16;
+          if (clock >= 96) { cancelChatNavigation(); return; }
+          const index = moves.length >= 2 ? 10 : advances ? 55 : 85;
+          mounted.attrs["data-history-row-id"] = `prompt-${index}`;
+          mounted.attrs["data-index"] = String(index);
+          callback();
+        });
+      },
+    };
+    const result = scrollToMessageInChat(rows[10], rows, { document: doc, now: () => clock, timeoutMs: 600 });
+    if (!advances) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      cancelChatNavigation();
+    }
+    expect(await result).toBe(advances);
+    expect(moves).toEqual(advances ? [0, 32] : [0]);
+    expect(mounted.scrolled).toBe(advances);
+  });
+}
+
 for (const [start, targetIndex, inverted] of [[590, 300, false], [0, 300, false], [300, 500, false],
   [590, 300, true], [300, 500, true]] as const) {
   test(`virtualized window seeks ${start} -> ${targetIndex}, inverted=${inverted}, without paging`, async () => {

@@ -942,7 +942,7 @@ function outlineRailTickIsActive(rail: any, seq: number): boolean {
   return Boolean(tick && outlineTickNodeIsActive(tick.node));
 }
 
-function waitForAnimationFrames(doc: any, count: number, timeoutMs = count * 50): Promise<void> {
+function waitForAnimationFrames(doc: any, count: number, timeoutMs = count * 50, ready?: () => boolean): Promise<void> {
   const view = doc?.defaultView;
   const setTimer = typeof view?.setTimeout === "function" ? view.setTimeout.bind(view) : setTimeout;
   const clearTimer = typeof view?.clearTimeout === "function" ? view.clearTimeout.bind(view) : clearTimeout;
@@ -961,8 +961,9 @@ function waitForAnimationFrames(doc: any, count: number, timeoutMs = count * 50)
     const timer = setTimer(finish, Math.max(0, timeoutMs));
     let remaining = count;
     const step = () => {
+      if (settled) return;
       remaining -= 1;
-      if (remaining <= 0) finish();
+      if (remaining <= 0 && (!ready || ready())) finish();
       else raf(step);
     };
     raf(step);
@@ -1279,6 +1280,8 @@ async function tryOutlineRailJump(
 }
 
 const CHAT_NAVIGATION_TIMEOUT_MS = 30000;
+const SEEK_STEP_MS = 100;
+const VIRTUAL_ROW = "[data-history-row-id][data-index]";
 const CHAT_NAVIGATION_CANCEL_KEYS = new Set(["PageUp", "PageDown", "ArrowUp", "ArrowDown", "Home", "End", " "]);
 
 let navigationVersion = 0;
@@ -1483,7 +1486,7 @@ function scanMountedRowNode(node: any, lookup: ReturnType<typeof createMountedRo
 }
 
 function mountedRowIndices(root: any, rows: Row[]): MountedRowScan {
-  const virtual = Array.from(root.querySelectorAll("[data-history-row-id][data-index]")) as any[];
+  const virtual = Array.from(root.querySelectorAll(VIRTUAL_ROW)) as any[];
   const nodes = virtual.length ? virtual : (Array.from(root.querySelectorAll(ROW)) as any[]);
   const collected = new Set<number>();
 
@@ -1893,7 +1896,7 @@ async function navigate(
     }
     const now = options.now ?? Date.now;
     const deadline = now() + CHAT_NAVIGATION_TIMEOUT_MS;
-    const wait = options.afterLoad ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
+    const wait = options.afterLoad ?? (() => new Promise<void>((resolve) => setTimeout(resolve, SEEK_STEP_MS)));
     let lastAttempt = -Infinity;
     const bounds: SearchBounds = {};
     const signature = () => JSON.stringify((Array.from(root.querySelectorAll(ROW)) as any[]).map((node) =>
@@ -2019,7 +2022,7 @@ async function navigate(
       }
       const movementEvidence = movementEvidencePending;
       movementEvidencePending = false;
-      const mountedNow = mountedRowIndices(root, rows).indices;
+      const { indices: mountedNow, virtual } = mountedRowIndices(root, rows);
       const mountedNowOrders = mountedNow.map((idx) => rowOrder(rows, idx));
       const knownOrderWindow = targetOrder >= 0 && mountedNowOrders.length > 0;
       let gapImproved = false;
@@ -2168,12 +2171,26 @@ async function navigate(
           (!paginationObserved || (lastOutcome !== "needOlder" && lastOutcome !== "moved"))
         ) pagingInFlight = false;
       } else if (lastOutcome !== "needOlder" && lastOutcome !== "moved") pagingInFlight = false;
-      if (!root.querySelector('[data-testid="load-older-history-spinner"]') && now() - lastAttempt >= 100) {
+      const virtualTravel = knownOrderWindow && virtual.length > 0 && deepSeekStartedAt === null &&
+        !paginationObserved && !options.afterLoad && typeof doc.defaultView?.requestAnimationFrame === "function";
+      const advanced = virtualTravel && movementEvidence && gapImproved;
+      let nextWait = wait;
+      if (!root.querySelector('[data-testid="load-older-history-spinner"]') && (advanced || now() - lastAttempt >= SEEK_STEP_MS)) {
+        const firstId = virtualTravel ? virtual[0].getAttribute("data-history-row-id") : null;
         lastOutcome = null;
         movementEvidencePending = false;
         const outcome = seekMountedWindow(root, doc, rows, row, bounds);
         lastOutcome = outcome;
-        if (outcome === "moved") movementEvidencePending = true;
+        if (outcome === "moved") {
+          movementEvidencePending = true;
+          // 새 가상 행이 렌더되면 고정 대기를 끝낸다. 창이 그대로면 기존 간격을 지킨다.
+          if (firstId) {
+            nextWait = () => waitForAnimationFrames(doc, 2, SEEK_STEP_MS, () => {
+              const current = root.querySelector(VIRTUAL_ROW)?.getAttribute("data-history-row-id");
+              return Boolean(current && current !== firstId);
+            });
+          }
+        }
         if (outcome === "needOlder") markDeepSeek();
         if (outcome === "moved" || outcome === "atNewerEdge") {
           lastAttempt = now();
@@ -2215,7 +2232,7 @@ async function navigate(
         failureCutoff = paginationCutoffActive ? "pagination_stall" : "no_progress";
         break;
       }
-      if (!(await navigationDelay(wait, options.cancellation))) return false;
+      if (!(await navigationDelay(nextWait, options.cancellation))) return false;
     }
     if (version === navigationVersion && failureCutoff !== null) {
       if (failure) {
