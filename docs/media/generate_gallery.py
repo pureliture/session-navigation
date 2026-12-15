@@ -832,7 +832,7 @@ def build_slides(capture_uri: str) -> list[SlideSpec]:
               <div class="tui-row tui-row-sel">&gt; 1 [hidden]     read  inventory-details.txt  19.6 KiB -&gt; 142 B  (keep_lines: 1)</div>
               <div class="tui-row">  2 [summarized] bash  pytest tests/ -q       14.2 KiB -&gt; 310 B  (session LLM)</div>
               <div class="tui-row">  3 [visible]    read  package.json            1.1 KiB           (eligible)</div>
-              <div class="tui-keys">Keys: [h] hide &nbsp; [s] summarize &nbsp; [a] auto &nbsp; [u] unhide &nbsp; [r] refresh &nbsp; [Esc] close</div>
+              <div class="tui-keys">Keys: [h] hide &nbsp; [s] summarize &nbsp; [u] unhide &nbsp; [r] re-hide &nbsp; [m] manage selected &nbsp; [Esc] close</div>
             </div>
             <div class="hermes-frame mono">
               <div class="hermes-head">Agent manage_context &amp; Hermes /nav commands</div>
