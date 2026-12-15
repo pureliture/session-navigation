@@ -1398,27 +1398,64 @@ type MountedRowScan = {
   virtual: any[];
 };
 
+function createMountedRowLookup(rows: Row[]) {
+  const ids = rows.map(rowIdentityIds);
+  let hints: string[][] | undefined;
+  return {
+    uniqueId(value: string): number | null {
+      // 일치하는 ID는 원문 또는 디코딩한 값에 반드시 포함된다. 세부 판정은 기존 규칙을 유지한다.
+      const searchable = value.includes("%")
+        ? [value, safeDecodeURIComponent(value), ...decodedSlashParts(value)].join("\n")
+        : value;
+      let hit: number | null = null;
+      for (let i = 0; i < ids.length; i++) {
+        for (const id of ids[i]) {
+          if (!searchable.includes(id) || !identityMatches(value, id)) continue;
+          if (hit !== null) return null;
+          hit = i;
+          break;
+        }
+      }
+      return hit;
+    },
+    uniqueText(raw: string): number | null {
+      if (!raw) return null;
+      hints ??= rows.map((candidate) =>
+        candidate.kind === "tool" || paseoSystemMessageId(candidate)
+          ? []
+          : textNeedles(messageHints(candidate), MESSAGE_TEXT_NEEDLE_MAX_LEN).filter((needle) => needle.length > 8),
+      );
+      const clean = normalizedClean(raw);
+      const full = normalized(raw);
+      let longest = 0;
+      let hit: number | null = null;
+      for (let i = 0; i < hints.length; i++) {
+        for (const needle of hints[i]) {
+          if (needle.length < longest || (!clean.includes(needle) && !full.includes(needle))) continue;
+          if (needle.length > longest) {
+            longest = needle.length;
+            hit = i;
+          } else if (hit !== i) {
+            hit = null;
+          }
+        }
+      }
+      return hit;
+    },
+  };
+}
+
 // Identify the outline rows a single mounted node anchors to. Identity attributes
 // (own, then tool-ish descendants) outrank text; a strong (>8 char) unique-longest
 // text needle is the fallback. Returns every distinct id-matched row plus the
 // unique text-matched row so callers can judge ambiguity themselves.
-function scanMountedRowNode(node: any, rows: Row[]): { idRows: number[]; textRow: number | null } {
+function scanMountedRowNode(node: any, lookup: ReturnType<typeof createMountedRowLookup>): { idRows: number[]; textRow: number | null } {
   const idRows: number[] = [];
   const collectUniqueIdMatch = (value: string): boolean => {
-    let hit = -1;
-    let count = 0;
-    for (let i = 0; i < rows.length; i++) {
-      if (rowIdentityIds(rows[i]).some((id) => identityMatches(value, id))) {
-        hit = i;
-        count++;
-        if (count > 1) return false;
-      }
-    }
-    if (count === 1) {
-      if (!idRows.includes(hit)) idRows.push(hit);
-      return true;
-    }
-    return false;
+    const hit = lookup.uniqueId(value);
+    if (hit === null) return false;
+    if (!idRows.includes(hit)) idRows.push(hit);
+    return true;
   };
 
   const ownValues = IDENTITY_ATTRIBUTES.map((attr) => node.getAttribute(attr)).filter(Boolean) as string[];
@@ -1438,26 +1475,11 @@ function scanMountedRowNode(node: any, rows: Row[]): { idRows: number[]; textRow
   if (matchedById) return { idRows, textRow: null };
   if (domNodeIsToolCall(node) || domNodeIsThought(node)) return { idRows, textRow: null };
   // Never treat Paseo's 40-item virtualizer `data-index` as an index into Outline `rows`.
-  const raw = node.textContent ?? "";
-  let longest = 0;
-  let matched: number[] = [];
-  rows.forEach((candidate, candidateIndex) => {
-    if (candidate.kind === "tool" || paseoSystemMessageId(candidate)) return;
-    const needles = textNeedles(messageHints(candidate), MESSAGE_TEXT_NEEDLE_MAX_LEN);
-    const needle = needles.filter((value) => matchesNeedle(raw, value)).sort((x, y) => y.length - x.length)[0];
-    // Short (<=8 char) needles like "수정 결과" false-match unrelated chats and
-    // poison seek direction (older target misread as newer). Only long needles
-    // may establish the mounted window; ID matches above are unaffected.
-    if (needle && needle.length > 8) {
-      if (needle.length > longest) {
-        longest = needle.length;
-        matched = [candidateIndex];
-      } else if (needle.length === longest) {
-        matched.push(candidateIndex);
-      }
-    }
-  });
-  return { idRows, textRow: matched.length === 1 ? matched[0] : null };
+  // Short (<=8 char) needles like "수정 결과" false-match unrelated chats and
+  // poison seek direction (older target misread as newer). Only long needles
+  // may establish the mounted window; ID matches above are unaffected. The
+  // length filter lives inside the scan-scoped lookup.
+  return { idRows, textRow: lookup.uniqueText(node.textContent ?? "") };
 }
 
 function mountedRowIndices(root: any, rows: Row[]): MountedRowScan {
@@ -1465,21 +1487,10 @@ function mountedRowIndices(root: any, rows: Row[]): MountedRowScan {
   const nodes = virtual.length ? virtual : (Array.from(root.querySelectorAll(ROW)) as any[]);
   const collected = new Set<number>();
 
-  const collectStandaloneIdMatch = (value: string): void => {
-    let hit = -1;
-    let count = 0;
-    for (let i = 0; i < rows.length; i++) {
-      if (rowIdentityIds(rows[i]).some((id) => identityMatches(value, id))) {
-        hit = i;
-        count++;
-        if (count > 1) return;
-      }
-    }
-    if (count === 1) collected.add(hit);
-  };
+  const lookup = createMountedRowLookup(rows);
 
   for (const node of nodes) {
-    const scan = scanMountedRowNode(node, rows);
+    const scan = scanMountedRowNode(node, lookup);
     for (const rowIdx of scan.idRows) collected.add(rowIdx);
     if (scan.textRow !== null) collected.add(scan.textRow);
   }
@@ -1487,7 +1498,8 @@ function mountedRowIndices(root: any, rows: Row[]): MountedRowScan {
   if (virtual.length === 0 && typeof root.querySelectorAll === "function") {
     for (const toolNode of Array.from(root.querySelectorAll("[data-tool-call-id]")) as any[]) {
       const val = toolNode.getAttribute?.("data-tool-call-id");
-      if (val) collectStandaloneIdMatch(val);
+      const hit = val ? lookup.uniqueId(val) : null;
+      if (hit !== null) collected.add(hit);
     }
   }
 

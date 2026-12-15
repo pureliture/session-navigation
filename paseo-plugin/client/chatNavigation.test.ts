@@ -1233,6 +1233,32 @@ test("identityMatches extracts raw ids from rendered composite chat ids (beautif
   expect(identityMatches(`${turn}/${callId}`, "call_AAAAAAAAAAAAAAAAAAAAAA")).toBe(false);
 });
 
+test("mounted anchors preserve encoded ids and reject ambiguous identities and text ties", async () => {
+  const root = new Element({ "data-testid": "agent-chat-scroll" });
+  const doc = new Element().add(root);
+  const rows = [
+    row("missing", "user"), row("same-id", "user"), row("user-same-id", "user"),
+    row("call/one"), { ...row("text-id", "user"), summary_line: "unique anchor text" },
+    { ...row("tie-a", "user"), summary_line: "duplicated text" },
+    { ...row("tie-b", "user"), summary_line: "duplicated text" },
+  ];
+  root.add(
+    new Element({ "data-history-row-id": "same-id", "data-index": "0" }),
+    new Element({ "data-history-row-id": "bad%zz/call%2Fone/0", "data-index": "1" }),
+    new Element({ "data-history-row-id": "other", "data-index": "2" }, "unique **anchor** text"),
+    new Element({ "data-history-row-id": "third", "data-index": "3" }, "duplicated text"),
+  );
+  let clock = 0;
+  const reports: ClientJumpDiagnostic[] = [];
+  expect(await scrollToMessageInChat(rows[0], rows, {
+    document: doc, now: () => clock, noProgressTimeoutMs: 800,
+    afterLoad: async () => { clock += 100; },
+    reportSeekDiagnostic: (entry) => { reports.push(entry); },
+  })).toBe(false);
+  expect(reports[0]?.seek?.mounted_min_order).toBe(3);
+  expect(reports[0]?.seek?.mounted_max_order).toBe(4);
+});
+
 test("present target still navigates; incomplete or failed fetch cannot establish absence", async () => {
   const f = fixture();
   for (const getHistory of [
