@@ -1,4 +1,5 @@
 import type { Row } from "../shared/sessionNav";
+import { promptLabel } from "./promptActor";
 
 export function previewContent(row: Row | null) {
   if (!row) return { subtitle: "", sections: [], metadata: "" };
@@ -26,7 +27,7 @@ export function previewContent(row: Row | null) {
     row.kind === "assistant" || row.kind === "agent"
       ? "Agent"
       : row.kind === "user"
-        ? "User"
+        ? promptLabel(row)
         : row.tool_name || row.kind || "Item";
   return {
     subtitle,

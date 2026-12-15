@@ -3,6 +3,7 @@ import { messageSummarySnippet, truncateString, utf8ByteLength } from "./outline
 import { childrenForCall, type ChildScope } from "./subagents";
 import { fallbackToolPreview } from "./toolPreview";
 import { attachFallbackRowIdentity } from "./fallbackRowIdentity";
+import { agentPrompt } from "./promptActor";
 
 function entryTimelineIndex(entry: any): number | undefined {
   const seq = entry?.seqStart;
@@ -377,13 +378,15 @@ export function buildFallbackTimelineRows(entries: readonly any[]): Row[] {
     const itemType = typeof item.type === "string" ? item.type : "";
     const rawMsgId = resolveRawMessageId(item);
 
-    if (itemType === "user_message" || itemType === "assistant_message") {
-      const isUser = itemType === "user_message";
-      const text = typeof item.text === "string" ? item.text : "";
+    const agent = agentPrompt(item);
+    if (agent || itemType === "user_message" || itemType === "assistant_message") {
+      const isUser = Boolean(agent) || itemType === "user_message";
+      const text = agent?.text ?? (typeof item.text === "string" ? item.text : "");
+      const messageId = agent?.callId ?? rawMsgId;
       const timelineIndex = entryTimelineIndex(entry);
       result.push(attachFallbackRowIdentity({
-        item_id: rawMsgId,
-        tool_call_id: rawMsgId ?? "",
+        item_id: messageId,
+        tool_call_id: messageId ?? "",
         kind: isUser ? "user" : "assistant",
         tool_name: isUser ? "user" : "assistant",
         status: "visible",
@@ -392,6 +395,7 @@ export function buildFallbackTimelineRows(entries: readonly any[]): Row[] {
         bytes_size: utf8ByteLength(text),
         summary_line: messageSummarySnippet(text),
         message_text: text,
+        ...(agent ? { agent_message_call_id: agent.callId, manageable: false } : {}),
         ...(timelineIndex !== undefined
       ? { timeline_index: timelineIndex, daemon_timeline_seq: timelineIndex }
       : {}),
@@ -435,8 +439,11 @@ export function mergeLinkedParentRows(
 }
 
 function withTimelinePosition(row: Row, timelineRow: Row): Row {
-  if (typeof timelineRow.timeline_index !== "number") return row;
-  const next = { ...row, timeline_index: timelineRow.timeline_index };
+  const labeled = row.kind === "user" && timelineRow.agent_message_call_id
+    ? { ...row, agent_message_call_id: timelineRow.agent_message_call_id }
+    : row;
+  if (typeof timelineRow.timeline_index !== "number") return labeled;
+  const next = { ...labeled, timeline_index: timelineRow.timeline_index };
   if (typeof timelineRow.daemon_timeline_seq === "number") {
     next.daemon_timeline_seq = timelineRow.daemon_timeline_seq;
   } else {

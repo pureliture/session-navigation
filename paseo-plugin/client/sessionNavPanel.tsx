@@ -59,6 +59,7 @@ import {
   type OutlineRow,
 } from "./outlineGrouping";
 import { mergeHermesTimelineRows, mergeLinkedParentRows } from "./fallbackTimeline";
+import { readLastPromptCallId, withPromptActors } from "./promptActor";
 import { acquireFallbackTimelineObservation, fallbackEntriesCountLabel, fallbackTimelineRowsQueryKey, hasPendingFallbackRevalidation, loadFallbackTimelineRows, registerFallbackTimelineConsumer, resolveFallbackTimelineDisplay, restartFallbackTimelineHistory } from "./fallbackTimelineLoader";
 import { SessionNavEmptyRowsText } from "./fallbackEmptyState";
 import { MemoOutlineRowItem, OutlineEmptyState } from "./outlineRows";
@@ -1148,6 +1149,29 @@ export function SessionNavPanel({
 
   const serverRows = listQuery.data?.items ?? [];
   const fallbackRows = fallbackTimelineQuery.data?.rows ?? [];
+  // Only the unfiltered server list ends at the current prompt. A search can end on an older turn.
+  const lastPromptId = hasServerTimeline && !query && !listQuery.isPlaceholderData
+    ? serverRows.findLast((row) => row.kind === "user")?.item_id ?? null
+    : null;
+  const actorKey = useMemo(() => ["session-nav", "last-prompt", agentId, scopeKey] as const, [agentId, scopeKey]);
+  const lastPromptQuery = useQuery({
+    queryKey: [...actorKey, lastPromptId],
+    enabled: Boolean(lastPromptId && agentId && paseoAgents),
+    queryFn: async () => agentId && paseoAgents ? readLastPromptCallId(paseoAgents.ref(agentId).timeline) : null,
+    staleTime: 30000,
+    retry: false,
+  });
+  const labeledServerRows = useMemo(() => {
+    if (!hasServerTimeline) return serverRows;
+    const actors = new Map<string, string>();
+    // Preserve already resolved prompts across turns and searches, without fetching older history.
+    for (const [key, callId] of queryClient.getQueriesData<string | null>({ queryKey: actorKey })) {
+      const id = key[actorKey.length];
+      if (typeof id === "string" && callId) actors.set(id, callId);
+    }
+    if (lastPromptId && lastPromptQuery.data) actors.set(lastPromptId, lastPromptQuery.data);
+    return withPromptActors(serverRows, actors);
+  }, [hasServerTimeline, serverRows, actorKey, lastPromptId, lastPromptQuery.data, queryClient]);
   const fallbackRowsInvalidated = Boolean(
     agentId && queryClient.getQueryState(fallbackTimelineRowsQueryKey(agentId))?.isInvalidated,
   );
@@ -1173,11 +1197,12 @@ export function SessionNavPanel({
       resolvedScopeKey
         ? needsHermesFallbackMerge
           ? mergeHermesTimelineRows(serverRows, fallbackRows, scopes, resolvedScopeKey, fallbackComplete)
-          : mergeLinkedParentRows(serverRows, fallbackRows, scopes, resolvedScopeKey)
+          : mergeLinkedParentRows(labeledServerRows, fallbackRows, scopes, resolvedScopeKey)
         : fallbackRows,
     [
       resolvedScopeKey,
       serverRows,
+      labeledServerRows,
       needsHermesFallbackMerge,
       fallbackRows,
       fallbackComplete,

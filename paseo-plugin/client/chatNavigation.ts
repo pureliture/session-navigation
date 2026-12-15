@@ -71,6 +71,12 @@ function decodeXmlEntities(text: string): string {
 }
 
 function paseoSystemMessageId(row: Row): string | null {
+  if (row.agent_message_call_id) {
+    const prefix = "paseo-agent-message:";
+    return row.agent_message_call_id.startsWith(prefix)
+      ? row.agent_message_call_id.slice(prefix.length)
+      : row.agent_message_call_id;
+  }
   if (!row.message_text) return null;
   const decoded = decodeXmlEntities(stripSystemBlocks(row.message_text));
   if (!decoded.includes("<paseo-system")) return null;
@@ -80,6 +86,7 @@ function paseoSystemMessageId(row: Row): string | null {
 }
 
 function isPaseoSystemRow(row: Row): boolean {
+  if (row.agent_message_call_id) return true;
   if (row.message_text) {
     const decoded = decodeXmlEntities(stripSystemBlocks(row.message_text));
     if (decoded.includes("<paseo-system")) return true;
@@ -97,6 +104,7 @@ function isToolLikeRow(row: Row): boolean {
 function rowIdentityIds(row: Row): string[] {
   const sysMsgId = paseoSystemMessageId(row);
   return [
+    row.agent_message_call_id,
     row.tool_call_id,
     row.item_id,
     row.item_id?.startsWith("user-") ? row.item_id.slice(5) : undefined,
