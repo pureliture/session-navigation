@@ -17,6 +17,7 @@ function sameRowFields(a: Row, b: Row): boolean {
       a.tool_call_id === b.tool_call_id &&
       a.tool_name === b.tool_name &&
       a.kind === b.kind &&
+      a.agent_message_call_id === b.agent_message_call_id &&
       a.visibility === b.visibility &&
       a.status === b.status &&
       a.version === b.version &&

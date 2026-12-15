@@ -28,6 +28,7 @@ export const RowSchema = z.object({
   tool_call_id: z.string(),
   tool_name: z.string().nullable().optional(),
   kind: z.enum(["user", "assistant", "agent", "tool"]).optional(),
+  agent_message_call_id: z.string().optional(),
   status: StatusSchema,
   visibility: z.enum(["hidden", "visible"]).optional(),
   version: z.number().int(),

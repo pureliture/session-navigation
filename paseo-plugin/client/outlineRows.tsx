@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import { Pressable, Text, View, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
 import type { Row } from "../shared/sessionNav";
 import { actionAllowed, type Capabilities } from "./capabilities";
+import { promptLabel } from "./promptActor";
 import {
   groupBadgeText,
   groupEyeAction,
@@ -424,11 +425,12 @@ export const MemoOutlineRowItem = memo(function MemoOutlineRowItem({
       row.kind ?? (row.tool_name === "user" ? "user" : row.tool_name === "assistant" ? "assistant" : "tool");
 
     if (kind === "user") {
+      const label = promptLabel(row);
       return (
         <View>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="User prompt"
+            accessibilityLabel={`${label} prompt`}
             style={[styles.rowItem, isSelected ? styles.rowItemSelected : null]}
             onPress={() => onPressRow(row)}
           >
@@ -436,7 +438,7 @@ export const MemoOutlineRowItem = memo(function MemoOutlineRowItem({
               <View style={styles.rowLeftWrap}>
                 <Text style={{ fontSize: 13, lineHeight: 15, color: theme.colors.accent, flexShrink: 0 }}>◈</Text>
                 <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground, flexShrink: 0 }}>
-                  User
+                  {label}
                 </Text>
               </View>
               <View style={styles.rowRightWrap}>
