@@ -531,47 +531,54 @@ class RuleSpanSelector:
         self.last_refusal = None
         lines = original.splitlines()
         eligible = [index for index, line in enumerate(lines) if 0 < len(line) <= self.max_line_length]
-
         if required_override is not None:
-            if not eligible:
-                return None
-            by_line: dict[str, list[int]] = {}
-            for index, line in enumerate(lines):
-                by_line.setdefault(line, []).append(index)
-            selected = []
-            for line in required_override:
-                candidates = by_line.get(line)
-                if not candidates:
-                    return None
-                selected.append(candidates.pop(0))
-            if len(selected) > self.max_evidence or any(len(lines[index]) > self.max_line_length for index in selected):
-                return None
-            for index in eligible[:self.head_excerpts]:
-                if index not in selected:
-                    selected.append(index)
-            for index in eligible[-self.tail_excerpts:]:
-                if index not in selected:
-                    selected.append(index)
-            for index, line in enumerate(lines):
-                if any(part in line for part in keep_lines) and index not in selected:
-                    selected.append(index)
-            size = sum(len(lines[index].encode("utf-8")) + 1 for index in selected)
-            if size > self.max_bytes:
-                return None
-            extra = 0
-            for index in eligible:
-                if index in selected or not _HIGH_SIGNAL_PATTERN.search(lines[index]):
-                    continue
-                cost = len(lines[index].encode("utf-8")) + 1
-                if extra + cost <= HIGH_SIGNAL_BYTES and size + cost <= self.max_bytes:
-                    selected.append(index)
-                    extra += cost
-                    size += cost
-            ordered = tuple(lines[index] for index in sorted(selected))
-            if not ordered or not excerpts_are_exact(original, ordered):
-                return None
-            return SpanChoice(ordered, self.source)
+            return self._select_required(original, lines, eligible, keep_lines, required_override)
+        return self._select_standard(original, lines, eligible, keep_lines)
 
+    def _select_required(
+        self,
+        original: str,
+        lines: list[str],
+        eligible: list[int],
+        keep_lines: tuple[str, ...],
+        required_override: tuple[str, ...] | list[str],
+    ) -> SpanChoice | None:
+        """Select required lines plus bounded head/tail/keep-line context."""
+        if not eligible:
+            return None
+        by_line: dict[str, list[int]] = {}
+        for index, line in enumerate(lines):
+            by_line.setdefault(line, []).append(index)
+        selected = []
+        for line in required_override:
+            candidates = by_line.get(line)
+            if not candidates:
+                return None
+            selected.append(candidates.pop(0))
+        if len(selected) > self.max_evidence or any(len(lines[index]) > self.max_line_length for index in selected):
+            return None
+        for index in eligible[:self.head_excerpts]:
+            if index not in selected:
+                selected.append(index)
+        for index in eligible[-self.tail_excerpts:]:
+            if index not in selected:
+                selected.append(index)
+        for index, line in enumerate(lines):
+            if any(part in line for part in keep_lines) and index not in selected:
+                selected.append(index)
+        size = sum(len(lines[index].encode("utf-8")) + 1 for index in selected)
+        if size > self.max_bytes:
+            return None
+        self._append_high_signal(lines, eligible, selected, size)
+        ordered = tuple(lines[index] for index in sorted(selected))
+        if not ordered or not excerpts_are_exact(original, ordered):
+            return None
+        return SpanChoice(ordered, self.source)
+
+    def _select_standard(
+        self, original: str, lines: list[str], eligible: list[int], keep_lines: tuple[str, ...]
+    ) -> SpanChoice | None:
+        """Select evidence, head/tail context, keep lines, and bounded previews."""
         evidence_indexes = _required_evidence_indexes(lines)
         if len(evidence_indexes) > self.max_evidence:
             return None
@@ -580,30 +587,9 @@ class RuleSpanSelector:
             self.last_refusal = "evidence_dominates"
             return None
         evidence_index_set = set(evidence_indexes)
-        selected = list(evidence_indexes)
-        discretionary_size = 0
-
-        def add_short_line(index: int) -> None:
-            nonlocal discretionary_size
-            if index in selected:
-                return
-            selected.append(index)
-            if index not in evidence_index_set:
-                discretionary_size += len(lines[index].encode("utf-8")) + 1
-
-        for index in eligible[:self.head_excerpts]:
-            add_short_line(index)
-        for index in eligible[-self.tail_excerpts:]:
-            add_short_line(index)
-
-        keep_long: list[int] = []
-        for index, line in enumerate(lines):
-            if not any(part in line for part in keep_lines):
-                continue
-            if len(line) <= self.max_line_length:
-                add_short_line(index)
-            elif index not in evidence_index_set:
-                keep_long.append(index)
+        selected, keep_long, discretionary_size = self._collect_short_lines(
+            lines, eligible, keep_lines, evidence_indexes, evidence_index_set
+        )
 
         previews: dict[int, ExcerptLinePreview] = {}
         for index in sorted(set(keep_long)):
@@ -628,15 +614,7 @@ class RuleSpanSelector:
                 previews[index] = ExcerptLinePreview(index, spans)
                 discretionary_size += fragment_bytes + 1
 
-        extra = 0
-        for index in eligible:
-            if index in selected or not _HIGH_SIGNAL_PATTERN.search(lines[index]):
-                continue
-            cost = len(lines[index].encode("utf-8")) + 1
-            if extra + cost <= HIGH_SIGNAL_BYTES and discretionary_size + cost <= self.max_bytes:
-                selected.append(index)
-                extra += cost
-                discretionary_size += cost
+        self._append_high_signal(lines, eligible, selected, discretionary_size)
         ordered = tuple(lines[index] for index in sorted(selected))
         ordered_previews = tuple(previews[index] for index in sorted(previews))
         if (not ordered and not ordered_previews) or not excerpts_are_exact(original, ordered):
@@ -649,6 +627,55 @@ class RuleSpanSelector:
         ):
             return None
         return SpanChoice(ordered, self.source, previews=ordered_previews)
+
+    def _collect_short_lines(
+        self,
+        lines: list[str],
+        eligible: list[int],
+        keep_lines: tuple[str, ...],
+        evidence_indexes: list[int],
+        evidence_index_set: set[int],
+    ) -> tuple[list[int], list[int], int]:
+        """Collect evidence, short head/tail lines, keep lines, and long keep indexes."""
+        selected = list(evidence_indexes)
+        discretionary_size = 0
+
+        def add_short_line(index: int) -> None:
+            nonlocal discretionary_size
+            if index in selected:
+                return
+            selected.append(index)
+            if index not in evidence_index_set:
+                discretionary_size += len(lines[index].encode("utf-8")) + 1
+
+        for index in eligible[:self.head_excerpts]:
+            add_short_line(index)
+        for index in eligible[-self.tail_excerpts:]:
+            add_short_line(index)
+        keep_long: list[int] = []
+        for index, line in enumerate(lines):
+            if not any(part in line for part in keep_lines):
+                continue
+            if len(line) <= self.max_line_length:
+                add_short_line(index)
+            elif index not in evidence_index_set:
+                keep_long.append(index)
+        return selected, keep_long, discretionary_size
+
+    def _append_high_signal(
+        self, lines: list[str], eligible: list[int], selected: list[int], size: int
+    ) -> int:
+        """Append high-signal short lines within both byte budgets; return the new size."""
+        extra = 0
+        for index in eligible:
+            if index in selected or not _HIGH_SIGNAL_PATTERN.search(lines[index]):
+                continue
+            cost = len(lines[index].encode("utf-8")) + 1
+            if extra + cost <= HIGH_SIGNAL_BYTES and size + cost <= self.max_bytes:
+                selected.append(index)
+                extra += cost
+                size += cost
+        return size
 
 def _render_line_preview(line: str, preview: ExcerptLinePreview, excerpt_label: str) -> str:
     total = len(line.encode("utf-8"))

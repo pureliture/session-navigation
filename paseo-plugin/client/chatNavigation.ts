@@ -1877,7 +1877,50 @@ async function navigate(
     };
     if (restoreRef) restoreRef.fn = restoreUnlessProgress;
 
-    const targetIdx = rowPositionIndex(rows, row);
+    return await seekToRowInChat({
+      root,
+      doc,
+      rows,
+      row,
+      version,
+      options,
+      failure,
+      restoreRef,
+      targetIdx: rowPositionIndex(rows, row),
+      seekGap,
+      restoreUnlessProgress,
+    });
+  } finally {
+    for (const remove of removals.splice(0)) remove();
+  }
+}
+
+async function seekToRowInChat(input: {
+  root: any;
+  doc: any;
+  rows: Row[];
+  row: Row;
+  version: number;
+  options: NavigationOptions;
+  failure?: ChatNavigationFailure;
+  restoreRef?: { fn?: () => void };
+  targetIdx: number;
+  seekGap: { initial: number | null; best: number };
+  restoreUnlessProgress: () => void;
+}): Promise<boolean> {
+  const {
+    root,
+    doc,
+    rows,
+    row,
+    version,
+    options,
+    failure,
+    restoreRef,
+    targetIdx,
+    seekGap,
+    restoreUnlessProgress,
+  } = input;
     const targetOrder = targetIdx >= 0 ? rowOrder(rows, targetIdx) : -1;
     if (findIdentity(root, row)) {
       if (await navigateLoaded(row, rows, root, version, options)) return true;
@@ -1902,376 +1945,75 @@ async function navigate(
       if (failure) failure.kind = "not_in_history";
       return false;
     }
-    const now = options.now ?? Date.now;
-    const deadline = now() + CHAT_NAVIGATION_TIMEOUT_MS;
-    const wait = options.afterLoad ?? (() => new Promise<void>((resolve) => setTimeout(resolve, SEEK_STEP_MS)));
-    let lastAttempt = -Infinity;
-    const bounds: SearchBounds = {};
-    const signature = () => JSON.stringify((Array.from(root.querySelectorAll(ROW)) as any[]).map((node) =>
-      [node.getAttribute("data-history-row-id"), node.getAttribute("data-message-id"), node.getAttribute("data-index")]));
-    // Classify structural mutations by where the stable row-key sequence changed.
-    // Pure tail growth is streaming noise even when it increases row count or
-    // scrollHeight; only evidence of older rows entering at the leading edge is
-    // pagination progress. Virtualized windows can drop rows at the opposite end
-    // while sliding, so after the exact prefix/suffix cases fall back to a
-    // two-key overlap shift in either direction. Ambiguous or full replacements
-    // are deliberately not progress: host virtualization makes them impossible
-    // to distinguish from a rewrite, and a safe stall is preferable to a live
-    // stream masquerading as pagination.
-    const mutationDirection = (
-      beforeSignature: string,
-      afterSignature: string,
-    ): "prepend" | "append" | "replace" | null => {
-      if (beforeSignature === afterSignature) return null;
-      let beforeRaw: unknown;
-      let afterRaw: unknown;
-      try {
-        beforeRaw = JSON.parse(beforeSignature);
-        afterRaw = JSON.parse(afterSignature);
-      } catch {
-        return "replace";
-      }
-      if (!Array.isArray(beforeRaw) || !Array.isArray(afterRaw)) return "replace";
-      const keyOf = (parts: unknown) => Array.isArray(parts) ? parts.map((part) => String(part ?? "")).join("\u0000") : "";
-      const before = beforeRaw.map(keyOf);
-      const after = afterRaw.map(keyOf);
-      if (after.length > before.length) {
-        if (before.every((key, idx) => after[idx] === key)) return "append";
-        if (before.every((key, idx) => after[after.length - before.length + idx] === key)) return "prepend";
-      }
-      const positions = new Map<string, number[]>();
-      after.forEach((key, idx) => {
-        const list = positions.get(key) ?? [];
-        if (list.length < 4) list.push(idx);
-        positions.set(key, list);
-      });
-      const shifts = new Map<number, number>();
-      before.forEach((key, beforeIdx) => {
-        for (const afterIdx of positions.get(key) ?? []) {
-          const shift = afterIdx - beforeIdx;
-          if (shift !== 0) shifts.set(shift, (shifts.get(shift) ?? 0) + 1);
-        }
-      });
-      let prependScore = 0;
-      let appendScore = 0;
-      for (const [shift, count] of shifts) {
-        if (shift > 0) prependScore = Math.max(prependScore, count);
-        else appendScore = Math.max(appendScore, count);
-      }
-      if (prependScore >= 2 && prependScore > appendScore) return "prepend";
-      if (appendScore >= 2 && appendScore > prependScore) return "append";
-      return "replace";
-    };
-    let previousSignature = signature(), lastProgress = now();
-    let lastRowCount = Array.from(root.querySelectorAll(ROW)).length;
-    let lastScrollHeight = 0;
-    try {
-      lastScrollHeight = chatScroller(root)?.scrollHeight ?? 0;
-    } catch {
-      lastScrollHeight = 0;
-    }
-    const noProgressCutoff = history?.complete
-      ? 4000
-      : (options.getHistory === undefined && targetIdx >= 0) || options.noProgressTimeoutMs !== undefined
-        ? (options.noProgressTimeoutMs ?? 2500)
-        : null;
-    // Older-history pagination is slow (relay + virtualizer settle take seconds per
-    // page). With a known mounted order, only a decreasing target gap refreshes
-    // progress; streaming-tail DOM churn does not. Once loadOlder has been issued,
-    // pagination remains pending for cutoff purposes even between spinner frames:
-    // the relay can legitimately leave the DOM frozen for longer than the idle
-    // cutoff before the first page arrives. A mounted spinner still marks
-    // pagination in flight. Unknown-order windows use leading-edge signature
-    // evidence plus bounded commanded movement below; tail growth is not progress.
-    const paginationCutoff = noProgressCutoff === null ? null : Math.max(noProgressCutoff, 15000);
-    let lastOutcome: SeekOutcome | null = null;
-    // Set only by an iteration that actually issued a movement command. A stale
-    // "moved" outcome must not reinterpret host layout drift while later
-    // iterations are suppressed by the pagination spinner.
-    let movementEvidencePending = false;
-    let pagingInFlight = false;
-    let paginationPending = false;
-    let paginationObserved = false;
-    let olderRequests = 0;
-    let lastMovedTop: number | null = null;
-    let movedStreakDir = 0;
-    let movedStreakCount = 0;
-    let travelReference: number | null = null;
-    let travelDirection: "up" | "down" | null = null;
-    let failureCutoff: string | null = null;
-    const seekStartedAt = now();
-    const deepJumpTimeLimitMs =
-      typeof options.deepJumpTimeLimitMs === "number" &&
-      Number.isFinite(options.deepJumpTimeLimitMs) &&
-      options.deepJumpTimeLimitMs > 0
-        ? options.deepJumpTimeLimitMs
-        : null;
-    let deepSeekStartedAt: number | null = null;
-    const markDeepSeek = () => {
-      if (deepSeekStartedAt !== null) return;
-      deepSeekStartedAt = now();
-      if (failure) failure.deepSeek = true;
-      options.onDeepSeekStart?.();
-    };
-    while (version === navigationVersion) {
-      if (await navigateLoaded(row, rows, root, version, options)) return true;
-      if (version !== navigationVersion) return false;
-      if (now() >= deadline) {
-        failureCutoff = "deadline";
-        break;
-      }
-      if (
-        deepSeekStartedAt !== null &&
-        deepJumpTimeLimitMs !== null &&
-        now() - deepSeekStartedAt >= deepJumpTimeLimitMs
-      ) {
-        failureCutoff = "deep_jump_time_limit";
-        break;
-      }
-      const movementEvidence = movementEvidencePending;
-      movementEvidencePending = false;
-      const { indices: mountedNow, virtual } = mountedRowIndices(root, rows);
-      const mountedNowOrders = mountedNow.map((idx) => rowOrder(rows, idx));
-      const knownOrderWindow = targetOrder >= 0 && mountedNowOrders.length > 0;
-      let gapImproved = false;
-      if (knownOrderWindow) {
-        const minMounted = Math.min(...mountedNowOrders);
-        const maxMounted = Math.max(...mountedNowOrders);
-        const gap = targetOrder < minMounted ? minMounted - targetOrder : targetOrder > maxMounted ? targetOrder - maxMounted : 0;
-        if (seekGap.initial === null) seekGap.initial = gap;
-        if (gap < seekGap.best) {
-          seekGap.best = gap;
-          lastProgress = now();
-          pagingInFlight = true;
-          gapImproved = true;
-        }
-        // Travel phase: while the target is outside the recognized window, net
-        // displacement in the commanded direction is itself progress. This is a
-        // high-watermark comparison, not a count of arbitrary scroll deltas:
-        // reverse follow-output snaps do not refresh the clock, direction changes
-        // reset the reference, and unchanged writes still fail as stuck. Once the
-        // target enters the window this signal is disabled and arrival remains
-        // identity/position based.
-        if (targetOrder < minMounted || targetOrder > maxMounted) {
-          const direction = targetOrder < minMounted ? "up" : "down";
-          if (movementEvidence) {
-            const coordinate = scrollTravelCoordinate(chatScroller(root), doc);
-            if (coordinate !== null) {
-              if (travelReference === null || travelDirection !== direction) {
-                travelReference = coordinate;
-                travelDirection = direction;
-              } else {
-                const advance = direction === "up"
-                  ? travelReference - coordinate
-                  : coordinate - travelReference;
-                if (advance >= 2) {
-                  travelReference = coordinate;
-                  lastProgress = now();
-                }
-              }
-            }
-          } else {
-            // The reference belongs to one issued command only. Keeping it across
-            // spinner-suppressed iterations would count host/layout drift that
-            // accumulated while this loop issued no command at all.
-            travelReference = null;
-            travelDirection = null;
-          }
-          // A page can arrive without exposing any usable identity anchor when
-          // collapseTurns hides most of its rows inside a turn summary. Once an
-          // older-page request is genuinely pending, structural pagination
-          // mutations therefore count as travel progress too. Before that latch
-          // these same signals remain deliberately ignored so streaming-tail
-          // churn cannot keep an older seek alive.
-          if (
-            paginationPending ||
-            Boolean(root.querySelector('[data-testid="load-older-history-spinner"]'))
-          ) {
-            let observed = false;
-            const currentSignature = signature();
-            if (currentSignature !== previousSignature) {
-              const direction = mutationDirection(previousSignature, currentSignature);
-              previousSignature = currentSignature;
-              if (direction === "prepend") {
-                // A real leading-edge page satisfies the request that armed the
-                // latch. Without this reset every later tail append would look
-                // like another page and keep the seek alive until the deadline.
-                paginationPending = false;
-                observed = true;
-              }
-            }
-            const rowCount = Array.from(root.querySelectorAll(ROW)).length;
-            if (rowCount !== lastRowCount) lastRowCount = rowCount;
-            let scrollHeight = lastScrollHeight;
-            try {
-              scrollHeight = chatScroller(root)?.scrollHeight ?? lastScrollHeight;
-            } catch {
-              scrollHeight = lastScrollHeight;
-            }
-            if (scrollHeight !== lastScrollHeight) lastScrollHeight = scrollHeight;
-            if (observed) {
-              paginationObserved = true;
-              if (failure) failure.paginationObserved = true;
-              pagingInFlight = true;
-              lastProgress = now();
-            }
-          }
-        } else {
-          travelReference = null;
-          travelDirection = null;
-        }
-      } else {
-        travelReference = null;
-        travelDirection = null;
-        const currentSignature = signature();
-        if (currentSignature !== previousSignature) {
-          const direction = mutationDirection(previousSignature, currentSignature);
-          previousSignature = currentSignature;
-          if (direction === "prepend") {
-            lastProgress = now();
-            pagingInFlight = true;
-          }
-        }
-        const rowCount = Array.from(root.querySelectorAll(ROW)).length;
-        if (rowCount !== lastRowCount) lastRowCount = rowCount;
-        let scrollHeight = lastScrollHeight;
-        try {
-          scrollHeight = chatScroller(root)?.scrollHeight ?? lastScrollHeight;
-        } catch {
-          scrollHeight = lastScrollHeight;
-        }
-        if (scrollHeight !== lastScrollHeight) lastScrollHeight = scrollHeight;
-        if (movementEvidence) {
-          // Virtualized chats reuse row nodes: signature/row count can stay frozen
-          // while seek visibly advances. Steady movement in one direction refreshes
-          // the short no-progress clock a few times; beyond that a frozen signature
-          // means the seek is lost. Never escalate to the 15s pagination cutoff.
-          let top: number | null = null;
-          try {
-            const t = chatScroller(root)?.scrollTop;
-            top = typeof t === "number" ? t : null;
-          } catch {
-            top = null;
-          }
-          if (top === null) {
-            lastProgress = now();
-          } else if (lastMovedTop === null || Math.abs(top - lastMovedTop) >= 2) {
-            const dir = lastMovedTop === null ? 0 : Math.sign(top - lastMovedTop);
-            if (dir !== 0 && dir !== movedStreakDir) {
-              movedStreakDir = dir;
-              movedStreakCount = 0;
-            }
-            if (movedStreakCount < 3) {
-              movedStreakCount++;
-              lastProgress = now();
-            }
-            lastMovedTop = top;
-          }
-        }
-      }
-      if (root.querySelector('[data-testid="load-older-history-spinner"]')) {
-        pagingInFlight = true;
-        paginationObserved = true;
-        if (failure) failure.paginationObserved = true;
-      } else if (knownOrderWindow) {
-        if (
-          !gapImproved &&
-          (!paginationObserved || (lastOutcome !== "needOlder" && lastOutcome !== "moved"))
-        ) pagingInFlight = false;
-      } else if (lastOutcome !== "needOlder" && lastOutcome !== "moved") pagingInFlight = false;
-      const virtualTravel = knownOrderWindow && virtual.length > 0 && deepSeekStartedAt === null &&
-        !paginationObserved && !options.afterLoad && typeof doc.defaultView?.requestAnimationFrame === "function";
-      const advanced = virtualTravel && movementEvidence && gapImproved;
-      let nextWait = wait;
-      if (!root.querySelector('[data-testid="load-older-history-spinner"]') && (advanced || now() - lastAttempt >= SEEK_STEP_MS)) {
-        const firstId = virtualTravel ? virtual[0].getAttribute("data-history-row-id") : null;
-        lastOutcome = null;
-        movementEvidencePending = false;
-        const outcome = seekMountedWindow(root, doc, rows, row, bounds);
-        lastOutcome = outcome;
-        if (outcome === "moved") {
-          movementEvidencePending = true;
-          // 새 가상 행이 렌더되면 고정 대기를 끝낸다. 창이 그대로면 기존 간격을 지킨다.
-          if (firstId) {
-            nextWait = () => waitForAnimationFrames(doc, 2, SEEK_STEP_MS, () => {
-              const current = root.querySelector(VIRTUAL_ROW)?.getAttribute("data-history-row-id");
-              return Boolean(current && current !== firstId);
-            });
-          }
-        }
-        if (outcome === "needOlder") markDeepSeek();
-        if (outcome === "moved" || outcome === "atNewerEdge") {
-          lastAttempt = now();
-        } else if (outcome === "needOlder" && now() - lastAttempt >= 250) {
-          loadOlder(root, doc);
-          olderRequests++;
-          const scrollable = chatScroller(root);
-          const scrollExtent = Math.max(0, (scrollable?.scrollHeight ?? 0) - (scrollable?.clientHeight ?? 0));
-          // A non-scrollable chat cannot relay older pages. The long silent-page
-          // grace belongs to Paseo's real pagination surface; without its slot the
-          // prod is only a fallback and must not turn a missing row into a long wait.
-          const paginationSlotMounted = Boolean(root.querySelector('[data-testid="older-history-slot"]'));
-          if (scrollExtent > 0 && paginationSlotMounted) {
-            paginationPending = true;
-            // Start the mutation baseline at the request, not at seek start:
-            // otherwise ordinary travel churn is misreported as a page arrival.
-            previousSignature = signature();
-            lastRowCount = Array.from(root.querySelectorAll(ROW)).length;
-            try {
-              lastScrollHeight = scrollable?.scrollHeight ?? lastScrollHeight;
-            } catch {
-              // Keep the previous baseline when the scroller is detached.
-            }
-          }
-          lastAttempt = now();
-        }
-      }
-      // Evaluate cutoffs only after the edge transition above: the same pass
-      // that first reaches the loaded window's older edge and issues loadOlder
-      // must already use the pagination grace cutoff, even if the pre-edge
-      // sweep consumed most of the shorter idle clock.
-      const paginationCutoffActive = pagingInFlight || paginationPending;
-      const cutoff = paginationCutoffActive ? paginationCutoff : noProgressCutoff;
-      if (
-        cutoff !== null &&
-        now() - lastProgress >= cutoff &&
-        !root.querySelector('[data-testid="load-older-history-spinner"]')
-      ) {
-        failureCutoff = paginationCutoffActive ? "pagination_stall" : "no_progress";
-        break;
-      }
-      if (!(await navigationDelay(nextWait, options.cancellation))) return false;
-    }
-    if (version === navigationVersion && failureCutoff !== null) {
-      if (failure) {
-        failure.kind = "cutoff";
-        failure.cutoff = failureCutoff;
-        failure.deepSeek = failure.deepSeek || deepSeekStartedAt !== null;
-        failure.paginationObserved = failure.paginationObserved || paginationObserved;
-      }
-      emitSeekFailureDiagnostic({
-        root,
-        doc,
-        row,
-        rows,
-        targetOrder,
-        bestGap: seekGap.best,
-        elapsedMs: now() - seekStartedAt,
-        cutoff: failureCutoff,
-        olderEdgeReached: Boolean(bounds.olderEdgeReached),
-        olderRequests,
-        paginationPending,
-        paginationObserved,
-        spinnerMounted: Boolean(root.querySelector('[data-testid="load-older-history-spinner"]')),
-        pagingInFlight,
-        report: options.reportSeekDiagnostic,
-      });
-    }
-    restoreUnlessProgress();
-    return false;
-  } finally {
-    for (const remove of removals.splice(0)) remove();
+  const now = options.now ?? Date.now;
+  const deadline = now() + CHAT_NAVIGATION_TIMEOUT_MS;
+  const wait = options.afterLoad ?? (() => new Promise<void>((resolve) => setTimeout(resolve, SEEK_STEP_MS)));
+  const previousSignature = rowKeySignatureOf(root);
+  const lastProgress = now();
+  const lastRowCount = Array.from(root.querySelectorAll(ROW)).length;
+  let lastScrollHeight = 0;
+  try {
+    lastScrollHeight = chatScroller(root)?.scrollHeight ?? 0;
+  } catch {
+    lastScrollHeight = 0;
   }
+  const noProgressCutoff = history?.complete
+    ? 4000
+    : (options.getHistory === undefined && targetIdx >= 0) || options.noProgressTimeoutMs !== undefined
+      ? (options.noProgressTimeoutMs ?? 2500)
+      : null;
+  // Older-history pagination is slow (relay + virtualizer settle take seconds per
+  // page). With a known mounted order, only a decreasing target gap refreshes
+  // progress; streaming-tail DOM churn does not. Once loadOlder has been issued,
+  // pagination remains pending for cutoff purposes even between spinner frames:
+  // the relay can legitimately leave the DOM frozen for longer than the idle
+  // cutoff before the first page arrives. A mounted spinner still marks
+  // pagination in flight. Unknown-order windows use leading-edge signature
+  // evidence plus bounded commanded movement below; tail growth is not progress.
+  const paginationCutoff = noProgressCutoff === null ? null : Math.max(noProgressCutoff, 15000);
+  const seekStartedAt = now();
+  const deepJumpTimeLimitMs =
+    typeof options.deepJumpTimeLimitMs === "number" &&
+    Number.isFinite(options.deepJumpTimeLimitMs) &&
+    options.deepJumpTimeLimitMs > 0
+      ? options.deepJumpTimeLimitMs
+      : null;
+  const state = initialSeekProgress({
+    previousSignature,
+    lastProgress,
+    lastRowCount,
+    lastScrollHeight,
+  });
+  const ctx: SeekLoopContext = {
+    root,
+    doc,
+    rows,
+    row,
+    version,
+    options,
+    failure,
+    seekGap,
+    targetIdx,
+    targetOrder,
+    now,
+    deadline,
+    wait,
+    seekStartedAt,
+    noProgressCutoff,
+    paginationCutoff,
+    deepJumpTimeLimitMs,
+  };
+  const markDeepSeek = () => {
+    if (state.deepSeekStartedAt !== null) return;
+    state.deepSeekStartedAt = now();
+    if (failure) failure.deepSeek = true;
+    options.onDeepSeekStart?.();
+  };
+  const outcome = await runSeekLoop(ctx, state, markDeepSeek);
+  if (outcome === "found") return true;
+  if (outcome === "cancelled") return false;
+  restoreUnlessProgress();
+  return false;
 }
 
 // One structural diagnostic entry per failed seek. Structural facts only —
@@ -2421,16 +2163,10 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
     if ((row.kind === "assistant" || row.kind === "agent") && targetIdx >= 0 && !options.turnExpanded) {
       const turn = findTurn(root, rows, targetIdx, targetIdx + 1);
       if (turn) {
-        const { summary } = turn;
-        if (turnCollapsed(root, turn)) {
-          const button = summary.querySelector?.('button, [role="button"]') ?? summary;
-          try { button.click(); } catch { return highlightAndScroll(summary, hlOpts); }
-          const wait = options.afterExpand ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
-          for (let attempt = 0; attempt < 4; attempt++) {
-            if (!(await navigationDelay(wait, options.cancellation))) return false;
-            if (version !== navigationVersion) return false;
-            if (!turnCollapsed(root, turn)) break;
-          }
+        const outcome = await expandTurnForNavigation(root, turn, version, options);
+        if (outcome === "cancelled") return false;
+        if (outcome === "click-failed") return highlightAndScroll(turn.summary, hlOpts);
+        if (outcome !== "already-expanded") {
           return navigateLoaded(row, rows, root, version, { ...options, turnExpanded: true });
         }
       }
@@ -2470,81 +2206,14 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
     }
   }
   if (!group && start > 0) {
-    let anchor: any = null;
-    for (let i = start - 1; i >= 0; i--) {
-      if (isToolLikeRow(rows[i])) continue;
-      anchor = findIdentity(root, rows[i]) ?? findRowMessageNode(root, rows, i, rows[i]);
-      if (anchor || !isPaseoSystemRow(rows[i])) break;
-    }
-    let nextAnchor: any = null;
-    if (anchor) {
-      for (let j = end; j < rows.length; j++) {
-        if (isToolLikeRow(rows[j])) continue;
-        const candidateAnchor = anchorOf(root, rows[j], anchor, rows, j);
-        if (candidateAnchor) {
-          nextAnchor = candidateAnchor;
-          break;
-        }
-        if (!isPaseoSystemRow(rows[j])) break;
-      }
-      group = (Array.from(root.querySelectorAll(GROUP)) as any[]).find(
-        (candidate) => after(candidate, anchor) && before(candidate, nextAnchor),
-      );
-    }
+    group = findToolGroupBetweenAnchors(root, rows, start, end);
   }
-  const pickMemberBadge = (badges: any[]) => {
-    const toolNeedles = textNeedles([toolHint(row), row.summary_line, ...messageHints(row)]);
-    if (toolNeedles.length > 0) {
-      const matchingBadges = badges.filter((node) => {
-        const raw = node.textContent ?? "";
-        return toolNeedles.some((needle) => matchesNeedle(raw, needle));
-      });
-      if (matchingBadges.length === 1) return matchingBadges[0];
-      if (matchingBadges.length > 1) {
-        const memberIndex = members.indexOf(row);
-        if (memberIndex >= 0) {
-          const matchingMembers = members.filter((m) => {
-            const mNeedles = textNeedles([toolHint(m), m.summary_line]);
-            return toolNeedles.some((n) => mNeedles.includes(n));
-          });
-          const ord = matchingMembers.indexOf(row);
-          if (ord >= 0 && matchingBadges.length === matchingMembers.length) {
-            return matchingBadges[ord];
-          }
-          if (badges.length === members.length && memberIndex < badges.length) {
-            return matchingBadges.includes(badges[memberIndex]) ? badges[memberIndex] : matchingBadges[0];
-          }
-          if (ord >= 0) {
-            return matchingBadges[Math.min(ord, matchingBadges.length - 1)];
-          }
-        }
-        return preferLast ? matchingBadges[matchingBadges.length - 1] : matchingBadges[0];
-      }
-    }
-    if (badges.length === members.length) {
-      const corroborated = members.some((member, index) => {
-        const needles = textNeedles([toolHint(member), member.summary_line, ...messageHints(member)]);
-        const raw = badges[index]?.textContent ?? "";
-        return needles.some((needle) => matchesNeedle(raw, needle));
-      });
-      if (corroborated) return badges[members.indexOf(row)] ?? null;
-    }
-    return null;
-  };
   if (!group && !direct && !options.turnExpanded) {
     const turn = findTurn(root, rows, start, end);
     if (turn) {
-      const { summary } = turn;
-      if (turnCollapsed(root, turn)) {
-        const button = summary.querySelector?.('button, [role="button"]') ?? summary;
-        try { button.click(); } catch { return false; }
-        const wait = options.afterExpand ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
-        for (let attempt = 0; attempt < 4; attempt++) {
-          if (!(await navigationDelay(wait, options.cancellation))) return false;
-          if (version !== navigationVersion) return false;
-          if (!turnCollapsed(root, turn)) break;
-        }
-      }
+      const outcome = await expandTurnForNavigation(root, turn, version, options);
+      if (outcome === "cancelled") return false;
+      if (outcome === "click-failed") return false;
       const nested = turnNodes(root, turn, GROUP);
       if (nested.length > 0) {
         return navigateLoaded(row, rows, root, version, { ...options, turnExpanded: true });
@@ -2554,7 +2223,7 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
         return highlightAndScroll(expandedDirect, groupHlOpts);
       }
       const badges = turnNodes(root, turn, BADGE);
-      const matched = pickMemberBadge(badges);
+      const matched = pickMemberBadge({ row, members, badges, preferLast });
       if (matched) return highlightAndScroll(matched, groupHlOpts);
       return false;
     }
@@ -2568,6 +2237,139 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
     );
   }
 
+  return await arriveAtToolGroup({
+    root,
+    doc,
+    row,
+    group,
+    members,
+    preferLast,
+    version,
+    options,
+    groupHlOpts,
+  });
+}
+
+function pickMemberBadge(input: {
+  row: Row;
+  members: Row[];
+  badges: any[];
+  preferLast: boolean;
+}): any {
+  const { row, members, badges, preferLast } = input;
+  const toolNeedles = textNeedles([toolHint(row), row.summary_line, ...messageHints(row)]);
+  if (toolNeedles.length > 0) {
+    const matchingBadges = badges.filter((node) => {
+      const raw = node.textContent ?? "";
+      return toolNeedles.some((needle) => matchesNeedle(raw, needle));
+    });
+    if (matchingBadges.length === 1) return matchingBadges[0];
+    if (matchingBadges.length > 1) {
+      const memberIndex = members.indexOf(row);
+      if (memberIndex >= 0) {
+        const matchingMembers = members.filter((m) => {
+          const mNeedles = textNeedles([toolHint(m), m.summary_line]);
+          return toolNeedles.some((n) => mNeedles.includes(n));
+        });
+        const ord = matchingMembers.indexOf(row);
+        if (ord >= 0 && matchingBadges.length === matchingMembers.length) {
+          return matchingBadges[ord];
+        }
+        if (badges.length === members.length && memberIndex < badges.length) {
+          return matchingBadges.includes(badges[memberIndex]) ? badges[memberIndex] : matchingBadges[0];
+        }
+        if (ord >= 0) {
+          return matchingBadges[Math.min(ord, matchingBadges.length - 1)];
+        }
+      }
+      return preferLast ? matchingBadges[matchingBadges.length - 1] : matchingBadges[0];
+    }
+  }
+  if (badges.length === members.length) {
+    const corroborated = members.some((member, index) => {
+      const needles = textNeedles([toolHint(member), member.summary_line, ...messageHints(member)]);
+      const raw = badges[index]?.textContent ?? "";
+      return needles.some((needle) => matchesNeedle(raw, needle));
+    });
+    if (corroborated) return badges[members.indexOf(row)] ?? null;
+  }
+  return null;
+}
+
+type TurnExpandOutcome =
+  | "already-expanded"
+  | "expanded"
+  | "still-collapsed"
+  | "cancelled"
+  | "click-failed";
+
+async function expandTurnForNavigation(
+  root: any,
+  turn: Turn,
+  version: number,
+  options: NavigationOptions,
+): Promise<TurnExpandOutcome> {
+  if (!turnCollapsed(root, turn)) return "already-expanded";
+  const { summary } = turn;
+  const button = summary.querySelector?.('button, [role="button"]') ?? summary;
+  try {
+    button.click();
+  } catch {
+    return "click-failed";
+  }
+  const wait = options.afterExpand ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (!(await navigationDelay(wait, options.cancellation))) return "cancelled";
+    if (version !== navigationVersion) return "cancelled";
+    if (!turnCollapsed(root, turn)) return "expanded";
+  }
+  return "still-collapsed";
+}
+
+function findToolGroupBetweenAnchors(root: any, rows: Row[], start: number, end: number): any {
+  let anchor: any = null;
+  for (let i = start - 1; i >= 0; i--) {
+    if (isToolLikeRow(rows[i])) continue;
+    anchor = findIdentity(root, rows[i]) ?? findRowMessageNode(root, rows, i, rows[i]);
+    if (anchor || !isPaseoSystemRow(rows[i])) break;
+  }
+  if (!anchor) return null;
+  let nextAnchor: any = null;
+  for (let j = end; j < rows.length; j++) {
+    if (isToolLikeRow(rows[j])) continue;
+    const candidateAnchor = anchorOf(root, rows[j], anchor, rows, j);
+    if (candidateAnchor) {
+      nextAnchor = candidateAnchor;
+      break;
+    }
+    if (!isPaseoSystemRow(rows[j])) break;
+  }
+  return (Array.from(root.querySelectorAll(GROUP)) as any[]).find(
+    (candidate) => after(candidate, anchor) && before(candidate, nextAnchor),
+  );
+}
+
+type ChatHighlightOptions = {
+  tail?: boolean;
+  releaseFollow?: boolean;
+  root?: any;
+  doc?: any;
+  accentColor?: string;
+  isDark?: boolean;
+};
+
+async function arriveAtToolGroup(input: {
+  root: any;
+  doc: any;
+  row: Row;
+  group: any;
+  members: Row[];
+  preferLast: boolean;
+  version: number;
+  options: NavigationOptions;
+  groupHlOpts: ChatHighlightOptions;
+}): Promise<boolean> {
+  const { root, doc, row, group, members, preferLast, version, options, groupHlOpts } = input;
   const toggle = group.querySelector('[role="button"][aria-expanded]');
   const collapsed = toggle?.getAttribute("aria-expanded") === "false";
   const viewportWidth = doc?.defaultView?.innerWidth;
@@ -2592,8 +2394,488 @@ async function navigateLoaded(row: Row, rows: Row[], root: any, version: number,
     }
     // Paseo 0.15.3 only puts row IDs on the group's host, not its child badges.
     const badges = Array.from(group.querySelectorAll(BADGE)) as any[];
-    const matched = pickMemberBadge(badges);
+    const matched = pickMemberBadge({ row, members, badges, preferLast });
     if (matched) return highlightAndScroll(matched, groupHlOpts);
   }
   return false;
+}
+
+// Classify structural mutations by where the stable row-key sequence changed.
+// Pure tail growth is streaming noise even when it increases row count or
+// scrollHeight; only evidence of older rows entering at the leading edge is
+// pagination progress. Virtualized windows can drop rows at the opposite end
+// while sliding, so after the exact prefix/suffix cases fall back to a
+// two-key overlap shift in either direction. Ambiguous or full replacements
+// are deliberately not progress: host virtualization makes them impossible
+// to distinguish from a rewrite, and a safe stall is preferable to a live
+// stream masquerading as pagination.
+function classifyRowMutation(
+  beforeSignature: string,
+  afterSignature: string,
+): "prepend" | "append" | "replace" | null {
+  if (beforeSignature === afterSignature) return null;
+  let beforeRaw: unknown;
+  let afterRaw: unknown;
+  try {
+    beforeRaw = JSON.parse(beforeSignature);
+    afterRaw = JSON.parse(afterSignature);
+  } catch {
+    return "replace";
+  }
+  if (!Array.isArray(beforeRaw) || !Array.isArray(afterRaw)) return "replace";
+  const keyOf = (parts: unknown) => Array.isArray(parts) ? parts.map((part) => String(part ?? "")).join("\u0000") : "";
+  const before = beforeRaw.map(keyOf);
+  const after = afterRaw.map(keyOf);
+  if (after.length > before.length) {
+    if (before.every((key, idx) => after[idx] === key)) return "append";
+    if (before.every((key, idx) => after[after.length - before.length + idx] === key)) return "prepend";
+  }
+  const positions = new Map<string, number[]>();
+  after.forEach((key, idx) => {
+    const list = positions.get(key) ?? [];
+    if (list.length < 4) list.push(idx);
+    positions.set(key, list);
+  });
+  const shifts = new Map<number, number>();
+  before.forEach((key, beforeIdx) => {
+    for (const afterIdx of positions.get(key) ?? []) {
+      const shift = afterIdx - beforeIdx;
+      if (shift !== 0) shifts.set(shift, (shifts.get(shift) ?? 0) + 1);
+    }
+  });
+  let prependScore = 0;
+  let appendScore = 0;
+  for (const [shift, count] of shifts) {
+    if (shift > 0) prependScore = Math.max(prependScore, count);
+    else appendScore = Math.max(appendScore, count);
+  }
+  if (prependScore >= 2 && prependScore > appendScore) return "prepend";
+  if (appendScore >= 2 && appendScore > prependScore) return "append";
+  return "replace";
+}
+
+function rowKeySignatureOf(root: any): string {
+  return JSON.stringify((Array.from(root.querySelectorAll(ROW)) as any[]).map((node) =>
+    [node.getAttribute("data-history-row-id"), node.getAttribute("data-message-id"), node.getAttribute("data-index")]));
+}
+
+type SeekProgressState = {
+  lastAttempt: number;
+  bounds: SearchBounds;
+  previousSignature: string;
+  lastProgress: number;
+  lastRowCount: number;
+  lastScrollHeight: number;
+  lastOutcome: SeekOutcome | null;
+  movementEvidencePending: boolean;
+  pagingInFlight: boolean;
+  paginationPending: boolean;
+  paginationObserved: boolean;
+  olderRequests: number;
+  lastMovedTop: number | null;
+  movedStreakDir: number;
+  movedStreakCount: number;
+  travelReference: number | null;
+  travelDirection: "up" | "down" | null;
+  failureCutoff: string | null;
+  deepSeekStartedAt: number | null;
+};
+
+type SeekLoopContext = {
+  root: any;
+  doc: any;
+  rows: Row[];
+  row: Row;
+  version: number;
+  options: NavigationOptions;
+  failure?: ChatNavigationFailure;
+  seekGap: { initial: number | null; best: number };
+  targetIdx: number;
+  targetOrder: number;
+  now: () => number;
+  deadline: number;
+  wait: () => Promise<void>;
+  seekStartedAt: number;
+  noProgressCutoff: number | null;
+  paginationCutoff: number | null;
+  deepJumpTimeLimitMs: number | null;
+};
+
+type SeekLoopOutcome = "found" | "cancelled" | "exhausted";
+
+function deepJumpLimitReached(ctx: SeekLoopContext, state: SeekProgressState): boolean {
+  return (
+    state.deepSeekStartedAt !== null &&
+    ctx.deepJumpTimeLimitMs !== null &&
+    ctx.now() - state.deepSeekStartedAt >= ctx.deepJumpTimeLimitMs
+  );
+}
+
+function trackTravelProgress(
+  ctx: SeekLoopContext,
+  state: SeekProgressState,
+  direction: "up" | "down",
+  movementEvidence: boolean,
+): void {
+  if (!movementEvidence) {
+    state.travelReference = null;
+    state.travelDirection = null;
+    return;
+  }
+  const coordinate = scrollTravelCoordinate(chatScroller(ctx.root), ctx.doc);
+  if (coordinate === null) return;
+  if (state.travelReference === null || state.travelDirection !== direction) {
+    state.travelReference = coordinate;
+    state.travelDirection = direction;
+    return;
+  }
+  const advance = direction === "up"
+    ? state.travelReference - coordinate
+    : coordinate - state.travelReference;
+  if (advance >= 2) {
+    state.travelReference = coordinate;
+    state.lastProgress = ctx.now();
+  }
+}
+
+function trackPaginationMutationProgress(ctx: SeekLoopContext, state: SeekProgressState): void {
+  const spinnerMounted = Boolean(
+    ctx.root.querySelector('[data-testid="load-older-history-spinner"]'),
+  );
+  if (!state.paginationPending && !spinnerMounted) return;
+  let observed = false;
+  const currentSignature = rowKeySignatureOf(ctx.root);
+  if (currentSignature !== state.previousSignature) {
+    const direction = classifyRowMutation(state.previousSignature, currentSignature);
+    state.previousSignature = currentSignature;
+    if (direction === "prepend") {
+      // A real leading-edge page satisfies the request that armed the
+      // latch. Without this reset every later tail append would look
+      // like another page and keep the seek alive until the deadline.
+      state.paginationPending = false;
+      observed = true;
+    }
+  }
+  const rowCount = Array.from(ctx.root.querySelectorAll(ROW)).length;
+  if (rowCount !== state.lastRowCount) state.lastRowCount = rowCount;
+  let scrollHeight = state.lastScrollHeight;
+  try {
+    scrollHeight = chatScroller(ctx.root)?.scrollHeight ?? state.lastScrollHeight;
+  } catch {
+    scrollHeight = state.lastScrollHeight;
+  }
+  if (scrollHeight !== state.lastScrollHeight) state.lastScrollHeight = scrollHeight;
+  if (!observed) return;
+  state.paginationObserved = true;
+  if (ctx.failure) ctx.failure.paginationObserved = true;
+  state.pagingInFlight = true;
+  state.lastProgress = ctx.now();
+}
+
+function trackKnownOrderProgress(
+  ctx: SeekLoopContext,
+  state: SeekProgressState,
+  mountedOrders: number[],
+  movementEvidence: boolean,
+): boolean {
+  let gapImproved = false;
+  const minMounted = Math.min(...mountedOrders);
+  const maxMounted = Math.max(...mountedOrders);
+  const gap = ctx.targetOrder < minMounted
+    ? minMounted - ctx.targetOrder
+    : ctx.targetOrder > maxMounted
+      ? ctx.targetOrder - maxMounted
+      : 0;
+  if (ctx.seekGap.initial === null) ctx.seekGap.initial = gap;
+  if (gap < ctx.seekGap.best) {
+    ctx.seekGap.best = gap;
+    state.lastProgress = ctx.now();
+    state.pagingInFlight = true;
+    gapImproved = true;
+  }
+  if (ctx.targetOrder < minMounted || ctx.targetOrder > maxMounted) {
+    trackTravelProgress(
+      ctx,
+      state,
+      ctx.targetOrder < minMounted ? "up" : "down",
+      movementEvidence,
+    );
+    trackPaginationMutationProgress(ctx, state);
+  } else {
+    state.travelReference = null;
+    state.travelDirection = null;
+  }
+  return gapImproved;
+}
+
+function trackVirtualizedMovement(ctx: SeekLoopContext, state: SeekProgressState): void {
+  let top: number | null = null;
+  try {
+    const t = chatScroller(ctx.root)?.scrollTop;
+    top = typeof t === "number" ? t : null;
+  } catch {
+    top = null;
+  }
+  if (top === null) {
+    state.lastProgress = ctx.now();
+    return;
+  }
+  if (state.lastMovedTop !== null && Math.abs(top - state.lastMovedTop) < 2) return;
+  const dir = state.lastMovedTop === null ? 0 : Math.sign(top - state.lastMovedTop);
+  if (dir !== 0 && dir !== state.movedStreakDir) {
+    state.movedStreakDir = dir;
+    state.movedStreakCount = 0;
+  }
+  if (state.movedStreakCount < 3) {
+    state.movedStreakCount++;
+    state.lastProgress = ctx.now();
+  }
+  state.lastMovedTop = top;
+}
+
+function trackUnorderedProgress(
+  ctx: SeekLoopContext,
+  state: SeekProgressState,
+  movementEvidence: boolean,
+): void {
+  state.travelReference = null;
+  state.travelDirection = null;
+  const currentSignature = rowKeySignatureOf(ctx.root);
+  if (currentSignature !== state.previousSignature) {
+    const direction = classifyRowMutation(state.previousSignature, currentSignature);
+    state.previousSignature = currentSignature;
+    if (direction === "prepend") {
+      state.lastProgress = ctx.now();
+      state.pagingInFlight = true;
+    }
+  }
+  const rowCount = Array.from(ctx.root.querySelectorAll(ROW)).length;
+  if (rowCount !== state.lastRowCount) state.lastRowCount = rowCount;
+  let scrollHeight = state.lastScrollHeight;
+  try {
+    scrollHeight = chatScroller(ctx.root)?.scrollHeight ?? state.lastScrollHeight;
+  } catch {
+    scrollHeight = state.lastScrollHeight;
+  }
+  if (scrollHeight !== state.lastScrollHeight) state.lastScrollHeight = scrollHeight;
+  if (movementEvidence) trackVirtualizedMovement(ctx, state);
+}
+
+function updatePagingInFlight(
+  ctx: SeekLoopContext,
+  state: SeekProgressState,
+  knownOrderWindow: boolean,
+  gapImproved: boolean,
+): void {
+  if (ctx.root.querySelector('[data-testid="load-older-history-spinner"]')) {
+    state.pagingInFlight = true;
+    state.paginationObserved = true;
+    if (ctx.failure) ctx.failure.paginationObserved = true;
+    return;
+  }
+  if (!knownOrderWindow) {
+    if (state.lastOutcome !== "needOlder" && state.lastOutcome !== "moved") {
+      state.pagingInFlight = false;
+    }
+    return;
+  }
+  if (gapImproved) return;
+  if (state.paginationObserved && (state.lastOutcome === "needOlder" || state.lastOutcome === "moved")) {
+    return;
+  }
+  state.pagingInFlight = false;
+}
+
+function runSeekStep(
+  ctx: SeekLoopContext,
+  state: SeekProgressState,
+  scan: MountedRowScan,
+  knownOrderWindow: boolean,
+  movementEvidence: boolean,
+  gapImproved: boolean,
+  markDeepSeek: () => void,
+): () => Promise<void> {
+  const spinnerMounted = Boolean(
+    ctx.root.querySelector('[data-testid="load-older-history-spinner"]'),
+  );
+  const virtualTravel =
+    knownOrderWindow &&
+    scan.virtual.length > 0 &&
+    state.deepSeekStartedAt === null &&
+    !state.paginationObserved &&
+    !ctx.options.afterLoad &&
+    typeof ctx.doc.defaultView?.requestAnimationFrame === "function";
+  const advanced = virtualTravel && movementEvidence && gapImproved;
+  let nextWait = ctx.wait;
+  if (spinnerMounted || (!advanced && ctx.now() - state.lastAttempt < SEEK_STEP_MS)) {
+    return nextWait;
+  }
+  const firstId = virtualTravel ? scan.virtual[0].getAttribute("data-history-row-id") : null;
+  state.lastOutcome = null;
+  state.movementEvidencePending = false;
+  const outcome = seekMountedWindow(ctx.root, ctx.doc, ctx.rows, ctx.row, state.bounds);
+  state.lastOutcome = outcome;
+  if (outcome === "moved") {
+    state.movementEvidencePending = true;
+    // 새 가상 행이 렌더되면 고정 대기를 끝낸다. 창이 그대로면 기존 간격을 지킨다.
+    if (firstId) {
+      nextWait = () => waitForAnimationFrames(ctx.doc, 2, SEEK_STEP_MS, () => {
+        const current = ctx.root.querySelector(VIRTUAL_ROW)?.getAttribute("data-history-row-id");
+        return Boolean(current && current !== firstId);
+      });
+    }
+  }
+  if (outcome === "needOlder") markDeepSeek();
+  if (outcome === "moved" || outcome === "atNewerEdge") {
+    state.lastAttempt = ctx.now();
+  } else if (outcome === "needOlder" && ctx.now() - state.lastAttempt >= 250) {
+    requestOlderPage(ctx, state);
+  }
+  return nextWait;
+}
+
+function seekCutoffReached(
+  ctx: SeekLoopContext,
+  state: SeekProgressState,
+  paginationCutoffActive: boolean,
+): boolean {
+  const cutoff = paginationCutoffActive ? ctx.paginationCutoff : ctx.noProgressCutoff;
+  return (
+    cutoff !== null &&
+    ctx.now() - state.lastProgress >= cutoff &&
+    !ctx.root.querySelector('[data-testid="load-older-history-spinner"]')
+  );
+}
+
+function reportSeekFailure(ctx: SeekLoopContext, state: SeekProgressState): void {
+  if (ctx.failure) {
+    ctx.failure.kind = "cutoff";
+    ctx.failure.cutoff = state.failureCutoff ?? undefined;
+    ctx.failure.deepSeek = ctx.failure.deepSeek || state.deepSeekStartedAt !== null;
+    ctx.failure.paginationObserved = ctx.failure.paginationObserved || state.paginationObserved;
+  }
+  emitSeekFailureDiagnostic({
+    root: ctx.root,
+    doc: ctx.doc,
+    row: ctx.row,
+    rows: ctx.rows,
+    targetOrder: ctx.targetOrder,
+    bestGap: ctx.seekGap.best,
+    elapsedMs: ctx.now() - ctx.seekStartedAt,
+    cutoff: state.failureCutoff ?? "",
+    olderEdgeReached: Boolean(state.bounds.olderEdgeReached),
+    olderRequests: state.olderRequests,
+    paginationPending: state.paginationPending,
+    paginationObserved: state.paginationObserved,
+    spinnerMounted: Boolean(ctx.root.querySelector('[data-testid="load-older-history-spinner"]')),
+    pagingInFlight: state.pagingInFlight,
+    report: ctx.options.reportSeekDiagnostic,
+  });
+}
+
+async function runSeekLoop(
+  ctx: SeekLoopContext,
+  state: SeekProgressState,
+  markDeepSeek: () => void,
+): Promise<SeekLoopOutcome> {
+  while (ctx.version === navigationVersion) {
+    if (await navigateLoaded(ctx.row, ctx.rows, ctx.root, ctx.version, ctx.options)) return "found";
+    if (ctx.version !== navigationVersion) return "cancelled";
+    if (ctx.now() >= ctx.deadline) {
+      state.failureCutoff = "deadline";
+      break;
+    }
+    if (deepJumpLimitReached(ctx, state)) {
+      state.failureCutoff = "deep_jump_time_limit";
+      break;
+    }
+    const movementEvidence = state.movementEvidencePending;
+    state.movementEvidencePending = false;
+    const scan = mountedRowIndices(ctx.root, ctx.rows);
+    const mountedOrders = scan.indices.map((idx) => rowOrder(ctx.rows, idx));
+    const knownOrderWindow = ctx.targetOrder >= 0 && mountedOrders.length > 0;
+    let gapImproved = false;
+    if (knownOrderWindow) {
+      gapImproved = trackKnownOrderProgress(ctx, state, mountedOrders, movementEvidence);
+    } else {
+      trackUnorderedProgress(ctx, state, movementEvidence);
+    }
+    updatePagingInFlight(ctx, state, knownOrderWindow, gapImproved);
+    const nextWait = runSeekStep(
+      ctx,
+      state,
+      scan,
+      knownOrderWindow,
+      movementEvidence,
+      gapImproved,
+      markDeepSeek,
+    );
+    // Evaluate cutoffs only after the edge transition above: the same pass
+    // that first reaches the loaded window's older edge and issues loadOlder
+    // must already use the pagination grace cutoff, even if the pre-edge
+    // sweep consumed most of the shorter idle clock.
+    const paginationCutoffActive = state.pagingInFlight || state.paginationPending;
+    if (seekCutoffReached(ctx, state, paginationCutoffActive)) {
+      state.failureCutoff = paginationCutoffActive ? "pagination_stall" : "no_progress";
+      break;
+    }
+    if (!(await navigationDelay(nextWait, ctx.options.cancellation))) return "cancelled";
+  }
+  if (ctx.version === navigationVersion && state.failureCutoff !== null) {
+    reportSeekFailure(ctx, state);
+  }
+  return "exhausted";
+}
+
+function initialSeekProgress(input: {
+  previousSignature: string;
+  lastProgress: number;
+  lastRowCount: number;
+  lastScrollHeight: number;
+}): SeekProgressState {
+  return {
+    lastAttempt: -Infinity,
+    bounds: {},
+    previousSignature: input.previousSignature,
+    lastProgress: input.lastProgress,
+    lastRowCount: input.lastRowCount,
+    lastScrollHeight: input.lastScrollHeight,
+    lastOutcome: null,
+    movementEvidencePending: false,
+    pagingInFlight: false,
+    paginationPending: false,
+    paginationObserved: false,
+    olderRequests: 0,
+    lastMovedTop: null,
+    movedStreakDir: 0,
+    movedStreakCount: 0,
+    travelReference: null,
+    travelDirection: null,
+    failureCutoff: null,
+    deepSeekStartedAt: null,
+  };
+}
+
+function requestOlderPage(ctx: SeekLoopContext, state: SeekProgressState): void {
+  loadOlder(ctx.root, ctx.doc);
+  state.olderRequests++;
+  const scrollable = chatScroller(ctx.root);
+  const scrollExtent = Math.max(0, (scrollable?.scrollHeight ?? 0) - (scrollable?.clientHeight ?? 0));
+  // A non-scrollable chat cannot relay older pages. The long silent-page
+  // grace belongs to Paseo's real pagination surface; without its slot the
+  // prod is only a fallback and must not turn a missing row into a long wait.
+  const paginationSlotMounted = Boolean(ctx.root.querySelector('[data-testid="older-history-slot"]'));
+  if (scrollExtent > 0 && paginationSlotMounted) {
+    state.paginationPending = true;
+    // Start the mutation baseline at the request, not at seek start:
+    // otherwise ordinary travel churn is misreported as a page arrival.
+    state.previousSignature = rowKeySignatureOf(ctx.root);
+    state.lastRowCount = Array.from(ctx.root.querySelectorAll(ROW)).length;
+    try {
+      state.lastScrollHeight = scrollable?.scrollHeight ?? state.lastScrollHeight;
+    } catch {
+      // Keep the previous baseline when the scroller is detached.
+    }
+  }
+  state.lastAttempt = ctx.now();
 }

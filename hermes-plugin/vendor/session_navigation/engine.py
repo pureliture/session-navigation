@@ -106,37 +106,14 @@ class SessionNavigationEngine:
         """Compact/summarize a tool result. Fail-open on any failure.
         Guarantees: Fail-Open on any failure. Never crashes host loop.
         """
-
-        verified_json_context: dict[str, str] = {}
-        evidence_source: tuple[str, ...] = ()
-        if (
-            record.invocation.get("tool_name") == "search_files"
-            and summarizer is not None
-            and not allow_fallback
-            and is_json_like(record.content)
-        ):
-            decision, evidence = inspect_generic_json_with_evidence(record.content)
-            if not decision.ok:
-                return MutationResult(ok=False, error=decision.refusal or "verification_failed")
-            evidence_source = evidence
-            verified_json_context = {
-                "verified_json": json.dumps(
-                    {
-                        "kind": decision.kind,
-                        "nodes": decision.nodes,
-                        "depth": decision.depth,
-                        "digest": decision.digest,
-                    },
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                )
-            }
+        prepared = self._prepare_summary_context(record, summarizer, allow_fallback)
+        if isinstance(prepared, MutationResult):
+            return prepared
+        verified_json_context, evidence_source = prepared
         rule_source = projection.source if projection else selectable_text(record.content)
         refusal = refusal_reason_for_record(record, self.config)
         if projection is not None and refusal == "not_long":
             refusal = None
-
         if refusal is not None:
             return MutationResult(ok=False, error=refusal)
 
@@ -150,97 +127,46 @@ class SessionNavigationEngine:
 
         # 2. Re-compaction / Cache check (Re-summary exclusion)
         existing = self.store.get(scope, item_id)
-        upgrade = existing is not None and summarizer is not None and not allow_fallback and existing.compaction_source not in ("llm", "llm_summary")
-        if upgrade and existing.invocation_digest is not None and existing.invocation_digest != record.invocation_digest:
-            return MutationResult(ok=False, error="invocation_conflict")
-        if existing is not None and not upgrade:
-            if keep_lines and any(line not in existing.compacted for line in keep_lines):
-                return MutationResult(ok=False, error="keep_lines_conflict")
-            if existing.invocation_digest is not None and existing.invocation_digest != record.invocation_digest:
-                return MutationResult(ok=False, error="invocation_conflict")
-            if existing.visibility != "hidden":
-                updated = replace(existing, visibility="hidden", version=existing.version + 1)
-                put_res = self.store.put(scope, updated, expected_version=existing.version)
-                if not put_res.ok:
-                    return put_res
-                plan = ReplacementPlan(
-                    item_id=updated.item_id,
-                    expected_content_sha256=record.content_sha256,
-                    replacement_text=updated.compacted,
-                    visibility_version=updated.version,
-                    tool_call_id=record.call_id,
-                    host_handle=record.host_handle,
-                )
-                return MutationResult(ok=True, plan=plan, item=updated)
-            plan = ReplacementPlan(
-                item_id=existing.item_id,
-                expected_content_sha256=record.content_sha256,
-                replacement_text=existing.compacted,
-                visibility_version=existing.version,
-                tool_call_id=record.call_id,
-                host_handle=record.host_handle,
-            )
-            return MutationResult(ok=True, plan=plan, item=existing)
+        upgrade = (
+            existing is not None
+            and summarizer is not None
+            and not allow_fallback
+            and existing.compaction_source not in ("llm", "llm_summary")
+        )
+        cached = self._cached_or_upgrade_result(scope, record, existing, upgrade, keep_lines)
+        if cached is not None:
+            return cached
 
         # 3. Baseline Rule Excerpt check
-        selector = RuleSpanSelector(
-            head_excerpts=self.config.head_excerpts,
-            tail_excerpts=self.config.tail_excerpts,
-            max_evidence=MAX_PROJECTION_EVIDENCE_LINES if projection and projection.schema == FILES_SCHEMA else self.config.max_evidence_excerpts,
-            max_evidence_bytes=self.config.max_evidence_bytes,
-            max_line_length=MAX_PROJECTION_LINE_LENGTH if projection and projection.schema == FILES_SCHEMA else self.config.max_excerpt_line_length,
-            max_bytes=MAX_PROJECTION_BYTES if projection and projection.schema == FILES_SCHEMA else MAX_EXCERPT_BYTES,
-        )
-        baseline = selector.select(rule_source, keep_lines=tuple(keep_lines), required_override=tuple(projection.required) if projection else None) if keep_lines or projection else selector.select(rule_source)
+        selector = self._rule_span_selector(projection)
+        baseline = self._baseline_choice(selector, rule_source, keep_lines, projection)
         if baseline is None and (summarizer is None or allow_fallback):
-            error = "keep_lines_too_broad" if keep_lines and selector.select(rule_source) is not None else "verification_failed"
-            if error == "verification_failed" and projection is None and selector.last_refusal is not None:
-                error = selector.last_refusal
-            return MutationResult(ok=False, error=error)
+            return MutationResult(
+                ok=False,
+                error=self._baseline_error(selector, rule_source, keep_lines, projection),
+            )
 
         # 4. Pending reservation
-        token, reserve_err = self.store.reserve(scope, item_id, record.invocation_digest,
-            expected_version=existing.version if upgrade else None)
+        token, reserve_err = self.store.reserve(
+            scope, item_id, record.invocation_digest,
+            expected_version=existing.version if upgrade else None,
+        )
         if reserve_err is not None:
             return MutationResult(ok=False, error=reserve_err)
 
         try:
-            required = evidence_source or (projection.required if projection else required_evidence_lines(record.content))
+            required = evidence_source or (
+                projection.required if projection else required_evidence_lines(record.content)
+            )
             rule_required = projection.required if projection else required_evidence_lines(rule_source)
-            choice: SpanChoice | None = None
 
             # 5. Summarization attempt
-            model_error: str | None = None
-            if summarizer is not None:
-                try:
-                    summary_dict = await summarizer.summarize(
-                        summary_source(record.content),
-                        required,
-                        invocation=record.invocation,
-                        context=verified_json_context or None,
-                    )
-                    if (
-                        validate_summary_text(
-                            record.content, summary_dict, required,
-                            invocation=record.invocation, evidence_source=evidence_source,
-                        ) is None
-                    ):
-                        summary_dict = await summarizer.summarize(
-                            record.content, required, invocation=record.invocation,
-                            context={
-                                **verified_json_context,
-                                "validation_feedback": summary_feedback(record.content, summary_dict, required),
-                            },
-                        )
-                    choice = SpanChoice(required, "llm", summary_dict)
-                except Exception as exc:
-                    model_error = getattr(exc, "reason", None)
-                    if not isinstance(model_error, str) or not model_error:
-                        model_error = "summarization_failed"
-                    if not allow_fallback:
-                        self.store.release(scope, item_id, token)
-                        return MutationResult(ok=False, error=model_error)
-                    choice = None
+            choice, failure = await self._summary_choice(
+                scope, record, summarizer, required, evidence_source,
+                verified_json_context, allow_fallback, item_id, token,
+            )
+            if failure is not None:
+                return failure
 
             # Cancellation check
             task = asyncio.current_task()
@@ -248,30 +174,14 @@ class SessionNavigationEngine:
                 raise asyncio.CancelledError
 
             # 6. Shared compaction decision (validation, rendering, bounds, final check)
-            from session_navigation.compaction import evaluate_compaction
-            choice, rendered, err = evaluate_compaction(
-                original=record.content,
-                item_id=item_id,
-                rule_source=rule_source,
-                baseline=baseline if baseline is not None else SpanChoice((), "rule"),
-                choice=choice,
-                invocation=record.invocation,
-                options_omitted=options_omitted,
-                allow_fallback=allow_fallback,
-                required_override=tuple(required),
-                rule_required_override=tuple(rule_required),
-                excerpt_label="Projected JSON (prefix+suffix; restore with unhide_context)" if projection and projection.schema == FILES_SCHEMA else ("Projected JSON excerpt" if projection else "Original excerpt"),
-                evidence_source=evidence_source,
-                keep_lines=tuple(keep_lines or ()),
-                allow_truncated_previews=projection is None,
-                max_excerpt_line_length=self.config.max_excerpt_line_length,
+            choice, rendered, err = self._evaluate_and_render(
+                record, item_id, rule_source, baseline, choice, options_omitted,
+                allow_fallback, required, rule_required, projection, evidence_source,
+                keep_lines,
             )
-            if err is not None:
+            if err is not None or rendered is None:
                 self.store.release(scope, item_id, token)
-                return MutationResult(ok=False, error=err)
-            if rendered is None:
-                self.store.release(scope, item_id, token)
-                return MutationResult(ok=False, error="verification_failed")
+                return MutationResult(ok=False, error=err or "verification_failed")
             if projection is not None and not verify_projection_render(
                 rendered, record.content, record.invocation.get("tool_name"), projection, self.config
             ):
@@ -279,52 +189,245 @@ class SessionNavigationEngine:
                 return MutationResult(ok=False, error="verification_failed")
 
             # 7. Item construction & Store commit
-            stored_excerpt_lines = tuple(choice.lines)
-            source_lines = rule_source.splitlines()
-            for preview in getattr(choice, "previews", ()):
-                if 0 <= preview.line_index < len(source_lines):
-                    line = source_lines[preview.line_index]
-                    stored_excerpt_lines += tuple(line[start:end] for start, end in preview.spans)
-            item = ContextItem(
-                item_id=item_id,
-                tool_call_id=record.call_id,
-                content_sha256=record.content_sha256,
-                original=record.content,
-                compacted=rendered,
-                excerpt_lines=stored_excerpt_lines,
-                visibility="hidden",
-                version=1,
-                expires_at=0.0,
-                tool_name=record.invocation.get("tool_name"),
-                compaction_source=choice.source,
-                invocation_snapshot=copy.deepcopy(record.invocation) if choice.source == "llm" else None,
-                invocation_digest=record.invocation_digest,
-                context_hint=None,
-                invocation_options_omitted=options_omitted if choice.source == "llm" else False,
-                result_position=record.result_position,
+            return self._commit_item(
+                scope, record, item_id, existing, upgrade, choice, rendered,
+                rule_source, options_omitted, token,
             )
-            if upgrade:
-                item = replace(existing, compacted=rendered, excerpt_lines=stored_excerpt_lines,
-                    visibility="hidden", version=existing.version + 1,
-                    compaction_source=choice.source, invocation_snapshot=copy.deepcopy(record.invocation),
-                    invocation_options_omitted=options_omitted)
-            put_res = self.store.put(scope, item, reservation=token,
-                expected_version=existing.version if upgrade else None)
-            if not put_res.ok:
-                return put_res
-
-            plan = ReplacementPlan(
-                item_id=item.item_id,
-                expected_content_sha256=record.content_sha256,
-                replacement_text=rendered,
-                visibility_version=item.version,
-                tool_call_id=record.call_id,
-                host_handle=record.host_handle,
-            )
-            return MutationResult(ok=True, plan=plan, item=item)
-
         finally:
             self.store.release(scope, item_id, token)
+
+    def _prepare_summary_context(
+        self,
+        record: ToolResultRecord,
+        summarizer: Summarizer | None,
+        allow_fallback: bool,
+    ) -> tuple[dict[str, str], tuple[str, ...]] | MutationResult:
+        """Validate search results once when a model summary cannot fall back."""
+        if not (
+            record.invocation.get("tool_name") == "search_files"
+            and summarizer is not None
+            and not allow_fallback
+            and is_json_like(record.content)
+        ):
+            return {}, ()
+        decision, evidence = inspect_generic_json_with_evidence(record.content)
+        if not decision.ok:
+            return MutationResult(ok=False, error=decision.refusal or "verification_failed")
+        verified_json_context = {
+            "verified_json": json.dumps(
+                {
+                    "kind": decision.kind,
+                    "nodes": decision.nodes,
+                    "depth": decision.depth,
+                    "digest": decision.digest,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        }
+        return verified_json_context, evidence
+
+    def _cached_or_upgrade_result(
+        self,
+        scope: Scope,
+        record: ToolResultRecord,
+        existing: ContextItem | None,
+        upgrade: bool,
+        keep_lines: list[str] | None,
+    ) -> MutationResult | None:
+        """Return the cached plan, or the upgraded item's visibility plan."""
+        if upgrade and existing.invocation_digest is not None and existing.invocation_digest != record.invocation_digest:
+            return MutationResult(ok=False, error="invocation_conflict")
+        if existing is None or upgrade:
+            return None
+        if keep_lines and any(line not in existing.compacted for line in keep_lines):
+            return MutationResult(ok=False, error="keep_lines_conflict")
+        if existing.invocation_digest is not None and existing.invocation_digest != record.invocation_digest:
+            return MutationResult(ok=False, error="invocation_conflict")
+        if existing.visibility != "hidden":
+            updated = replace(existing, visibility="hidden", version=existing.version + 1)
+            put_res = self.store.put(scope, updated, expected_version=existing.version)
+            if not put_res.ok:
+                return put_res
+            return MutationResult(ok=True, plan=self._replacement_plan(updated, record), item=updated)
+        return MutationResult(ok=True, plan=self._replacement_plan(existing, record), item=existing)
+
+    def _rule_span_selector(self, projection: JsonProjection | None) -> RuleSpanSelector:
+        is_files = projection is not None and projection.schema == FILES_SCHEMA
+        return RuleSpanSelector(
+            head_excerpts=self.config.head_excerpts,
+            tail_excerpts=self.config.tail_excerpts,
+            max_evidence=MAX_PROJECTION_EVIDENCE_LINES if is_files else self.config.max_evidence_excerpts,
+            max_evidence_bytes=self.config.max_evidence_bytes,
+            max_line_length=MAX_PROJECTION_LINE_LENGTH if is_files else self.config.max_excerpt_line_length,
+            max_bytes=MAX_PROJECTION_BYTES if is_files else MAX_EXCERPT_BYTES,
+        )
+
+    @staticmethod
+    def _baseline_choice(
+        selector: RuleSpanSelector,
+        rule_source: str,
+        keep_lines: list[str] | None,
+        projection: JsonProjection | None,
+    ) -> SpanChoice | None:
+        if keep_lines or projection:
+            return selector.select(
+                rule_source,
+                keep_lines=tuple(keep_lines),
+                required_override=tuple(projection.required) if projection else None,
+            )
+        return selector.select(rule_source)
+
+    @staticmethod
+    def _baseline_error(
+        selector: RuleSpanSelector,
+        rule_source: str,
+        keep_lines: list[str] | None,
+        projection: JsonProjection | None,
+    ) -> str:
+        error = "keep_lines_too_broad" if keep_lines and selector.select(rule_source) is not None else "verification_failed"
+        if error == "verification_failed" and projection is None and selector.last_refusal is not None:
+            error = selector.last_refusal
+        return error
+
+    async def _summary_choice(
+        self,
+        scope: Scope,
+        record: ToolResultRecord,
+        summarizer: Summarizer | None,
+        required: tuple[str, ...],
+        evidence_source: tuple[str, ...],
+        verified_json_context: dict[str, str],
+        allow_fallback: bool,
+        item_id: str,
+        token: Any,
+    ) -> tuple[SpanChoice | None, MutationResult | None]:
+        """Ask the model for a summary, retrying once with validation feedback."""
+        if summarizer is None:
+            return None, None
+        try:
+            summary_dict = await summarizer.summarize(
+                summary_source(record.content),
+                required,
+                invocation=record.invocation,
+                context=verified_json_context or None,
+            )
+            if (
+                validate_summary_text(
+                    record.content, summary_dict, required,
+                    invocation=record.invocation, evidence_source=evidence_source,
+                ) is None
+            ):
+                summary_dict = await summarizer.summarize(
+                    record.content, required, invocation=record.invocation,
+                    context={
+                        **verified_json_context,
+                        "validation_feedback": summary_feedback(record.content, summary_dict, required),
+                    },
+                )
+            return SpanChoice(required, "llm", summary_dict), None
+        except Exception as exc:
+            model_error = getattr(exc, "reason", None)
+            if not isinstance(model_error, str) or not model_error:
+                model_error = "summarization_failed"
+            if not allow_fallback:
+                self.store.release(scope, item_id, token)
+                return None, MutationResult(ok=False, error=model_error)
+            return None, None
+
+    def _evaluate_and_render(
+        self,
+        record: ToolResultRecord,
+        item_id: str,
+        rule_source: str,
+        baseline: SpanChoice | None,
+        choice: SpanChoice | None,
+        options_omitted: bool,
+        allow_fallback: bool,
+        required: tuple[str, ...],
+        rule_required: tuple[str, ...],
+        projection: JsonProjection | None,
+        evidence_source: tuple[str, ...],
+        keep_lines: list[str] | None,
+    ) -> tuple[SpanChoice | None, str | None, str | None]:
+        from session_navigation.compaction import evaluate_compaction
+        return evaluate_compaction(
+            original=record.content,
+            item_id=item_id,
+            rule_source=rule_source,
+            baseline=baseline if baseline is not None else SpanChoice((), "rule"),
+            choice=choice,
+            invocation=record.invocation,
+            options_omitted=options_omitted,
+            allow_fallback=allow_fallback,
+            required_override=tuple(required),
+            rule_required_override=tuple(rule_required),
+            excerpt_label="Projected JSON (prefix+suffix; restore with unhide_context)" if projection and projection.schema == FILES_SCHEMA else ("Projected JSON excerpt" if projection else "Original excerpt"),
+            evidence_source=evidence_source,
+            keep_lines=tuple(keep_lines or ()),
+            allow_truncated_previews=projection is None,
+            max_excerpt_line_length=self.config.max_excerpt_line_length,
+        )
+
+    def _commit_item(
+        self,
+        scope: Scope,
+        record: ToolResultRecord,
+        item_id: str,
+        existing: ContextItem | None,
+        upgrade: bool,
+        choice: SpanChoice,
+        rendered: str,
+        rule_source: str,
+        options_omitted: bool,
+        token: Any,
+    ) -> MutationResult:
+        stored_excerpt_lines = tuple(choice.lines)
+        source_lines = rule_source.splitlines()
+        for preview in getattr(choice, "previews", ()):
+            if 0 <= preview.line_index < len(source_lines):
+                line = source_lines[preview.line_index]
+                stored_excerpt_lines += tuple(line[start:end] for start, end in preview.spans)
+        item = ContextItem(
+            item_id=item_id,
+            tool_call_id=record.call_id,
+            content_sha256=record.content_sha256,
+            original=record.content,
+            compacted=rendered,
+            excerpt_lines=stored_excerpt_lines,
+            visibility="hidden",
+            version=1,
+            expires_at=0.0,
+            tool_name=record.invocation.get("tool_name"),
+            compaction_source=choice.source,
+            invocation_snapshot=copy.deepcopy(record.invocation) if choice.source == "llm" else None,
+            invocation_digest=record.invocation_digest,
+            context_hint=None,
+            invocation_options_omitted=options_omitted if choice.source == "llm" else False,
+            result_position=record.result_position,
+        )
+        if upgrade:
+            item = replace(existing, compacted=rendered, excerpt_lines=stored_excerpt_lines,
+                visibility="hidden", version=existing.version + 1,
+                compaction_source=choice.source, invocation_snapshot=copy.deepcopy(record.invocation),
+                invocation_options_omitted=options_omitted)
+        put_res = self.store.put(scope, item, reservation=token,
+            expected_version=existing.version if upgrade else None)
+        if not put_res.ok:
+            return put_res
+        return MutationResult(ok=True, plan=self._replacement_plan(item, record), item=item)
+
+    @staticmethod
+    def _replacement_plan(item: ContextItem, record: ToolResultRecord) -> ReplacementPlan:
+        return ReplacementPlan(
+            item_id=item.item_id,
+            expected_content_sha256=record.content_sha256,
+            replacement_text=item.compacted,
+            visibility_version=item.version,
+            tool_call_id=record.call_id,
+            host_handle=record.host_handle,
+        )
 
     async def compact(
         self,

@@ -16,14 +16,19 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { Pressable, ScrollView as RnScrollView, Switch, Text, View } from "react-native";
-import { DEFAULT_OUTLINE_SETTINGS } from "../shared/outlineSettings";
+import { DEFAULT_OUTLINE_SETTINGS, type OutlineSettingsValues } from "../shared/outlineSettings";
 import {
   clientDiagnosticsRpc,
   getAdapterTogglesRpc,
   setAdapterToggleRpc,
   type AdapterTogglesResult,
+  type ClientJumpDiagnostic,
 } from "../shared/sessionNav";
-import { resolveOutlineSettingsValues, useOutlineSettings } from "./outlineSettingsHook";
+import {
+  resolveOutlineSettingsValues,
+  useOutlineSettings,
+  type OutlineSettingsState,
+} from "./outlineSettingsHook";
 
 const ScrollView = UiScrollView ?? RnScrollView;
 
@@ -148,21 +153,149 @@ export function formatUnverifiedScopesHint(
   return `Unverified scopes: ${shown.join(", ")}${separator}and ${remaining} more unverified scope(s).`;
 }
 
-export function SettingsScreen({ theme }: PluginSurfaceProps) {
+type AdapterToggles = AdapterTogglesResult;
+type OmpToggleState = AdapterTogglesResult["omp"];
+type HermesToggleState = AdapterTogglesResult["hermes"];
+
+function adapterToggleStates(toggles: AdapterToggles | undefined): {
+  omp: OmpToggleState;
+  hermes: HermesToggleState;
+} {
+  return {
+    omp: toggles?.omp ?? { installed: true, enabled: true },
+    hermes: toggles?.hermes ?? { installed: false, enabled: false, profileCount: 0 },
+  };
+}
+
+function hermesStateIsUnknown(hermes: HermesToggleState): boolean {
+  return Boolean(
+    hermes.stateUnknown ||
+      (hermes.error && hermes.canDisable === false && !hermes.partialUpdate && !hermes.rolledBack),
+  );
+}
+
+function resolveTogglesStatus(input: {
+  loadError: string | null;
+  isPending: boolean;
+  hasToggles: boolean;
+  missing: boolean;
+}): { unavailable: boolean; message: string | null } {
+  return {
+    unavailable: Boolean(input.loadError) || input.missing,
+    message:
+      input.loadError ??
+      (input.isPending && !input.hasToggles ? "Loading adapter settings…" : null) ??
+      (input.missing ? "Adapter settings unavailable." : null),
+  };
+}
+
+function buildHermesHint(input: {
+  hermes: HermesToggleState;
+  hintAvailable: boolean;
+  stateUnknown: boolean;
+}): string {
+  const { hermes, stateUnknown } = input;
+  if (!input.hintAvailable) return HERMES_BASE_HINT;
+  const parts: string[] = [HERMES_BASE_HINT];
+  if (!hermes.installed) {
+    parts.push("Not installed on this host.");
+    return parts.join(" ");
+  }
+  if (hermes.statusText) {
+    parts.push(hermes.statusText);
+  } else {
+    parts.push(
+      `(${hermes.profileCount} ${hermes.profileCount === 1 ? "profile" : "profiles"}${hermes.mixed ? ", mixed state" : ""})`,
+    );
+  }
+  if (stateUnknown && !hermes.statusText?.toLowerCase().includes("unknown")) {
+    parts.push("State unknown — resolve the configuration error before toggling.");
+  }
+  if (hermes.profiles && hermes.profiles.length > 0 && (hermes.mixed || hermes.partialUpdate)) {
+    parts.push(
+      `Profiles: ${hermes.profiles.map((p) => `${p.profile}=${p.enabled ? "on" : "off"}`).join(", ")}.`,
+    );
+  }
+  const unverifiedScopesHint = formatUnverifiedScopesHint(
+    hermes.unverifiedScopes,
+    hermes.unverifiedScopeCount,
+  );
+  if (unverifiedScopesHint) parts.push(unverifiedScopesHint);
+  if (hermes.partialUpdate && hermes.rollbackFailedFiles && hermes.rollbackFailedFiles.length > 0) {
+    parts.push(`Partial update: rollback failed for ${hermes.rollbackFailedFiles.join(", ")}.`);
+  } else if (hermes.rolledBack && hermes.rolledBackFiles && hermes.rolledBackFiles.length > 0) {
+    parts.push(`Rolled back ${hermes.rolledBackFiles.length} config file(s).`);
+  }
+  if (
+    hermes.warning &&
+    (stateUnknown || !hermes.protectionVerified || hermes.mixed || hermes.partialUpdate)
+  ) {
+    parts.push(hermes.warning);
+  }
+  // Remediation is actionable on its own: a warning must never hide it,
+  // even for non-mixed/partial states.
+  if (hermes.remediation) parts.push(hermes.remediation);
+  return parts.join(" ");
+}
+
+function resolveToggleError(input: {
+  queryError: unknown;
+  mutationError: unknown;
+  toggles: AdapterToggles | undefined;
+  mutationData: AdapterToggles | undefined;
+}): string | null {
+  if (input.queryError instanceof Error) return input.queryError.message;
+  if (input.mutationError instanceof Error) return input.mutationError.message;
+  if (input.toggles && !input.toggles.ok) return input.toggles.error ?? null;
+  if (input.mutationData && !input.mutationData.ok) return input.mutationData.error ?? null;
+  return null;
+}
+
+function resolveHermesError(input: {
+  hermes: HermesToggleState;
+  mutationData: AdapterToggles | undefined;
+  mutationAdapter: "omp" | "hermes" | undefined;
+  toggleError: string | null;
+}): string | null {
+  return (
+    input.hermes.error ??
+    (input.mutationData && !input.mutationData.ok && input.mutationAdapter === "hermes"
+      ? input.mutationData.hermes?.error ?? input.mutationData.error ?? null
+      : input.mutationAdapter === "hermes"
+        ? input.toggleError
+        : null)
+  );
+}
+
+function outlineSettingsModified(values: OutlineSettingsValues): boolean {
+  return (
+    values.followVisibleSession !== DEFAULT_OUTLINE_SETTINGS.followVisibleSession ||
+    values.openPreviewOnRowClick !== DEFAULT_OUTLINE_SETTINGS.openPreviewOnRowClick ||
+    values.deepJumpTimeLimitSeconds !== DEFAULT_OUTLINE_SETTINGS.deepJumpTimeLimitSeconds
+  );
+}
+
+function outlineSettingsError(settings: OutlineSettingsState): string | null {
+  return settings.status === "error" || settings.status === "invalid"
+    ? settings.error
+    : settings.saveError;
+}
+
+function diagnosticsStatusMessage(input: {
+  error: unknown;
+  isPending: boolean;
+  entries: readonly unknown[];
+}): string | null {
+  if (input.error instanceof Error) return input.error.message;
+  if (input.isPending) return "Loading diagnostics…";
+  if (input.entries.length === 0) return "No jump diagnostics recorded.";
+  return null;
+}
+
+function useAdapterToggleSettings() {
   const queryClient = useQueryClient();
-  const settings = useOutlineSettings();
   const getTogglesRpc = useRpc(getAdapterTogglesRpc);
   const setToggleRpc = useRpc(setAdapterToggleRpc);
-  const getDiagnosticsRpc = useRpc(clientDiagnosticsRpc);
-
-  const diagnosticsQuery = useQuery({
-    queryKey: ["session-nav", "client-diagnostics"],
-    queryFn: async () => {
-      const result = await getDiagnosticsRpc({ limit: 5 });
-      if (!result.ok) throw new Error(result.error ?? "diagnostics_failed");
-      return result;
-    },
-  });
 
   const togglesQuery = useQuery({
     queryKey: ["session-nav", "adapter-toggles"],
@@ -186,245 +319,283 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
     },
   });
 
+  return { togglesQuery, toggleMutation };
+}
+
+function useClientDiagnostics() {
+  const getDiagnosticsRpc = useRpc(clientDiagnosticsRpc);
+  return useQuery({
+    queryKey: ["session-nav", "client-diagnostics"],
+    queryFn: async () => {
+      const result = await getDiagnosticsRpc({ limit: 5 });
+      if (!result.ok) throw new Error(result.error ?? "diagnostics_failed");
+      return result;
+    },
+  });
+}
+
+function AgentIntegrationSection({
+  theme,
+  togglesStatusMessage,
+  togglesUnavailable,
+  togglesPending,
+  mutationPending,
+  omp,
+  hermes,
+  hermesHint,
+  hermesStateUnknown,
+  ompError,
+  hermesError,
+  onToggle,
+}: {
+  theme: PluginSurfaceProps["theme"];
+  togglesStatusMessage: string | null;
+  togglesUnavailable: boolean;
+  togglesPending: boolean;
+  mutationPending: boolean;
+  omp: OmpToggleState;
+  hermes: HermesToggleState;
+  hermesHint: string;
+  hermesStateUnknown: boolean;
+  ompError: string | null;
+  hermesError: string | null;
+  onToggle: (adapter: "omp" | "hermes", enabled: boolean) => void;
+}) {
+  return (
+    <SettingsSection title="Agent Integration">
+      <SettingsCard>
+        {togglesStatusMessage ? (
+          <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>{togglesStatusMessage}</Text>
+        ) : null}
+        <SettingsSwitch
+          label="OMP"
+          hint={omp.error ? `${OMP_HINT} (${omp.error})` : omp.statusText ? `${OMP_HINT} (${omp.statusText})` : OMP_HINT}
+          value={togglesUnavailable ? false : omp.enabled}
+          disabled={togglesPending || togglesUnavailable || !omp.installed || mutationPending}
+          error={togglesStatusMessage ?? omp.error ?? (ompError ? ompError : null)}
+          onValueChange={(enabled) => onToggle("omp", enabled)}
+        />
+        <SettingsSwitch
+          label="Hermes"
+          hint={hermesHint}
+          value={togglesUnavailable ? false : hermesStateUnknown ? false : hermes.enabled}
+          disabled={togglesPending || togglesUnavailable || !hermes.installed || mutationPending || hermesStateUnknown}
+          error={togglesStatusMessage ?? hermesError}
+          onValueChange={(enabled) => onToggle("hermes", enabled)}
+        />
+        {hermes.installed && (hermes.mixed || hermes.partialUpdate) ? (
+          <SettingsAction
+            label="Reconcile Hermes profiles"
+            hint={
+              hermes.rollbackFailedFiles?.length
+                ? `Rollback failed for ${hermes.rollbackFailedFiles.join(", ")}. Enable all profiles to align Hermes config.yaml files and SQLite state.`
+                : "Align all Hermes profile config.yaml files and SQLite adapter_control to enabled."
+            }
+            actionLabel="Enable all profiles"
+            disabled={togglesPending || togglesUnavailable || mutationPending}
+            onPress={() => onToggle("hermes", true)}
+          />
+        ) : null}
+      </SettingsCard>
+    </SettingsSection>
+  );
+}
+
+function OutlineSection({
+  settings,
+  values,
+  isModified,
+  outlineError,
+}: {
+  settings: OutlineSettingsState;
+  values: OutlineSettingsValues;
+  isModified: boolean;
+  outlineError: string | null;
+}) {
+  return (
+    <SettingsSection title="Outline">
+      <SettingsCard>
+        <SettingsSwitch
+          label="Follow visible session"
+          hint="Automatically follow whichever session is active in the workspace."
+          value={values.followVisibleSession}
+          disabled={settings.status !== "ready" || settings.saving}
+          error={outlineError}
+          onValueChange={(followVisibleSession) => {
+            if (settings.status === "ready") {
+              void settings.save({ ...values, followVisibleSession }, settings.revision);
+            }
+          }}
+        />
+        <SettingsSwitch
+          label="Open preview on row click"
+          hint="Also open the bottom raw-content preview drawer when clicking an outline row."
+          value={values.openPreviewOnRowClick}
+          disabled={settings.status !== "ready" || settings.saving}
+          error={outlineError}
+          onValueChange={(openPreviewOnRowClick) => {
+            if (settings.status === "ready") {
+              void settings.save({ ...values, openPreviewOnRowClick }, settings.revision);
+            }
+          }}
+        />
+        <SettingsSelect
+          label="Deep jump time limit"
+          hint="Stop loading older history after this long during a row jump. Larger values wait longer but cannot reach rows hidden inside collapsed host summaries."
+          value={String(values.deepJumpTimeLimitSeconds)}
+          options={DEEP_JUMP_TIME_LIMIT_OPTIONS}
+          disabled={settings.status !== "ready" || settings.saving}
+          error={outlineError}
+          onValueChange={(value) => {
+            if (settings.status === "ready") {
+              void settings.save(
+                { ...values, deepJumpTimeLimitSeconds: Number(value) },
+                settings.revision,
+              );
+            }
+          }}
+        />
+        {settings.status === "error" ? (
+          <SettingsAction
+            label="Outline settings unavailable"
+            hint={settings.error}
+            actionLabel="Reload settings"
+            disabled={settings.saving}
+            onPress={() => {
+              void settings.reload();
+            }}
+          />
+        ) : null}
+        {isModified || settings.status === "invalid" ? (
+          <SettingsAction
+            label="Reset to defaults"
+            hint="Restore default outline settings."
+            actionLabel="Reset to defaults"
+            disabled={(settings.status !== "ready" && settings.status !== "invalid") || settings.saving}
+            onPress={() => {
+              void settings.reset();
+            }}
+          />
+        ) : null}
+      </SettingsCard>
+    </SettingsSection>
+  );
+}
+
+function DiagnosticsSection({
+  theme,
+  message,
+  entries,
+}: {
+  theme: PluginSurfaceProps["theme"];
+  message: string | null;
+  entries: readonly ClientJumpDiagnostic[];
+}) {
+  const visibleDiagnostics = entries.slice(-5).reverse();
+  return (
+    <SettingsSection title="Diagnostics">
+      <SettingsCard>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          Jump diagnostic entries are structural only: counts, positions, booleans, timing fields and outcome/cutoff reasons — never message text, needles, ids, or scopes. The durable bounded copy is seek-diagnostics.jsonl in the session-navigation data directory.
+        </Text>
+        {message ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{message}</Text>
+        ) : null}
+        {visibleDiagnostics.map((entry, index) => (
+          <Text
+            key={`${entry.ts}-${index}`}
+            style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}
+          >
+            {JSON.stringify(entry)}
+          </Text>
+        ))}
+      </SettingsCard>
+    </SettingsSection>
+  );
+}
+
+export function SettingsScreen({ theme }: PluginSurfaceProps) {
+  const settings = useOutlineSettings();
+  const { togglesQuery, toggleMutation } = useAdapterToggleSettings();
+  const diagnosticsQuery = useClientDiagnostics();
+
   if (settings.status === "loading" && togglesQuery.isPending) {
     return <Loading />;
   }
 
   const values = resolveOutlineSettingsValues(settings);
   const toggles = togglesQuery.data;
-  const omp: AdapterTogglesResult["omp"] = toggles?.omp ?? { installed: true, enabled: true };
-  const hermes: AdapterTogglesResult["hermes"] = toggles?.hermes ?? {
-    installed: false,
-    enabled: false,
-    profileCount: 0,
-  };
-
+  const { omp, hermes } = adapterToggleStates(toggles);
   // Worker/DB failures must surface instead of rendering fabricated healthy
   // defaults: while the fetch is pending or failed there is no verified state.
   const togglesLoadError = togglesQuery.error instanceof Error ? togglesQuery.error.message : null;
   const togglesMissing = !togglesQuery.isPending && !toggles;
-  const togglesUnavailable = Boolean(togglesLoadError) || togglesMissing;
-  const togglesStatusMessage =
-    togglesLoadError ?? (togglesQuery.isPending && !toggles ? "Loading adapter settings…" : null) ??
-    (togglesMissing ? "Adapter settings unavailable." : null);
-  const hermesStateUnknown = Boolean(
-    hermes.stateUnknown ||
-      (hermes.error && hermes.canDisable === false && !hermes.partialUpdate && !hermes.rolledBack),
-  );
-
-  const hermesHintParts: string[] = [HERMES_BASE_HINT];
-  if (toggles || !togglesQuery.isPending) {
-    if (!hermes.installed) {
-      hermesHintParts.push("Not installed on this host.");
-    } else {
-      if (hermes.statusText) {
-        hermesHintParts.push(hermes.statusText);
-      } else {
-        hermesHintParts.push(
-          `(${hermes.profileCount} ${hermes.profileCount === 1 ? "profile" : "profiles"}${hermes.mixed ? ", mixed state" : ""})`,
-        );
-      }
-      if (hermesStateUnknown && !hermes.statusText?.toLowerCase().includes("unknown")) {
-        hermesHintParts.push("State unknown — resolve the configuration error before toggling.");
-      }
-      if (hermes.profiles && hermes.profiles.length > 0 && (hermes.mixed || hermes.partialUpdate)) {
-        hermesHintParts.push(
-          `Profiles: ${hermes.profiles.map((p) => `${p.profile}=${p.enabled ? "on" : "off"}`).join(", ")}.`,
-        );
-      }
-      const unverifiedScopesHint = formatUnverifiedScopesHint(
-        hermes.unverifiedScopes,
-        hermes.unverifiedScopeCount,
-      );
-      if (unverifiedScopesHint) {
-        hermesHintParts.push(unverifiedScopesHint);
-      }
-      if (hermes.partialUpdate && hermes.rollbackFailedFiles && hermes.rollbackFailedFiles.length > 0) {
-        hermesHintParts.push(
-          `Partial update: rollback failed for ${hermes.rollbackFailedFiles.join(", ")}.`,
-        );
-      } else if (hermes.rolledBack && hermes.rolledBackFiles && hermes.rolledBackFiles.length > 0) {
-        hermesHintParts.push(`Rolled back ${hermes.rolledBackFiles.length} config file(s).`);
-      }
-      if (hermes.warning && (hermesStateUnknown || !hermes.protectionVerified || hermes.mixed || hermes.partialUpdate)) {
-        hermesHintParts.push(hermes.warning);
-      }
-      // Remediation is actionable on its own: a warning must never hide it,
-      // even for non-mixed/partial states.
-      if (hermes.remediation) {
-        hermesHintParts.push(hermes.remediation);
-      }
-      }
-    }
-  const hermesHint = hermesHintParts.join(" ");
-
-  const toggleError =
-    togglesQuery.error instanceof Error
-      ? togglesQuery.error.message
-      : toggleMutation.error instanceof Error
-        ? toggleMutation.error.message
-        : toggles && !toggles.ok
-          ? toggles.error ?? null
-          : toggleMutation.data && !toggleMutation.data.ok
-            ? toggleMutation.data.error ?? null
-            : null;
-
-  const hermesError =
-    hermes.error ??
-    (toggleMutation.data && !toggleMutation.data.ok && toggleMutation.variables?.adapter === "hermes"
-      ? toggleMutation.data.hermes?.error ?? toggleMutation.data.error ?? null
-      : toggleMutation.variables?.adapter === "hermes"
-        ? toggleError
-        : null);
-
-  const isModified =
-    values.followVisibleSession !== DEFAULT_OUTLINE_SETTINGS.followVisibleSession ||
-    values.openPreviewOnRowClick !== DEFAULT_OUTLINE_SETTINGS.openPreviewOnRowClick ||
-    values.deepJumpTimeLimitSeconds !== DEFAULT_OUTLINE_SETTINGS.deepJumpTimeLimitSeconds;
-
-  const outlineError =
-    settings.status === "error" || settings.status === "invalid"
-      ? settings.error
-      : settings.saveError;
-
+  const togglesStatus = resolveTogglesStatus({
+    loadError: togglesLoadError,
+    isPending: togglesQuery.isPending,
+    hasToggles: Boolean(toggles),
+    missing: togglesMissing,
+  });
+  const hermesStateUnknown = hermesStateIsUnknown(hermes);
+  const hermesHint = buildHermesHint({
+    hermes,
+    hintAvailable: Boolean(toggles) || !togglesQuery.isPending,
+    stateUnknown: hermesStateUnknown,
+  });
+  const toggleError = resolveToggleError({
+    queryError: togglesQuery.error,
+    mutationError: toggleMutation.error,
+    toggles,
+    mutationData: toggleMutation.data,
+  });
+  const hermesError = resolveHermesError({
+    hermes,
+    mutationData: toggleMutation.data,
+    mutationAdapter: toggleMutation.variables?.adapter,
+    toggleError,
+  });
+  const isModified = outlineSettingsModified(values);
+  const outlineError = outlineSettingsError(settings);
   const diagnosticsEntries = diagnosticsQuery.data?.entries ?? [];
-  const diagnosticsMessage =
-    diagnosticsQuery.error instanceof Error
-      ? diagnosticsQuery.error.message
-      : diagnosticsQuery.isPending
-        ? "Loading diagnostics…"
-        : diagnosticsEntries.length === 0
-          ? "No jump diagnostics recorded."
-          : null;
-  const visibleDiagnostics = diagnosticsEntries.slice(-5).reverse();
+  const diagnosticsMessage = diagnosticsStatusMessage({
+    error: diagnosticsQuery.error,
+    isPending: diagnosticsQuery.isPending,
+    entries: diagnosticsEntries,
+  });
+
+  const onToggle = (adapter: "omp" | "hermes", enabled: boolean) =>
+    toggleMutation.mutate({ adapter, enabled });
 
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
       contentContainerStyle={{ padding: 16, gap: 16 }}
     >
-      <SettingsSection title="Agent Integration">
-        <SettingsCard>
-          {togglesStatusMessage ? (
-            <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>{togglesStatusMessage}</Text>
-          ) : null}
-          <SettingsSwitch
-            label="OMP"
-            hint={omp.error ? `${OMP_HINT} (${omp.error})` : omp.statusText ? `${OMP_HINT} (${omp.statusText})` : OMP_HINT}
-            value={togglesUnavailable ? false : omp.enabled}
-            disabled={togglesQuery.isPending || togglesUnavailable || !omp.installed || toggleMutation.isPending}
-            error={togglesStatusMessage ?? omp.error ?? (toggleMutation.variables?.adapter === "omp" ? toggleError : null)}
-            onValueChange={(enabled) => toggleMutation.mutate({ adapter: "omp", enabled })}
-          />
-          <SettingsSwitch
-            label="Hermes"
-            hint={hermesHint}
-            value={togglesUnavailable ? false : hermesStateUnknown ? false : hermes.enabled}
-            disabled={togglesQuery.isPending || togglesUnavailable || !hermes.installed || toggleMutation.isPending || hermesStateUnknown}
-            error={togglesStatusMessage ?? hermesError}
-            onValueChange={(enabled) => toggleMutation.mutate({ adapter: "hermes", enabled })}
-          />
-          {hermes.installed && (hermes.mixed || hermes.partialUpdate) ? (
-            <SettingsAction
-              label="Reconcile Hermes profiles"
-              hint={
-                hermes.rollbackFailedFiles?.length
-                  ? `Rollback failed for ${hermes.rollbackFailedFiles.join(", ")}. Enable all profiles to align Hermes config.yaml files and SQLite state.`
-                  : "Align all Hermes profile config.yaml files and SQLite adapter_control to enabled."
-              }
-              actionLabel="Enable all profiles"
-              disabled={togglesQuery.isPending || togglesUnavailable || toggleMutation.isPending}
-              onPress={() => toggleMutation.mutate({ adapter: "hermes", enabled: true })}
-            />
-          ) : null}
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection title="Outline">
-        <SettingsCard>
-          <SettingsSwitch
-            label="Follow visible session"
-            hint="Automatically follow whichever session is active in the workspace."
-            value={values.followVisibleSession}
-            disabled={settings.status !== "ready" || settings.saving}
-            error={outlineError}
-            onValueChange={(followVisibleSession) => {
-              if (settings.status === "ready") {
-                void settings.save({ ...values, followVisibleSession }, settings.revision);
-              }
-            }}
-          />
-          <SettingsSwitch
-            label="Open preview on row click"
-            hint="Also open the bottom raw-content preview drawer when clicking an outline row."
-            value={values.openPreviewOnRowClick}
-            disabled={settings.status !== "ready" || settings.saving}
-            error={outlineError}
-            onValueChange={(openPreviewOnRowClick) => {
-              if (settings.status === "ready") {
-                void settings.save({ ...values, openPreviewOnRowClick }, settings.revision);
-              }
-            }}
-          />
-          <SettingsSelect
-            label="Deep jump time limit"
-            hint="Stop loading older history after this long during a row jump. Larger values wait longer but cannot reach rows hidden inside collapsed host summaries."
-            value={String(values.deepJumpTimeLimitSeconds)}
-            options={DEEP_JUMP_TIME_LIMIT_OPTIONS}
-            disabled={settings.status !== "ready" || settings.saving}
-            error={outlineError}
-            onValueChange={(value) => {
-              if (settings.status === "ready") {
-                void settings.save(
-                  { ...values, deepJumpTimeLimitSeconds: Number(value) },
-                  settings.revision,
-                );
-              }
-            }}
-          />
-          {settings.status === "error" ? (
-            <SettingsAction
-              label="Outline settings unavailable"
-              hint={settings.error}
-              actionLabel="Reload settings"
-              disabled={settings.saving}
-              onPress={() => {
-                void settings.reload();
-              }}
-            />
-          ) : null}
-          {isModified || settings.status === "invalid" ? (
-            <SettingsAction
-              label="Reset to defaults"
-              hint="Restore default outline settings."
-              actionLabel="Reset to defaults"
-              disabled={(settings.status !== "ready" && settings.status !== "invalid") || settings.saving}
-              onPress={() => {
-                void settings.reset();
-              }}
-            />
-          ) : null}
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection title="Diagnostics">
-        <SettingsCard>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-            Jump diagnostic entries are structural only: counts, positions, booleans, timing fields and outcome/cutoff reasons — never message text, needles, ids, or scopes. The durable bounded copy is seek-diagnostics.jsonl in the session-navigation data directory.
-          </Text>
-          {diagnosticsMessage ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{diagnosticsMessage}</Text>
-          ) : null}
-          {visibleDiagnostics.map((entry, index) => (
-            <Text
-              key={`${entry.ts}-${index}`}
-              style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}
-            >
-              {JSON.stringify(entry)}
-            </Text>
-          ))}
-        </SettingsCard>
-      </SettingsSection>
+      <AgentIntegrationSection
+        theme={theme}
+        togglesStatusMessage={togglesStatus.message}
+        togglesUnavailable={togglesStatus.unavailable}
+        togglesPending={togglesQuery.isPending}
+        mutationPending={toggleMutation.isPending}
+        omp={omp}
+        hermes={hermes}
+        hermesHint={hermesHint}
+        hermesStateUnknown={hermesStateUnknown}
+        ompError={toggleMutation.variables?.adapter === "omp" ? toggleError : null}
+        hermesError={hermesError}
+        onToggle={onToggle}
+      />
+      <OutlineSection
+        settings={settings}
+        values={values}
+        isModified={isModified}
+        outlineError={outlineError}
+      />
+      <DiagnosticsSection
+        theme={theme}
+        message={diagnosticsMessage}
+        entries={diagnosticsEntries}
+      />
     </ScrollView>
   );
 }
