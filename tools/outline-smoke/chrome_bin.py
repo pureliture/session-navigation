@@ -112,7 +112,9 @@ def build_headless_chrome_args(
         "--no-default-browser-check",
     ]
     if sys.platform.startswith("linux"):
-        args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
+        args.append("--disable-dev-shm-usage")
+        if os.environ.get("CHROME_NO_SANDBOX", "").strip().lower() in {"1", "true", "yes"}:
+            args.append("--no-sandbox")
     if use_mock_keychain:
         args.append("--use-mock-keychain")
     args.extend([
