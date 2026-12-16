@@ -883,30 +883,54 @@ type OmpIndexBuildPass = {
   chunkStartOffset: number;
 };
 
-function buildOmpIndexFromByteOffset(
-  filename: string,
-  scope: string,
+type OmpCallEntry = {
+  name: string;
+  index: number;
+  callLineOffset: number;
+  callLineLength: number;
+  invocationDigest?: string;
+  hasManageableArgs: boolean;
+};
+
+type OmpToolCandidate = {
+  slotIndex: number;
+  callId: string;
+  textSize: number;
+  contentSha: string;
+  invocationDigest: string;
+};
+
+type OmpScanState = {
+  calls: Map<string, OmpCallEntry>;
+  duplicate: Set<string>;
+  knownCallIds: Set<string>;
+  results: Map<string, number>;
+  messageIndexById: Map<string, number>;
+  entryIndexById: Map<string, number>;
+  compactionClaims: Array<string | undefined>;
+  messageOffsets: number[];
+  tokenBuilder: StreamingTokenSummaryBuilder;
+  slots: OmpTimelineSlot[];
+  toolCandidates: OmpToolCandidate[];
+  msgIndex: number;
+  restartRequired: boolean;
+  requireBoundaryScan: boolean;
+  appendSeed: boolean;
+  acceptedBytes: number;
+  acceptedCount: number;
+  recordsCapped: boolean;
+  lastLineOffset: number;
+  lastLineLength: number;
+  lastLineParsed: boolean;
+  lastLineTerminated: boolean;
+};
+
+function createOmpScanState(
   startByte: number,
   requireBoundaryScan: boolean,
   append?: OmpIndexAppendSeed,
-): OmpIndexBuildPass {
-  type CallEntry = {
-    name: string;
-    index: number;
-    callLineOffset: number;
-    callLineLength: number;
-    invocationDigest?: string;
-    hasManageableArgs: boolean;
-  };
-  type ToolCandidate = {
-    slotIndex: number;
-    callId: string;
-    textSize: number;
-    contentSha: string;
-    invocationDigest: string;
-  };
-
-  const calls = new Map<string, CallEntry>();
+): OmpScanState {
+  const calls = new Map<string, OmpCallEntry>();
   for (const pending of append?.pendingCalls ?? []) {
     calls.set(pending.id, {
       name: pending.name,
@@ -917,291 +941,310 @@ function buildOmpIndexFromByteOffset(
       hasManageableArgs: pending.hasManageableArgs,
     });
   }
-  const duplicate = new Set<string>(append?.duplicateCallIds);
-  const knownCallIds = new Set<string>(append?.knownCallIds);
-  const results = new Map<string, number>();
-  const messageIndexById = new Map<string, number>();
-  const entryIndexById = new Map<string, number>();
-  const compactionClaims: Array<string | undefined> = [];
-  const messageOffsets: number[] = [];
+  return {
+    calls,
+    duplicate: new Set<string>(append?.duplicateCallIds),
+    knownCallIds: new Set<string>(append?.knownCallIds),
+    results: new Map<string, number>(),
+    messageIndexById: new Map<string, number>(),
+    entryIndexById: new Map<string, number>(),
+    compactionClaims: [],
+    messageOffsets: [],
+    tokenBuilder: append
+      ? StreamingTokenSummaryBuilder.fromState(append.summaryState)
+      : new StreamingTokenSummaryBuilder(),
+    slots: [],
+    toolCandidates: [],
+    msgIndex: append?.messageIndexBase ?? 0,
+    restartRequired: false,
+    requireBoundaryScan,
+    appendSeed: Boolean(append),
+    acceptedBytes: append?.acceptedBytes ?? 0,
+    acceptedCount: append?.acceptedCount ?? 0,
+    recordsCapped: append?.recordsCapped ?? false,
+    lastLineOffset: startByte,
+    lastLineLength: 0,
+    lastLineParsed: false,
+    lastLineTerminated: false,
+  };
+}
 
-  const tokenBuilder = append
-    ? StreamingTokenSummaryBuilder.fromState(append.summaryState)
-    : new StreamingTokenSummaryBuilder();
-  const slots: OmpTimelineSlot[] = [];
-  const toolCandidates: ToolCandidate[] = [];
-  let msgIndex = append?.messageIndexBase ?? 0;
-  let restartRequired = false;
-  let lastLineOffset = startByte;
-  let lastLineLength = 0;
-  let lastLineParsed = false;
-  let lastLineTerminated = false;
+function ingestOmpToolCallBlocks(
+  state: OmpScanState,
+  message: Message,
+  currentIdx: number,
+  offset: number,
+  byteLength: number,
+): void {
+  for (const block of message.content) {
+    if (
+      block?.type !== "toolCall" ||
+      typeof block.id !== "string" ||
+      !block.id
+    ) {
+      continue;
+    }
+    if (state.calls.has(block.id)) {
+      state.duplicate.add(block.id);
+    } else if (state.appendSeed && state.knownCallIds.has(block.id)) {
+      state.restartRequired = true;
+      state.duplicate.add(block.id);
+    } else {
+      const arguments_ = block.arguments;
+      let digest: string | undefined;
+      let hasManageableArgs = false;
+      if (
+        typeof block.name === "string" &&
+        arguments_ &&
+        !Array.isArray(arguments_) &&
+        typeof arguments_ === "object"
+      ) {
+        const args = ompInvocationArgs(
+          block.name,
+          arguments_ as Record<string, unknown>,
+        ) as Record<string, Json> | null;
+        if (args) {
+          digest = invocationDigest({ tool_name: block.name, arguments: args });
+          hasManageableArgs = true;
+        }
+      }
+      state.calls.set(block.id, {
+        name: typeof block.name === "string" ? block.name : "",
+        index: currentIdx,
+        callLineOffset: offset,
+        callLineLength: byteLength,
+        invocationDigest: digest,
+        hasManageableArgs,
+      });
+      state.knownCallIds.add(block.id);
+    }
+  }
+}
 
-  const stat = forEachJsonlLine(
-    filename,
-    (line, offset, byteLength, terminated) => {
-      lastLineOffset = offset;
-      lastLineLength = byteLength;
-      lastLineParsed = false;
-      lastLineTerminated = terminated;
-      let data: Message;
-      try {
-        data = JSON.parse(line);
-      } catch {
+function emitOmpToolResultSlot(
+  state: OmpScanState,
+  message: Message,
+  currentIdx: number,
+  offset: number,
+  byteLength: number,
+  text: string,
+  extractedToolText: string | null,
+): void {
+  const callId =
+    typeof message.toolCallId === "string" ? message.toolCallId : "";
+  const found = state.calls.get(callId);
+  const tool = message.toolName ?? found?.name ?? "tool";
+  const textSize = bytes(text);
+  const canCandidate =
+    Boolean(found) &&
+    !state.duplicate.has(callId) &&
+    found!.index < currentIdx &&
+    typeof tool === "string" &&
+    found!.name === tool &&
+    message.isError === false &&
+    found!.hasManageableArgs &&
+    found!.invocationDigest !== undefined &&
+    extractedToolText !== null;
+
+  const slotIndex = state.slots.length;
+  state.slots.push({
+    item_id: `display_${currentIdx}`,
+    tool_call_id: callId,
+    tool_name: String(tool),
+    kind: "tool",
+    manageable: false,
+    source: "display_only",
+    summary_line: `${message.isError ? "[error] " : ""}${formatToolSummary(String(tool), text) || `[${tool}]`}`,
+    bytes_size: textSize,
+    is_error: Boolean(message.isError),
+    line_offset: offset,
+    line_length: byteLength,
+    ...(found
+      ? {
+          call_line_offset: found.callLineOffset,
+          call_line_length: found.callLineLength,
+        }
+      : {}),
+    result_position: 0,
+  });
+
+  if (canCandidate) {
+    state.toolCandidates.push({
+      slotIndex,
+      callId,
+      textSize,
+      contentSha: sha256(text),
+      invocationDigest: found!.invocationDigest!,
+    });
+  }
+}
+
+function processOmpJsonlLine(
+  state: OmpScanState,
+  line: string,
+  offset: number,
+  byteLength: number,
+  terminated: boolean,
+): void {
+  state.lastLineOffset = offset;
+  state.lastLineLength = byteLength;
+  state.lastLineParsed = false;
+  state.lastLineTerminated = terminated;
+  let data: Message;
+  try {
+    data = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (!data || typeof data !== "object") return;
+  state.lastLineParsed = true;
+
+  let message: Message | undefined;
+  if (
+    data.type === "message" &&
+    data.message &&
+    typeof data.message === "object"
+  ) {
+    if (state.requireBoundaryScan && typeof data.id === "string" && data.id) {
+      state.messageIndexById.set(data.id, state.msgIndex);
+    }
+    message = data.message as Message;
+  } else {
+    if (state.requireBoundaryScan && typeof data.id === "string" && data.id) {
+      state.entryIndexById.set(data.id, state.msgIndex);
+    }
+    if (["compaction", "branch_summary", "reset_boundary"].includes(data.type)) {
+      if (state.appendSeed) {
+        state.restartRequired = true;
         return;
       }
-      if (!data || typeof data !== "object") return;
-      lastLineParsed = true;
-
-      let message: Message | undefined;
-      if (
-        data.type === "message" &&
-        data.message &&
-        typeof data.message === "object"
-      ) {
-        if (requireBoundaryScan && typeof data.id === "string" && data.id) {
-          messageIndexById.set(data.id, msgIndex);
-        }
-        message = data.message as Message;
-      } else {
-        if (requireBoundaryScan && typeof data.id === "string" && data.id) {
-          entryIndexById.set(data.id, msgIndex);
-        }
-        if (["compaction", "branch_summary", "reset_boundary"].includes(data.type)) {
-          if (append) {
-            restartRequired = true;
-            return;
-          }
-          tokenBuilder.onBoundary();
-          if (requireBoundaryScan && data.type === "compaction") {
-            compactionClaims.push(
-              typeof data.firstKeptEntryId === "string" ? data.firstKeptEntryId : undefined,
-            );
-          }
-          return;
-        }
-        if (data.type === "custom" && typeof data.data?.reminder === "string") {
-          tokenBuilder.onInjected(length(data.data.reminder));
-          return;
-        }
-        if (typeof data.role === "string") {
-          if (requireBoundaryScan && typeof data.id === "string" && data.id) {
-            messageIndexById.set(data.id, msgIndex);
-          }
-          message = data;
-        }
-      }
-
-      if (!message) return;
-      if (requireBoundaryScan) {
-        messageOffsets.push(offset);
-      }
-
-      const currentIdx = msgIndex++;
-      tokenBuilder.onMessage(currentIdx, message);
-
-      if (message.role === "assistant" && Array.isArray(message.content)) {
-        for (const block of message.content) {
-          if (
-            block?.type !== "toolCall" ||
-            typeof block.id !== "string" ||
-            !block.id
-          ) {
-            continue;
-          }
-          if (calls.has(block.id)) {
-            duplicate.add(block.id);
-          } else if (append && knownCallIds.has(block.id)) {
-            restartRequired = true;
-            duplicate.add(block.id);
-          } else {
-            const arguments_ = block.arguments;
-            let digest: string | undefined;
-            let hasManageableArgs = false;
-            if (
-              typeof block.name === "string" &&
-              arguments_ &&
-              !Array.isArray(arguments_) &&
-              typeof arguments_ === "object"
-            ) {
-              const args = ompInvocationArgs(
-                block.name,
-                arguments_ as Record<string, unknown>,
-              ) as Record<string, Json> | null;
-              if (args) {
-                digest = invocationDigest({ tool_name: block.name, arguments: args });
-                hasManageableArgs = true;
-              }
-            }
-            calls.set(block.id, {
-              name: typeof block.name === "string" ? block.name : "",
-              index: currentIdx,
-              callLineOffset: offset,
-              callLineLength: byteLength,
-              invocationDigest: digest,
-              hasManageableArgs,
-            });
-            knownCallIds.add(block.id);
-          }
-        }
-      } else if (message.role === "toolResult") {
-        if (
-          append &&
-          typeof message.toolCallId === "string" &&
-          !calls.has(message.toolCallId) &&
-          knownCallIds.has(message.toolCallId)
-        ) {
-          restartRequired = true;
-        }
-        results.set(
-          message.toolCallId,
-          (results.get(message.toolCallId) ?? 0) + 1,
+      state.tokenBuilder.onBoundary();
+      if (state.requireBoundaryScan && data.type === "compaction") {
+        state.compactionClaims.push(
+          typeof data.firstKeptEntryId === "string" ? data.firstKeptEntryId : undefined,
         );
       }
-
-      const extractedToolText =
-        message.role === "toolResult" ? toolResultText(message) : null;
-      const text =
-        message.role === "toolResult"
-          ? (extractedToolText ?? messageText(message))
-          : messageText(message);
-
-      if (message.role === "user" || message.role === "assistant") {
-        if (text.trim()) {
-          slots.push({
-            item_id: messageKey(currentIdx, message)!,
-            tool_call_id: "",
-            kind: message.role,
-            tool_name: message.role,
-            manageable: Number.isInteger(message.timestamp),
-            source: "display_only",
-            summary_line: summaryLine(text),
-            bytes_size: bytes(text),
-            line_offset: offset,
-            line_length: byteLength,
-            result_position: 0,
-          });
-        }
-        return;
-      }
-
-      if (message.role !== "toolResult") return;
-      const callId =
-        typeof message.toolCallId === "string" ? message.toolCallId : "";
-      const found = calls.get(callId);
-      const tool = message.toolName ?? found?.name ?? "tool";
-      const textSize = bytes(text);
-      const canCandidate =
-        Boolean(found) &&
-        !duplicate.has(callId) &&
-        found!.index < currentIdx &&
-        typeof tool === "string" &&
-        found!.name === tool &&
-        message.isError === false &&
-        found!.hasManageableArgs &&
-        found!.invocationDigest !== undefined &&
-        extractedToolText !== null;
-
-      const slotIndex = slots.length;
-      slots.push({
-        item_id: `display_${currentIdx}`,
-        tool_call_id: callId,
-        tool_name: String(tool),
-        kind: "tool",
-        manageable: false,
-        source: "display_only",
-        summary_line: `${message.isError ? "[error] " : ""}${formatToolSummary(String(tool), text) || `[${tool}]`}`,
-        bytes_size: textSize,
-        is_error: Boolean(message.isError),
-        line_offset: offset,
-        line_length: byteLength,
-        ...(found
-          ? {
-              call_line_offset: found.callLineOffset,
-              call_line_length: found.callLineLength,
-            }
-          : {}),
-        result_position: 0,
-      });
-
-      if (canCandidate) {
-        toolCandidates.push({
-          slotIndex,
-          callId,
-          textSize,
-          contentSha: sha256(text),
-          invocationDigest: found!.invocationDigest!,
-        });
-      }
-    },
-    startByte,
-  );
-
-  let chunkStart = 0;
-  if (requireBoundaryScan) {
-    for (const claimed of compactionClaims) {
-      if (!claimed) continue;
-      const idx = messageIndexById.get(claimed) ?? entryIndexById.get(claimed);
-      if (idx === undefined) continue;
-      chunkStart = idx;
+      return;
     }
-    if (chunkStart > 0 && chunkStart < messageOffsets.length) {
-      return {
-        result: {
-          slots: [],
-          summary: { segments: [], alwaysIncomplete: [], hasAnchors: false },
-          recordsCapped: false,
-          messageCount: 0,
-          indexedBytes: stat.size,
-          pendingCalls: [],
-          knownCallIds: [],
-          duplicateCallIds: [],
-          summaryState: tokenBuilder.snapshot(),
-          restartRequired: false,
-        },
-        stat,
-        chunkStartOffset: messageOffsets[chunkStart],
-      };
+    if (data.type === "custom" && typeof data.data?.reminder === "string") {
+      state.tokenBuilder.onInjected(length(data.data.reminder));
+      return;
     }
-    if (chunkStart >= messageOffsets.length && chunkStart > 0) {
-      return {
-        result: {
-          slots: [],
-          summary: { segments: [], alwaysIncomplete: [], hasAnchors: false },
-          recordsCapped: false,
-          messageCount: 0,
-          indexedBytes: stat.size,
-          pendingCalls: [],
-          knownCallIds: [],
-          duplicateCallIds: [],
-          summaryState: tokenBuilder.snapshot(),
-          restartRequired: false,
-        },
-        stat,
-        chunkStartOffset: stat.size,
-      };
+    if (typeof data.role === "string") {
+      if (state.requireBoundaryScan && typeof data.id === "string" && data.id) {
+        state.messageIndexById.set(data.id, state.msgIndex);
+      }
+      message = data;
     }
   }
 
-  if (msgIndex > MAX_HISTORY_ROWS) {
-    throw new HistoryTooLargeError(
-      `history chunk exceeds ${MAX_HISTORY_ROWS} rows (${msgIndex})`,
+  if (!message) return;
+  if (state.requireBoundaryScan) {
+    state.messageOffsets.push(offset);
+  }
+
+  const currentIdx = state.msgIndex++;
+  state.tokenBuilder.onMessage(currentIdx, message);
+
+  if (message.role === "assistant" && Array.isArray(message.content)) {
+    ingestOmpToolCallBlocks(state, message, currentIdx, offset, byteLength);
+  } else if (message.role === "toolResult") {
+    if (
+      state.appendSeed &&
+      typeof message.toolCallId === "string" &&
+      !state.calls.has(message.toolCallId) &&
+      state.knownCallIds.has(message.toolCallId)
+    ) {
+      state.restartRequired = true;
+    }
+    state.results.set(
+      message.toolCallId,
+      (state.results.get(message.toolCallId) ?? 0) + 1,
     );
   }
 
-  // Finalize manageable records from newest to oldest, matching loadTimeline().
-  let totalBytes = append?.acceptedBytes ?? 0;
-  let recordCount = append?.acceptedCount ?? 0;
-  let recordsCapped = append?.recordsCapped ?? false;
-  if (append && recordsCapped && toolCandidates.length > 0) {
-    restartRequired = true;
+  const extractedToolText =
+    message.role === "toolResult" ? toolResultText(message) : null;
+  const text =
+    message.role === "toolResult"
+      ? (extractedToolText ?? messageText(message))
+      : messageText(message);
+
+  if (message.role === "user" || message.role === "assistant") {
+    if (text.trim()) {
+      state.slots.push({
+        item_id: messageKey(currentIdx, message)!,
+        tool_call_id: "",
+        kind: message.role,
+        tool_name: message.role,
+        manageable: Number.isInteger(message.timestamp),
+        source: "display_only",
+        summary_line: summaryLine(text),
+        bytes_size: bytes(text),
+        line_offset: offset,
+        line_length: byteLength,
+        result_position: 0,
+      });
+    }
+    return;
+  }
+
+  if (message.role !== "toolResult") return;
+  emitOmpToolResultSlot(state, message, currentIdx, offset, byteLength, text, extractedToolText);
+}
+
+function resolveOmpChunkStartOffset(state: OmpScanState, fileSize: number): number | null {
+  if (!state.requireBoundaryScan) return null;
+  let chunkStart = 0;
+  for (const claimed of state.compactionClaims) {
+    if (!claimed) continue;
+    const idx = state.messageIndexById.get(claimed) ?? state.entryIndexById.get(claimed);
+    if (idx === undefined) continue;
+    chunkStart = idx;
+  }
+  if (chunkStart > 0 && chunkStart < state.messageOffsets.length) {
+    return state.messageOffsets[chunkStart];
+  }
+  if (chunkStart >= state.messageOffsets.length && chunkStart > 0) {
+    return fileSize;
+  }
+  return null;
+}
+
+function emptyOmpIndexResult(
+  summaryState: TokenSummaryState,
+  indexedBytes: number,
+): BuildOmpIndexResult {
+  return {
+    slots: [],
+    summary: { segments: [], alwaysIncomplete: [], hasAnchors: false },
+    recordsCapped: false,
+    messageCount: 0,
+    indexedBytes,
+    pendingCalls: [],
+    knownCallIds: [],
+    duplicateCallIds: [],
+    summaryState,
+    restartRequired: false,
+  };
+}
+
+function finalizeOmpManageableRecords(
+  state: OmpScanState,
+  scope: string,
+): { recordsCapped: boolean } {
+  let totalBytes = state.acceptedBytes;
+  let recordCount = state.acceptedCount;
+  let recordsCapped = state.recordsCapped;
+  if (state.appendSeed && recordsCapped && state.toolCandidates.length > 0) {
+    state.restartRequired = true;
   }
   const acceptedCallIds = new Set<string>();
-  for (let i = toolCandidates.length - 1; i >= 0; i--) {
-    const candidate = toolCandidates[i];
+  for (let i = state.toolCandidates.length - 1; i >= 0; i--) {
+    const candidate = state.toolCandidates[i];
     if (
-      duplicate.has(candidate.callId) ||
-      results.get(candidate.callId) !== 1
+      state.duplicate.has(candidate.callId) ||
+      state.results.get(candidate.callId) !== 1
     ) {
       continue;
     }
@@ -1210,7 +1253,7 @@ function buildOmpIndexFromByteOffset(
       totalBytes += candidate.textSize;
       recordCount += 1;
       acceptedCallIds.add(candidate.callId);
-      const slot = slots[candidate.slotIndex];
+      const slot = state.slots[candidate.slotIndex];
       slot.item_id = itemId(
         scope,
         candidate.callId,
@@ -1220,34 +1263,72 @@ function buildOmpIndexFromByteOffset(
       );
       slot.manageable = true;
       slot.source = "unrecorded";
-    } else if (append) {
-      restartRequired = true;
+    } else if (state.appendSeed) {
+      state.restartRequired = true;
     } else {
       recordsCapped = true;
     }
   }
+  return { recordsCapped };
+}
 
-  const summary = tokenBuilder.finalize();
-  const indexedBytes =
-    lastLineLength === 0
-      ? stat.size
-      : lastLineTerminated || lastLineParsed
-        ? stat.size
-        : lastLineOffset;
+function computeOmpIndexedBytes(fileSize: number, state: OmpScanState): number {
+  return state.lastLineLength === 0
+    ? fileSize
+    : state.lastLineTerminated || state.lastLineParsed
+      ? fileSize
+      : state.lastLineOffset;
+}
+
+function buildOmpIndexFromByteOffset(
+  filename: string,
+  scope: string,
+  startByte: number,
+  requireBoundaryScan: boolean,
+  append?: OmpIndexAppendSeed,
+): OmpIndexBuildPass {
+  const state = createOmpScanState(startByte, requireBoundaryScan, append);
+  const stat = forEachJsonlLine(
+    filename,
+    (line, offset, byteLength, terminated) =>
+      processOmpJsonlLine(state, line, offset, byteLength, terminated),
+    startByte,
+  );
+
+  const chunkStartOffset = resolveOmpChunkStartOffset(state, stat.size);
+  if (chunkStartOffset !== null) {
+    return {
+      result: emptyOmpIndexResult(state.tokenBuilder.snapshot(), stat.size),
+      stat,
+      chunkStartOffset,
+    };
+  }
+
+  if (state.msgIndex > MAX_HISTORY_ROWS) {
+    throw new HistoryTooLargeError(
+      `history chunk exceeds ${MAX_HISTORY_ROWS} rows (${state.msgIndex})`,
+    );
+  }
+
+  // Finalize manageable records from newest to oldest, matching loadTimeline().
+  const finalized = finalizeOmpManageableRecords(state, scope);
+
+  const summary = state.tokenBuilder.finalize();
+  const indexedBytes = computeOmpIndexedBytes(stat.size, state);
   return {
     result: {
-      slots,
+      slots: state.slots,
       summary,
-      recordsCapped,
-      messageCount: msgIndex,
+      recordsCapped: finalized.recordsCapped,
+      messageCount: state.msgIndex,
       indexedBytes,
-      pendingCalls: [...calls.entries()]
-        .filter(([id]) => (results.get(id) ?? 0) === 0)
+      pendingCalls: [...state.calls.entries()]
+        .filter(([id]) => (state.results.get(id) ?? 0) === 0)
         .map(([id, entry]) => ({ id, ...entry })),
-      knownCallIds: [...knownCallIds],
-      duplicateCallIds: [...duplicate],
-      summaryState: tokenBuilder.snapshot(),
-      restartRequired,
+      knownCallIds: [...state.knownCallIds],
+      duplicateCallIds: [...state.duplicate],
+      summaryState: state.tokenBuilder.snapshot(),
+      restartRequired: state.restartRequired,
     },
     stat,
     chunkStartOffset: 0,

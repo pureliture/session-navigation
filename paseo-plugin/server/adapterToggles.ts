@@ -172,10 +172,9 @@ function resolveNavEntryKey(entriesMap: YAMLMap): HermesNavEntryKey {
   return "manage-context";
 }
 
-function parseValidatedHermesDocument(yamlText: string): {
+function parseHermesYamlDocument(yamlText: string): {
   doc: Document<Node, boolean>;
   eol: "\r\n" | "\n";
-  navKey: HermesNavEntryKey;
 } {
   const eol: "\r\n" | "\n" = yamlText.includes("\r\n") ? "\r\n" : "\n";
   const normalized = eol === "\r\n" ? yamlText.replace(/\r\n/g, "\n") : yamlText;
@@ -216,60 +215,21 @@ function parseValidatedHermesDocument(yamlText: string): {
   if (doc.contents !== null && !isMap(doc.contents)) {
     throw new Error("hermes_invalid_config_yaml");
   }
+  return { doc, eol };
+}
 
-  // B4: key validation is scoped to the manage-context target path
-  // (root/plugins/entries/<navKey>/settings). Unrelated sections may
-  // legitimately use non-string YAML keys (e.g. `ports: {8080: http}`) and
-  // must not be rejected as hermes_invalid_config_yaml; the blanket
-  // whole-document visit() that did this is intentionally gone.
-  const targetMaps: YAMLMap[] = [];
-  if (doc.contents && isMap(doc.contents)) targetMaps.push(doc.contents);
-
-  let navKey: HermesNavEntryKey = "manage-context";
-  if (doc.contents && isMap(doc.contents)) {
-    const pluginsPair = getMapPair(doc.contents, "plugins");
-    if (pluginsPair !== undefined) {
-      assertSafeTargetNode(pluginsPair.key);
-      assertSafeTargetNode(pluginsPair.value);
-      if (!isMap(pluginsPair.value)) {
-        throw new Error("hermes_invalid_config_yaml");
-      }
-      targetMaps.push(pluginsPair.value);
-      const entriesPair = getMapPair(pluginsPair.value, "entries");
-      if (entriesPair !== undefined) {
-        assertSafeTargetNode(entriesPair.key);
-        assertSafeTargetNode(entriesPair.value);
-        if (!isMap(entriesPair.value)) {
-          throw new Error("hermes_invalid_config_yaml");
-        }
-        targetMaps.push(entriesPair.value);
-        navKey = resolveNavEntryKey(entriesPair.value);
-        const navPair = getMapPair(entriesPair.value, navKey);
-        if (navPair !== undefined) {
-          assertSafeTargetNode(navPair.key);
-          assertSafeTargetNode(navPair.value);
-          if (!isMap(navPair.value)) {
-            throw new Error("hermes_invalid_config_yaml");
-          }
-          targetMaps.push(navPair.value);
-          const settingsPair = getMapPair(navPair.value, "settings");
-          if (settingsPair !== undefined) {
-            assertSafeTargetNode(settingsPair.key);
-            assertSafeTargetNode(settingsPair.value);
-            if (!isMap(settingsPair.value)) {
-              throw new Error("hermes_invalid_config_yaml");
-            }
-            targetMaps.push(settingsPair.value);
-            const enabledPair = getMapPair(settingsPair.value, "enabled");
-            if (enabledPair !== undefined) {
-              assertSafeTargetNode(enabledPair.key);
-              parseBoolScalarNode(enabledPair.value);
-            }
-          }
-        }
-      }
-    }
+function readOptionalChildMap(parent: YAMLMap, key: string): YAMLMap | undefined {
+  const pair = getMapPair(parent, key);
+  if (pair === undefined) return undefined;
+  assertSafeTargetNode(pair.key);
+  assertSafeTargetNode(pair.value);
+  if (!isMap(pair.value)) {
+    throw new Error("hermes_invalid_config_yaml");
   }
+  return pair.value;
+}
+
+function assertHermesTargetMapKeys(targetMaps: readonly YAMLMap[]): void {
   for (const map of targetMaps) {
     const seenKeys = new Set<string>();
     for (const pair of map.items) {
@@ -287,7 +247,60 @@ function parseValidatedHermesDocument(yamlText: string): {
       seenKeys.add(pair.key.value);
     }
   }
+}
 
+// B4: key validation is scoped to the manage-context target path
+// (root/plugins/entries/<navKey>/settings). Unrelated sections may
+// legitimately use non-string YAML keys (e.g. `ports: {8080: http}`) and
+// must not be rejected as hermes_invalid_config_yaml; the blanket
+// whole-document visit() that did this is intentionally gone.
+function validateHermesTargetPath(doc: Document<Node, boolean>): HermesNavEntryKey {
+  const targetMaps: YAMLMap[] = [];
+  const root = doc.contents;
+  if (!root || !isMap(root)) {
+    assertHermesTargetMapKeys(targetMaps);
+    return "manage-context";
+  }
+  targetMaps.push(root);
+  const pluginsMap = readOptionalChildMap(root, "plugins");
+  if (!pluginsMap) {
+    assertHermesTargetMapKeys(targetMaps);
+    return "manage-context";
+  }
+  targetMaps.push(pluginsMap);
+  const entriesMap = readOptionalChildMap(pluginsMap, "entries");
+  if (!entriesMap) {
+    assertHermesTargetMapKeys(targetMaps);
+    return "manage-context";
+  }
+  targetMaps.push(entriesMap);
+  const navKey = resolveNavEntryKey(entriesMap);
+  const navMap = readOptionalChildMap(entriesMap, navKey);
+  if (!navMap) {
+    assertHermesTargetMapKeys(targetMaps);
+    return navKey;
+  }
+  targetMaps.push(navMap);
+  const settingsMap = readOptionalChildMap(navMap, "settings");
+  if (settingsMap) {
+    targetMaps.push(settingsMap);
+    const enabledPair = getMapPair(settingsMap, "enabled");
+    if (enabledPair !== undefined) {
+      assertSafeTargetNode(enabledPair.key);
+      parseBoolScalarNode(enabledPair.value);
+    }
+  }
+  assertHermesTargetMapKeys(targetMaps);
+  return navKey;
+}
+
+function parseValidatedHermesDocument(yamlText: string): {
+  doc: Document<Node, boolean>;
+  eol: "\r\n" | "\n";
+  navKey: HermesNavEntryKey;
+} {
+  const { doc, eol } = parseHermesYamlDocument(yamlText);
+  const navKey = validateHermesTargetPath(doc);
   return { doc, eol, navKey };
 }
 
@@ -1000,63 +1013,174 @@ export function acquireHermesToggleLock(
   }
 }
 
-export function inspectHermesToggle(
-  home: string,
-  fallbackEnabled?: boolean,
-  runtime?: HermesRuntimeInspectionContext,
+function collectHermesUnverifiedScopes(
+  runtime: HermesRuntimeInspectionContext,
+  install: HermesPluginInstallCheck,
+  profiles: readonly HermesProfileToggleState[],
+): { unverifiedScopes: string[]; unverifiedScopeCount: number } {
+  const now = runtime.now ?? Date.now() / 1000;
+  const isRegVerified = (reg: HermesRuntimeSessionInfo): boolean =>
+    Boolean(
+      install.protectionSupportedOnDisk &&
+        install.bundleFingerprint &&
+        reg.adapter_protocol === 1 &&
+        reg.capabilities?.protection_only === true &&
+        reg.capabilities?.bundle_fingerprint === install.bundleFingerprint,
+    );
+
+  const regByScope = new Map<string, HermesRuntimeSessionInfo>();
+  const verifiedByProfile = new Map<string, HermesRuntimeSessionInfo[]>();
+  let verifiedSessionCount = 0;
+
+  for (const reg of runtime.registeredSessions ?? []) {
+    regByScope.set(reg.scope_key, reg);
+    if (isRegVerified(reg)) {
+      verifiedSessionCount++;
+      const profile = reg.scope_key.split(":")[1] || "default";
+      const list = verifiedByProfile.get(profile) ?? [];
+      list.push(reg);
+      verifiedByProfile.set(profile, list);
+    }
+  }
+
+  const isScopeVerified = (scopeKey: string): boolean =>
+    hermesScopeAliases(scopeKey).some((alias) => {
+      const reg = regByScope.get(alias);
+      return reg ? isRegVerified(reg) : false;
+    });
+
+  const unverified = new Set<string>();
+  for (const hiddenScope of runtime.hiddenScopes ?? []) {
+    if (!isScopeVerified(hiddenScope)) {
+      unverified.add(hiddenScope);
+    }
+  }
+  for (const boundScope of runtime.boundScopes ?? []) {
+    if (!isScopeVerified(boundScope)) {
+      unverified.add(boundScope);
+    }
+  }
+  for (const reg of runtime.registeredSessions ?? []) {
+    if (isRegVerified(reg)) continue;
+    const profile = reg.scope_key.split(":")[1] || "default";
+    const profileVerified = verifiedByProfile.get(profile) ?? [];
+    const recentlyActive = now - reg.last_seen < 300;
+    const superseded = profileVerified.some((v) => v.last_seen >= reg.last_seen);
+    if (recentlyActive || !superseded) {
+      unverified.add(reg.scope_key);
+    }
+  }
+  for (const prof of profiles) {
+    if (prof.enabled && (verifiedByProfile.get(prof.profile)?.length ?? 0) === 0) {
+      unverified.add(`profile:${prof.profile}`);
+    }
+  }
+  if (verifiedSessionCount === 0) {
+    unverified.add("hermes:runtime:unverified");
+  }
+
+  const allUnverified = [...unverified];
+  return {
+    unverifiedScopeCount: allUnverified.length,
+    unverifiedScopes: allUnverified.slice(0, MAX_UNVERIFIED_SCOPES),
+  };
+}
+
+function hermesToggleWarning(
+  install: HermesPluginInstallCheck,
+  controlEnabled: boolean | undefined,
+  mixed: boolean,
+  journalStatus: ToggleJournal["status"] | undefined,
+): { warning: string; remediation?: string } {
+  if (journalStatus !== undefined) {
+    return {
+      warning: `Unresolved toggle journal (${journalStatus}); use 'Enable all profiles' to reconcile (if blocked by a stale lock after a crash, remove ~/.hermes/.session-navigation-toggle.lock first).`,
+      remediation: "Use 'Enable all profiles' to align all Hermes profile configs and SQLite state.",
+    };
+  }
+  if (!install.pluginInstalled) {
+    return {
+      warning:
+        "Hermes plugin is not installed; install it and restart Hermes and its gateway. DB failures may send original content.",
+    };
+  }
+  if (!install.protectionSupportedOnDisk) {
+    return {
+      warning:
+        install.reason === "hermes_plugin_version_mismatch"
+          ? "Installed Hermes plugin copies differ across directories; update and restart Hermes and its gateway. DB failures may send original content."
+          : "Installed plugin is outdated (keeps config.yaml enabled); update and restart Hermes and its gateway. DB failures may send original content.",
+    };
+  }
+  if (controlEnabled === false) {
+    return {
+      warning:
+        "Pause requested (keeps config.yaml enabled). Older Hermes sessions may keep running; restart Hermes and its gateway after updating. DB failures may send original content.",
+    };
+  }
+  if (mixed) {
+    return {
+      warning:
+        "Hermes profile configs and SQLite state are out of sync. Older Hermes sessions may keep running; restart Hermes and its gateway after updating.",
+      remediation: "Use 'Enable all profiles' to align all Hermes profile configs and SQLite state.",
+    };
+  }
+  return {
+    warning:
+      "Older Hermes sessions may keep running; restart Hermes and its gateway after updating. DB failures may send original content.",
+  };
+}
+
+function hermesToggleNotInstalledStatus(discovery: DiscoveryResult): HermesToggleStatus {
+  return {
+    installed: false,
+    enabled: false,
+    profileCount: 0,
+    pluginInstalled: false,
+    protectionSupportedOnDisk: false,
+    protectionVerified: false,
+    canDisable: false,
+    statusText: discovery.error ? undefined : "Not installed",
+    ...(discovery.error ? { error: discovery.error } : {}),
+  };
+}
+
+function hermesToggleUnknownStatus(
+  discovery: DiscoveryResult,
+  install: HermesPluginInstallCheck | undefined,
+  statusText: string,
+  error: string,
 ): HermesToggleStatus {
-  const discovery = discoverHermesConfigs(home);
-  if (!discovery.installed) {
-    return {
-      installed: false,
-      enabled: false,
-      profileCount: 0,
-      pluginInstalled: false,
-      protectionSupportedOnDisk: false,
-      protectionVerified: false,
-      canDisable: false,
-      statusText: discovery.error ? undefined : "Not installed",
-      ...(discovery.error ? { error: discovery.error } : {}),
-    };
-  }
-  if (discovery.error) {
-    return {
-      installed: true,
-      enabled: false,
-      stateUnknown: true,
-      profileCount: discovery.configs.length,
-      pluginInstalled: false,
-      protectionSupportedOnDisk: false,
-      protectionVerified: false,
-      canDisable: false,
-      statusText: `State unknown (${discovery.error}).`,
-      error: discovery.error,
-    };
-  }
+  return {
+    installed: true,
+    enabled: false,
+    stateUnknown: true,
+    profileCount: discovery.configs.length,
+    pluginInstalled: install?.pluginInstalled ?? false,
+    protectionSupportedOnDisk: false,
+    protectionVerified: false,
+    canDisable: false,
+    statusText,
+    error,
+  };
+}
 
-  const install = inspectHermesPluginInstall(home);
-  if (install.error) {
-    return {
-      installed: true,
-      enabled: false,
-      stateUnknown: true,
-      profileCount: discovery.configs.length,
-      pluginInstalled: install.pluginInstalled,
-      protectionSupportedOnDisk: false,
-      protectionVerified: false,
-      canDisable: false,
-      statusText: `State unknown (${install.error}).`,
-      error: install.error,
-    };
-  }
+type HermesJournalReadResult =
+  | { ok: true; journal: ToggleJournal | null }
+  | { ok: false; status: HermesToggleStatus };
 
-  let pendingJournal: ToggleJournal | null = null;
-  if (discovery.realRoot) {
-    try {
-      assertNonSymlinkIfExists(join(discovery.realRoot, TOGGLE_LOCK_NAME), discovery.realRoot);
-      pendingJournal = readToggleJournal(discovery.realRoot);
-    } catch (err) {
-      return {
+function readHermesPendingJournal(
+  discovery: DiscoveryResult,
+  install: HermesPluginInstallCheck,
+): HermesJournalReadResult {
+  if (!discovery.realRoot) return { ok: true, journal: null };
+  try {
+    assertNonSymlinkIfExists(join(discovery.realRoot, TOGGLE_LOCK_NAME), discovery.realRoot);
+    return { ok: true, journal: readToggleJournal(discovery.realRoot) };
+  } catch (err) {
+    return {
+      ok: false,
+      status: {
         installed: true,
         enabled: false,
         stateUnknown: true,
@@ -1069,10 +1193,19 @@ export function inspectHermesToggle(
         mixed: true,
         statusText: "Journal error (state unknown).",
         error: err instanceof Error ? err.message : "hermes_corrupt_toggle_journal",
-      };
-    }
+      },
+    };
   }
+}
 
+type HermesProfilesReadResult =
+  | { ok: true; profiles: HermesProfileToggleState[]; enabledCount: number }
+  | { ok: false; status: HermesToggleStatus };
+
+function readHermesToggleProfiles(
+  discovery: DiscoveryResult,
+  install: HermesPluginInstallCheck,
+): HermesProfilesReadResult {
   const profiles: HermesProfileToggleState[] = [];
   let enabledCount = 0;
   try {
@@ -1088,25 +1221,36 @@ export function inspectHermesToggle(
     }
   } catch (err) {
     return {
-      installed: true,
-      enabled: false,
-      stateUnknown: true,
-      profileCount: discovery.configs.length,
-      pluginInstalled: install.pluginInstalled,
-      protectionSupportedOnDisk: install.protectionSupportedOnDisk,
-      protectionVerified: false,
-      canDisable: false,
-      rolledBack: false,
-      partialUpdate: false,
-      statusText: "Config YAML error (state unknown).",
-      warning:
-        "One or more Hermes config.yaml files contain invalid or unsupported YAML; state cannot be determined.",
-      error: err instanceof Error ? err.message : "hermes_read_failed",
+      ok: false,
+      status: {
+        installed: true,
+        enabled: false,
+        stateUnknown: true,
+        profileCount: discovery.configs.length,
+        pluginInstalled: install.pluginInstalled,
+        protectionSupportedOnDisk: install.protectionSupportedOnDisk,
+        protectionVerified: false,
+        canDisable: false,
+        rolledBack: false,
+        partialUpdate: false,
+        statusText: "Config YAML error (state unknown).",
+        warning:
+          "One or more Hermes config.yaml files contain invalid or unsupported YAML; state cannot be determined.",
+        error: err instanceof Error ? err.message : "hermes_read_failed",
+      },
     };
   }
+  return { ok: true, profiles, enabledCount };
+}
 
+function summarizeHermesToggleState(
+  profiles: readonly HermesProfileToggleState[],
+  enabledCount: number,
+  controlEnabled: boolean | undefined,
+  fallbackEnabled: boolean | undefined,
+  hasPendingJournal: boolean,
+): { enabled: boolean; mixed: boolean; baseSummary: string } {
   const profileCount = profiles.length;
-  const controlEnabled = runtime?.control !== undefined ? runtime.control?.enabled : undefined;
   const enabled =
     controlEnabled === false
       ? false
@@ -1116,7 +1260,6 @@ export function inspectHermesToggle(
           : true
         : (fallbackEnabled ?? (profileCount > 0 ? enabledCount > 0 : false));
 
-  const hasPendingJournal = pendingJournal !== null;
   const diskProfilesMixed = enabledCount > 0 && enabledCount < profileCount;
   const enabledControlMismatch =
     controlEnabled === true && profileCount > 0 && enabledCount < profileCount;
@@ -1133,138 +1276,157 @@ export function inspectHermesToggle(
           ? `${enabledCount}/${profileCount} profiles enabled (mixed).`
           : `${profileCount} ${profileCount === 1 ? "profile" : "profiles"} (${enabled ? "enabled" : "config disabled"}).`;
 
-  // Durable SQLite adapter_sessions holds one row per scope_key and cannot enumerate
-  // live/stale/duplicate OS processes or frozen PluginContext.get_config workers.
-  const protectionVerified = false;
-  // Pausing via Paseo Settings only updates shared SQLite adapter_control while keeping
-  // config.yaml intact, so older Hermes processes continue protecting hidden items.
-  const canDisable = true;
+  return { enabled, mixed, baseSummary };
+}
 
-  let unverifiedScopes: string[] = [];
-  let unverifiedScopeCount = 0;
-  if (runtime) {
-    const now = runtime.now ?? Date.now() / 1000;
-    const isRegVerified = (reg: HermesRuntimeSessionInfo): boolean =>
-      Boolean(
-        install.protectionSupportedOnDisk &&
-          install.bundleFingerprint &&
-          reg.adapter_protocol === 1 &&
-          reg.capabilities?.protection_only === true &&
-          reg.capabilities?.bundle_fingerprint === install.bundleFingerprint,
-      );
+function hermesJournalFileLists(journal: ToggleJournal | null): {
+  updatedFiles?: string[];
+  rollbackFailedFiles?: string[];
+} {
+  if (!journal) return {};
+  return {
+    updatedFiles: journal.entries
+      .filter((e) => e.committed && !e.rollbackFailed)
+      .map((e) => e.configPath),
+    rollbackFailedFiles: journal.entries
+      .filter((e) => e.rollbackFailed)
+      .map((e) => e.configPath),
+  };
+}
 
-    const regByScope = new Map<string, HermesRuntimeSessionInfo>();
-    const verifiedByProfile = new Map<string, HermesRuntimeSessionInfo[]>();
-    let verifiedSessionCount = 0;
-
-    for (const reg of runtime.registeredSessions ?? []) {
-      regByScope.set(reg.scope_key, reg);
-      if (isRegVerified(reg)) {
-        verifiedSessionCount++;
-        const profile = reg.scope_key.split(":")[1] || "default";
-        const list = verifiedByProfile.get(profile) ?? [];
-        list.push(reg);
-        verifiedByProfile.set(profile, list);
-      }
-    }
-
-    const isScopeVerified = (scopeKey: string): boolean =>
-      hermesScopeAliases(scopeKey).some((alias) => {
-        const reg = regByScope.get(alias);
-        return reg ? isRegVerified(reg) : false;
-      });
-
-    const unverified = new Set<string>();
-    for (const hiddenScope of runtime.hiddenScopes ?? []) {
-      if (!isScopeVerified(hiddenScope)) {
-        unverified.add(hiddenScope);
-      }
-    }
-    for (const boundScope of runtime.boundScopes ?? []) {
-      if (!isScopeVerified(boundScope)) {
-        unverified.add(boundScope);
-      }
-    }
-    for (const reg of runtime.registeredSessions ?? []) {
-      if (isRegVerified(reg)) continue;
-      const profile = reg.scope_key.split(":")[1] || "default";
-      const profileVerified = verifiedByProfile.get(profile) ?? [];
-      const recentlyActive = now - reg.last_seen < 300;
-      const superseded = profileVerified.some((v) => v.last_seen >= reg.last_seen);
-      if (recentlyActive || !superseded) {
-        unverified.add(reg.scope_key);
-      }
-    }
-    for (const prof of profiles) {
-      if (prof.enabled && (verifiedByProfile.get(prof.profile)?.length ?? 0) === 0) {
-        unverified.add(`profile:${prof.profile}`);
-      }
-    }
-    if (verifiedSessionCount === 0) {
-      unverified.add("hermes:runtime:unverified");
-    }
-
-    const allUnverified = [...unverified];
-    unverifiedScopeCount = allUnverified.length;
-    unverifiedScopes = allUnverified.slice(0, MAX_UNVERIFIED_SCOPES);
-  }
-
-  const journalUpdatedFiles = pendingJournal
-    ? pendingJournal.entries.filter((e) => e.committed && !e.rollbackFailed).map((e) => e.configPath)
-    : undefined;
-  const journalRollbackFailedFiles = pendingJournal
-    ? pendingJournal.entries.filter((e) => e.rollbackFailed).map((e) => e.configPath)
-    : undefined;
-
-  let warning: string | undefined;
-  let remediation: string | undefined;
-
-  if (pendingJournal) {
-    warning = `Unresolved toggle journal (${pendingJournal.status}); use 'Enable all profiles' to reconcile (if blocked by a stale lock after a crash, remove ~/.hermes/.session-navigation-toggle.lock first).`;
-    remediation = "Use 'Enable all profiles' to align all Hermes profile configs and SQLite state.";
-  } else if (!install.pluginInstalled) {
-    warning =
-      "Hermes plugin is not installed; install it and restart Hermes and its gateway. DB failures may send original content.";
-  } else if (!install.protectionSupportedOnDisk) {
-    warning =
-      install.reason === "hermes_plugin_version_mismatch"
-        ? "Installed Hermes plugin copies differ across directories; update and restart Hermes and its gateway. DB failures may send original content."
-        : "Installed plugin is outdated (keeps config.yaml enabled); update and restart Hermes and its gateway. DB failures may send original content.";
-  } else if (controlEnabled === false) {
-    warning =
-      "Pause requested (keeps config.yaml enabled). Older Hermes sessions may keep running; restart Hermes and its gateway after updating. DB failures may send original content.";
-  } else if (mixed) {
-    warning =
-      "Hermes profile configs and SQLite state are out of sync. Older Hermes sessions may keep running; restart Hermes and its gateway after updating.";
-    remediation = "Use 'Enable all profiles' to align all Hermes profile configs and SQLite state.";
-  } else {
-    warning =
-      "Older Hermes sessions may keep running; restart Hermes and its gateway after updating. DB failures may send original content.";
-  }
-
-  const statusText = baseSummary;
-
+function buildHermesToggleStatus(args: {
+  profiles: HermesProfileToggleState[];
+  enabledCount: number;
+  enabled: boolean;
+  mixed: boolean;
+  hasPendingJournal: boolean;
+  install: HermesPluginInstallCheck;
+  unverified: { unverifiedScopes: string[]; unverifiedScopeCount: number };
+  journalFiles: { updatedFiles?: string[]; rollbackFailedFiles?: string[] };
+  statusText: string;
+  warning: string;
+  remediation?: string;
+}): HermesToggleStatus {
+  const {
+    profiles,
+    enabledCount,
+    enabled,
+    mixed,
+    hasPendingJournal,
+    install,
+    unverified,
+    journalFiles,
+    statusText,
+    warning,
+    remediation,
+  } = args;
   return {
     installed: true,
     enabled,
-    profileCount,
+    profileCount: profiles.length,
     enabledProfileCount: enabledCount,
     ...(mixed ? { mixed: true } : {}),
-    canDisable,
-    protectionVerified,
+    // Pausing via Paseo Settings only updates shared SQLite adapter_control while keeping
+    // config.yaml intact, so older Hermes processes continue protecting hidden items.
+    canDisable: true,
+    // Durable SQLite adapter_sessions holds one row per scope_key and cannot enumerate
+    // live/stale/duplicate OS processes or frozen PluginContext.get_config workers.
+    protectionVerified: false,
     pluginInstalled: install.pluginInstalled,
     protectionSupportedOnDisk: install.protectionSupportedOnDisk,
-    ...(unverifiedScopeCount > 0 ? { unverifiedScopes, unverifiedScopeCount } : {}),
+    ...(unverified.unverifiedScopeCount > 0
+      ? {
+          unverifiedScopes: unverified.unverifiedScopes,
+          unverifiedScopeCount: unverified.unverifiedScopeCount,
+        }
+      : {}),
     profiles,
     ...(hasPendingJournal ? { partialUpdate: true } : {}),
-    ...(journalUpdatedFiles && journalUpdatedFiles.length > 0 ? { updatedFiles: journalUpdatedFiles } : {}),
-    ...(journalRollbackFailedFiles && journalRollbackFailedFiles.length > 0
-      ? { rollbackFailedFiles: journalRollbackFailedFiles }
+    ...(journalFiles.updatedFiles && journalFiles.updatedFiles.length > 0
+      ? { updatedFiles: journalFiles.updatedFiles }
+      : {}),
+    ...(journalFiles.rollbackFailedFiles && journalFiles.rollbackFailedFiles.length > 0
+      ? { rollbackFailedFiles: journalFiles.rollbackFailedFiles }
       : {}),
     statusText,
     ...(warning ? { warning } : {}),
     ...(remediation ? { remediation } : {}),
   };
+}
+
+export function inspectHermesToggle(
+  home: string,
+  fallbackEnabled?: boolean,
+  runtime?: HermesRuntimeInspectionContext,
+): HermesToggleStatus {
+  const discovery = discoverHermesConfigs(home);
+  if (!discovery.installed) {
+    return hermesToggleNotInstalledStatus(discovery);
+  }
+  if (discovery.error) {
+    return hermesToggleUnknownStatus(
+      discovery,
+      undefined,
+      `State unknown (${discovery.error}).`,
+      discovery.error,
+    );
+  }
+
+  const install = inspectHermesPluginInstall(home);
+  if (install.error) {
+    return hermesToggleUnknownStatus(
+      discovery,
+      install,
+      `State unknown (${install.error}).`,
+      install.error,
+    );
+  }
+
+  const journalResult = readHermesPendingJournal(discovery, install);
+  if (!journalResult.ok) return journalResult.status;
+  const pendingJournal = journalResult.journal;
+  const hasPendingJournal = pendingJournal !== null;
+
+  const profilesResult = readHermesToggleProfiles(discovery, install);
+  if (!profilesResult.ok) return profilesResult.status;
+  const { profiles, enabledCount } = profilesResult;
+
+  const controlEnabled =
+    runtime?.control !== undefined ? runtime.control?.enabled : undefined;
+  const { enabled, mixed, baseSummary } = summarizeHermesToggleState(
+    profiles,
+    enabledCount,
+    controlEnabled,
+    fallbackEnabled,
+    hasPendingJournal,
+  );
+
+  const unverified: { unverifiedScopes: string[]; unverifiedScopeCount: number } = runtime
+    ? collectHermesUnverifiedScopes(runtime, install, profiles)
+    : { unverifiedScopes: [], unverifiedScopeCount: 0 };
+
+  const journalFiles = hermesJournalFileLists(pendingJournal);
+
+  const { warning, remediation } = hermesToggleWarning(
+    install,
+    controlEnabled,
+    mixed,
+    pendingJournal?.status,
+  );
+
+  return buildHermesToggleStatus({
+    profiles,
+    enabledCount,
+    enabled,
+    mixed,
+    hasPendingJournal,
+    install,
+    unverified,
+    journalFiles,
+    statusText: baseSummary,
+    warning,
+    remediation,
+  });
 }
 
 interface PreparedTarget extends HermesConfigTarget {

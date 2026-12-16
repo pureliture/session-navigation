@@ -1193,20 +1193,1272 @@ function parseCallArguments(rawArgs: unknown): unknown {
   return rawArgs;
 }
 
+type HermesMessageRow = {
+  id: number;
+  role: string;
+  content: string | null;
+  tool_call_id: string | null;
+  tool_calls: string | null;
+  tool_name: string | null;
+  codex_message_items: string | null;
+  api_content: string | null;
+  compacted: number | null;
+};
+
+type HermesIndexedCallEntry = {
+  name: string;
+  rowOrdinal: number;
+  assistantRowId: number;
+  filteredDigest?: string;
+  optionsOmitted?: boolean;
+  manageableCall: boolean;
+};
+
+type HermesToolCandidate = {
+  slotIndex: number;
+  callId: string;
+  toolName: string;
+  rowId: number;
+  rowOrdinal: number;
+  resultPos: number;
+  byteSize: number;
+  contentSha: string;
+  found?: HermesIndexedCallEntry;
+};
+
+type HermesIndexSeed = {
+  slots: HermesIndexSlot[];
+  pendingCalls: readonly HermesPendingCall[];
+  duplicate: Set<string>;
+  knownCallIds: Set<string>;
+  canonicalSummaryKey: string | null;
+  canonicalSummarySlotIdx: number;
+  msgPos: number;
+  rowOrdinal: number;
+  maxRowId: number;
+  scanEndId: number;
+  prefixStats: HermesPrefixStats;
+  acceptedBytes: number;
+  acceptedCount: number;
+  recordsCapped: boolean;
+  builtAt: number;
+};
+
+type HermesScanState = {
+  calls: Map<string, HermesIndexedCallEntry>;
+  duplicate: Set<string>;
+  knownCallIds: Set<string>;
+  resultCounts: Map<string, number>;
+  slots: HermesIndexSlot[];
+  toolCandidates: HermesToolCandidate[];
+  canonicalSummaryKey: string | null;
+  canonicalSummarySlotIdx: number;
+  msgPos: number;
+  rowOrdinal: number;
+};
+
+function parseHermesIndexScope(
+  scope: string,
+): { profile: string; sessionId: string; branch: string } | null {
+  const parts = scope.split(":");
+  if (parts[0] !== "hermes") return null;
+  const sessionId = parts[2] ?? "";
+  if (!sessionId) return null;
+  return {
+    profile: !parts[1] ? "default" : parts[1],
+    sessionId,
+    branch: parts[3] ?? "unknown",
+  };
+}
+
+type HermesSessionMatch = {
+  sessionRow: { id?: string; model_config?: string | null } | undefined;
+  targetSessionId: string;
+  effectiveScope: string;
+};
+
+function resolveHermesCandidateSession(
+  db: DatabaseSync,
+  sessionId: string,
+  rotationSchema: HermesRotationSchema,
+  dbProfile: string,
+  profile: string,
+  profileMismatch: boolean,
+  branch: string,
+  scope: string,
+): HermesSessionMatch | null {
+  let sessionRow: { id?: string; model_config?: string | null } | undefined;
+  try {
+    sessionRow = db
+      .prepare("SELECT id, model_config FROM sessions WHERE id = ?")
+      .get(sessionId) as { id?: string; model_config?: string | null } | undefined;
+  } catch {
+    // Ignore missing sessions table.
+  }
+  let hasSession = Boolean(sessionRow?.id);
+  if (!hasSession && rotationSchema.hasParentSessionId) {
+    try {
+      hasSession = Boolean(
+        db.prepare("SELECT 1 FROM sessions WHERE parent_session_id = ? LIMIT 1").get(sessionId),
+      );
+    } catch {
+      // Ignore query error.
+    }
+  }
+  if (!hasSession) {
+    try {
+      hasSession = Boolean(
+        db.prepare("SELECT 1 FROM messages WHERE session_id = ? AND active = 1 LIMIT 1").get(sessionId),
+      );
+    } catch {
+      // Ignore unreadable messages table.
+    }
+  }
+  if (!hasSession) return null;
+
+  const targetSessionId = resolveRotationTargetSessionId(db, sessionId, rotationSchema);
+  if (targetSessionId !== sessionId) {
+    try {
+      const targetRow = db
+        .prepare("SELECT id, model_config FROM sessions WHERE id = ?")
+        .get(targetSessionId) as { id?: string; model_config?: string | null } | undefined;
+      if (targetRow && typeof targetRow.id === "string") {
+        sessionRow = targetRow;
+      }
+    } catch {
+      // Keep initial sessionRow fallback.
+    }
+  }
+
+  const effectiveScope = profileMismatch
+    ? `hermes:${dbProfile}:${targetSessionId}:${targetSessionId === sessionId ? branch : "unknown"}`
+    : targetSessionId === sessionId
+      ? scope
+      : `hermes:${profile}:${targetSessionId}:unknown`;
+  return { sessionRow, targetSessionId, effectiveScope };
+}
+
+function readHermesSessionUsage(sessionRow: { model_config?: string | null } | undefined): {
+  apiMode: string;
+  usedTokens?: number;
+} {
+  let apiMode = "chat_completions";
+  let usedTokens: number | undefined;
+  if (typeof sessionRow?.model_config === "string" && sessionRow.model_config) {
+    try {
+      const cfg = JSON.parse(sessionRow.model_config) as {
+        gateway_runtime?: { api_mode?: unknown };
+        _usage_anchor?: { prompt_tokens?: unknown; completion_tokens?: unknown };
+      };
+      if (typeof cfg?.gateway_runtime?.api_mode === "string") {
+        apiMode = cfg.gateway_runtime.api_mode;
+      }
+      const anchor = cfg?._usage_anchor;
+      if (anchor && typeof anchor.prompt_tokens === "number" && anchor.prompt_tokens > 0) {
+        usedTokens = Math.trunc(anchor.prompt_tokens + (Number(anchor.completion_tokens) || 0));
+      }
+    } catch {
+      // Ignore malformed model_config JSON.
+    }
+  }
+  return { apiMode, usedTokens };
+}
+
+function assertHermesActiveRowsWithinLimit(db: DatabaseSync, targetSessionId: string): void {
+  // P1-4: pre-count guard runs before scanning or allocating chunk rows.
+  const activeCount = db
+    .prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id = ? AND active = 1")
+    .get(targetSessionId) as { n?: number } | undefined;
+  if ((activeCount?.n ?? 0) > MAX_HISTORY_ROWS) {
+    throw new HistoryTooLargeError(
+      `hermes session chunk exceeds ${MAX_HISTORY_ROWS} active rows (${activeCount?.n})`,
+    );
+  }
+}
+
+function readHermesLastSummaryId(
+  db: DatabaseSync,
+  targetSessionId: string,
+  hasCompressedSummary: boolean,
+): number | null {
+  if (!hasCompressedSummary) return null;
+  const sumRow = db
+    .prepare(
+      "SELECT MAX(id) AS last_summary_id FROM messages WHERE session_id = ? AND active = 1 AND _compressed_summary = 1",
+    )
+    .get(targetSessionId) as { last_summary_id?: number | null } | undefined;
+  return typeof sumRow?.last_summary_id === "number" && Number.isFinite(sumRow.last_summary_id)
+    ? Number(sumRow.last_summary_id)
+    : null;
+}
+
+function countHermesPreSummarySlots(
+  db: DatabaseSync,
+  targetSessionId: string,
+  lastSummaryId: number,
+  isCodexMode: boolean,
+  initialMsgPos: number,
+): number {
+  let msgPos = initialMsgPos;
+  let preFirst = true;
+  let preCursorId = 0;
+  const preFirstStmt = db.prepare(
+    `SELECT id, role, codex_message_items,
+            CASE WHEN typeof(content) = 'text' AND length(content) > 0 THEN 1 ELSE 0 END AS has_content
+     FROM messages
+     WHERE session_id = ? AND active = 1 AND id < ?
+     ORDER BY id ASC
+     LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
+  );
+  const preNextStmt = db.prepare(
+    `SELECT id, role, codex_message_items,
+            CASE WHEN typeof(content) = 'text' AND length(content) > 0 THEN 1 ELSE 0 END AS has_content
+     FROM messages
+     WHERE session_id = ? AND active = 1 AND id < ? AND id > ?
+     ORDER BY id ASC
+     LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
+  );
+  while (true) {
+    const batch = (
+      preFirst
+        ? preFirstStmt.all(targetSessionId, lastSummaryId)
+        : preNextStmt.all(targetSessionId, lastSummaryId, preCursorId)
+    ) as Array<{
+      id: number;
+      role: string;
+      codex_message_items: string | null;
+      has_content: number;
+    }>;
+    preFirst = false;
+    if (batch.length === 0) break;
+    for (const row of batch) {
+      msgPos += countHermesMessageSlots(
+        {
+          role: row.role,
+          content: row.has_content ? "x" : null,
+          codex_message_items: row.codex_message_items,
+        },
+        isCodexMode,
+      );
+      preCursorId = Number(row.id);
+    }
+    if (batch.length < HERMES_KEYSET_BATCH_SIZE) break;
+  }
+  return msgPos;
+}
+
+function resolveHermesAppendSeed(args: {
+  db: DatabaseSync;
+  cached: HermesTimelineIndex | undefined;
+  dbPath: string;
+  targetSessionId: string;
+  effectiveScope: string;
+  apiMode: string;
+  usedTokens: number | undefined;
+  lastSummaryId: number | null;
+  profileMismatch: boolean;
+  candidates: readonly string[];
+  forceFull: boolean;
+}): HermesIndexSeed | undefined {
+  const cached = args.cached;
+  if (
+    args.forceFull ||
+    !cached ||
+    cached.dbPath !== args.dbPath ||
+    cached.targetSessionId !== args.targetSessionId ||
+    cached.effectiveScope !== args.effectiveScope ||
+    cached.apiMode !== args.apiMode ||
+    cached.usedTokens !== args.usedTokens ||
+    cached.lastSummaryId !== args.lastSummaryId ||
+    cached.profileMismatch !== args.profileMismatch ||
+    !Number.isFinite(cached.builtAt) ||
+    Date.now() - cached.builtAt >= HERMES_INDEX_TTL_MS ||
+    cached.candidatePaths.length !== args.candidates.length ||
+    !cached.candidatePaths.every((path, index) => resolve(path) === resolve(args.candidates[index]))
+  ) {
+    return undefined;
+  }
+  const sessionMaxId = readHermesSessionMaxId(args.db, args.targetSessionId);
+  if (sessionMaxId <= cached.maxRowId) return undefined;
+  const prefixStats = readHermesPrefixStats(args.db, args.targetSessionId, cached.maxRowId);
+  if (!sameHermesPrefixStats(prefixStats, cached.prefixStats)) return undefined;
+  const accepted = cached.slots.filter((slot) => slot.manageable);
+  return {
+    slots: cached.slots,
+    pendingCalls: cached.pendingCalls,
+    duplicate: new Set(cached.duplicateCallIds),
+    knownCallIds: new Set(cached.knownCallIds),
+    canonicalSummaryKey: cached.canonicalSummaryKey,
+    canonicalSummarySlotIdx: cached.canonicalSummarySlotIdx,
+    msgPos: cached.msgPos,
+    rowOrdinal: cached.rowOrdinal,
+    maxRowId: cached.maxRowId,
+    scanEndId: sessionMaxId,
+    prefixStats,
+    acceptedBytes: accepted.reduce((sum, slot) => sum + slot.bytes_size, 0),
+    acceptedCount: accepted.length,
+    recordsCapped: cached.recordsCapped,
+    builtAt: cached.builtAt,
+  };
+}
+
+function computeHermesMsgId(
+  role: "user" | "assistant",
+  pos: number,
+  wireContent: unknown,
+): { computedId: string; rolePos: string } {
+  const serialized =
+    typeof wireContent === "string" ? wireContent : pythonSortedJson(wireContent);
+  return {
+    computedId: `msg:${role}:p${pos}:${sha256(serialized).slice(0, 12)}`,
+    rolePos: `${role}:p${pos}`,
+  };
+}
+
+function emitHermesMessageSlot(
+  state: HermesScanState,
+  slot: HermesIndexSlot,
+  fullText: string,
+  isFlaggedSummary: boolean,
+): void {
+  if (isFlaggedSummary && state.canonicalSummaryKey === null) {
+    state.canonicalSummaryKey = summaryDedupeKey(fullText);
+    state.canonicalSummarySlotIdx = state.slots.length;
+    state.slots.push(slot);
+    return;
+  }
+  if (state.canonicalSummaryKey !== null && summaryDedupeKey(fullText) === state.canonicalSummaryKey) {
+    const kept = state.slots[state.canonicalSummarySlotIdx];
+    if (kept) {
+      if (slot.manageable && !kept.manageable) {
+        state.slots[state.canonicalSummarySlotIdx] = slot;
+      } else {
+        kept.manageable = Boolean(kept.manageable || slot.manageable);
+        if (
+          kept.computed_item_id.startsWith("hist_") &&
+          slot.computed_item_id.startsWith("msg:")
+        ) {
+          kept.computed_item_id = slot.computed_item_id;
+          kept.msg_role_pos = slot.msg_role_pos;
+        }
+      }
+    }
+    return;
+  }
+  state.slots.push(slot);
+}
+
+function emitHermesUserRow(
+  row: HermesMessageRow,
+  rowId: number,
+  isUncompacted: boolean,
+  isFlaggedSummary: boolean,
+  state: HermesScanState,
+  isCodexMode: boolean,
+  profileMismatch: boolean,
+): void {
+  const displayText = row.content ?? row.api_content ?? "";
+  let rowIdStr = `hist_user_${rowId}`;
+  let rolePos: string | undefined;
+  if (isUncompacted) {
+    const rawApi = row.api_content !== null ? row.api_content : (row.content ?? "");
+    const wireContent = isCodexMode ? [{ text: rawApi, type: "input_text" }] : rawApi;
+    const info = computeHermesMsgId("user", state.msgPos, wireContent);
+    rowIdStr = info.computedId;
+    rolePos = info.rolePos;
+  }
+  state.msgPos += 1;
+  if (displayText.trim()) {
+    emitHermesMessageSlot(
+      state,
+      {
+        kind: "user",
+        tool_name: "user",
+        tool_call_id: "",
+        computed_item_id: rowIdStr,
+        ...(rolePos ? { msg_role_pos: rolePos } : {}),
+        result_position: 0,
+        manageable: isUncompacted && !profileMismatch,
+        source: "display_only",
+        summary_line: summaryLine(displayText),
+        bytes_size: bytes(displayText),
+        db_row_id: rowId,
+      },
+      displayText,
+      isFlaggedSummary,
+    );
+  }
+}
+
+function ingestHermesToolCalls(
+  toolCalls: string | null,
+  ordinal: number,
+  rowId: number,
+  state: HermesScanState,
+  appendSeed: boolean,
+): boolean {
+  if (typeof toolCalls !== "string" || !toolCalls.trim()) return false;
+  try {
+    const parsedCalls = JSON.parse(toolCalls);
+    if (!Array.isArray(parsedCalls)) return false;
+    for (const entry of parsedCalls) {
+      const rawCid =
+        typeof entry?.call_id === "string" && entry.call_id.trim()
+          ? entry.call_id
+          : typeof entry?.id === "string"
+            ? entry.id
+            : "";
+      const cid = rawCid.trim();
+      const fnName = typeof entry?.function?.name === "string" ? entry.function.name : "";
+      if (!cid) continue;
+      const rawArgs = entry?.function?.arguments ?? {};
+      if (state.calls.has(cid)) {
+        state.duplicate.add(cid);
+      } else if (appendSeed && state.knownCallIds.has(cid)) {
+        return true;
+      } else {
+        const filtered = fnName ? hermesFilterInvocation(fnName, rawArgs) : null;
+        state.calls.set(cid, {
+          name: fnName,
+          rowOrdinal: ordinal,
+          assistantRowId: rowId,
+          manageableCall: Boolean(filtered),
+          ...(filtered
+            ? {
+                filteredDigest: invocationDigest(filtered.invocation, filtered.omitted),
+                optionsOmitted: Boolean(filtered.omitted),
+              }
+            : {}),
+        });
+        state.knownCallIds.add(cid);
+      }
+    }
+  } catch {
+    // Ignore malformed tool_calls JSON.
+  }
+  return false;
+}
+
+function emitHermesCodexAssistantItems(
+  row: HermesMessageRow,
+  rowId: number,
+  isUncompacted: boolean,
+  isFlaggedSummary: boolean,
+  state: HermesScanState,
+  profileMismatch: boolean,
+): boolean {
+  let handledViaCodexItems = false;
+  if (typeof row.codex_message_items === "string" && row.codex_message_items.trim()) {
+    try {
+      const items = JSON.parse(row.codex_message_items);
+      if (Array.isArray(items) && items.length > 0) {
+        for (let subIdx = 0; subIdx < items.length; subIdx++) {
+          const it = items[subIdx];
+          if (
+            !it ||
+            typeof it !== "object" ||
+            (it.type ?? "message") !== "message" ||
+            it.role !== "assistant"
+          ) {
+            continue;
+          }
+          handledViaCodexItems = true;
+          const ic = it.content;
+          const text =
+            typeof ic === "string"
+              ? ic
+              : Array.isArray(ic)
+                ? ic
+                    .map((p: unknown) =>
+                      p && typeof p === "object" && "text" in p && typeof p.text === "string"
+                        ? p.text
+                        : "",
+                    )
+                    .join("")
+                : "";
+          let rowIdStr = `hist_ast_${rowId}_${subIdx}`;
+          let rolePos: string | undefined;
+          if (isUncompacted) {
+            const info = computeHermesMsgId("assistant", state.msgPos, ic);
+            rowIdStr = info.computedId;
+            rolePos = info.rolePos;
+          }
+          state.msgPos += 1;
+          if (text.trim()) {
+            emitHermesMessageSlot(
+              state,
+              {
+                kind: "assistant",
+                tool_name: "assistant",
+                tool_call_id: "",
+                computed_item_id: rowIdStr,
+                ...(rolePos ? { msg_role_pos: rolePos } : {}),
+                result_position: 0,
+                manageable: isUncompacted && !profileMismatch,
+                source: "display_only",
+                summary_line: summaryLine(text),
+                bytes_size: bytes(text),
+                db_row_id: rowId,
+                codex_sub_index: subIdx,
+              },
+              text,
+              isFlaggedSummary,
+            );
+          }
+        }
+      }
+    } catch {
+      handledViaCodexItems = false;
+    }
+  }
+  return handledViaCodexItems;
+}
+
+function emitHermesAssistantFallback(
+  row: HermesMessageRow,
+  rowId: number,
+  isUncompacted: boolean,
+  isFlaggedSummary: boolean,
+  state: HermesScanState,
+  isCodexMode: boolean,
+  profileMismatch: boolean,
+): void {
+  if (isCodexMode) {
+    if (typeof row.content === "string" && row.content.length > 0) {
+      const text = row.content;
+      let rowIdStr = `hist_ast_${rowId}`;
+      let rolePos: string | undefined;
+      if (isUncompacted) {
+        const wireContent = [{ text, type: "output_text" }];
+        const info = computeHermesMsgId("assistant", state.msgPos, wireContent);
+        rowIdStr = info.computedId;
+        rolePos = info.rolePos;
+      }
+      state.msgPos += 1;
+      if (text.trim()) {
+        emitHermesMessageSlot(
+          state,
+          {
+            kind: "assistant",
+            tool_name: "assistant",
+            tool_call_id: "",
+            computed_item_id: rowIdStr,
+            ...(rolePos ? { msg_role_pos: rolePos } : {}),
+            result_position: 0,
+            manageable: isUncompacted && !profileMismatch,
+            source: "display_only",
+            summary_line: summaryLine(text),
+            bytes_size: bytes(text),
+            db_row_id: rowId,
+          },
+          text,
+          isFlaggedSummary,
+        );
+      }
+    }
+    return;
+  }
+  const wireContent =
+    typeof row.api_content === "string"
+      ? row.api_content
+      : typeof row.content === "string"
+        ? row.content
+        : "";
+  const text =
+    typeof row.content === "string" && row.content.length > 0
+      ? row.content
+      : typeof row.api_content === "string"
+        ? row.api_content
+        : "";
+  let rowIdStr = `hist_ast_${rowId}`;
+  let rolePos: string | undefined;
+  if (isUncompacted) {
+    const info = computeHermesMsgId("assistant", state.msgPos, wireContent);
+    rowIdStr = info.computedId;
+    rolePos = info.rolePos;
+  }
+  state.msgPos += 1;
+  if (text.trim()) {
+    emitHermesMessageSlot(
+      state,
+      {
+        kind: "assistant",
+        tool_name: "assistant",
+        tool_call_id: "",
+        computed_item_id: rowIdStr,
+        ...(rolePos ? { msg_role_pos: rolePos } : {}),
+        result_position: 0,
+        manageable: isUncompacted && !profileMismatch,
+        source: "display_only",
+        summary_line: summaryLine(text),
+        bytes_size: bytes(text),
+        db_row_id: rowId,
+      },
+      text,
+      isFlaggedSummary,
+    );
+  }
+}
+
+function handleHermesAssistantRow(
+  row: HermesMessageRow,
+  rowId: number,
+  ordinal: number,
+  isUncompacted: boolean,
+  isFlaggedSummary: boolean,
+  state: HermesScanState,
+  isCodexMode: boolean,
+  profileMismatch: boolean,
+  appendSeed: boolean,
+): boolean {
+  if (ingestHermesToolCalls(row.tool_calls, ordinal, rowId, state, appendSeed)) return true;
+  const handledViaCodexItems = emitHermesCodexAssistantItems(
+    row,
+    rowId,
+    isUncompacted,
+    isFlaggedSummary,
+    state,
+    profileMismatch,
+  );
+  if (!handledViaCodexItems) {
+    emitHermesAssistantFallback(
+      row,
+      rowId,
+      isUncompacted,
+      isFlaggedSummary,
+      state,
+      isCodexMode,
+      profileMismatch,
+    );
+  }
+  return false;
+}
+
+function handleHermesToolRow(
+  row: HermesMessageRow,
+  rowId: number,
+  ordinal: number,
+  state: HermesScanState,
+  appendSeed: boolean,
+): boolean {
+  const callId = (row.tool_call_id ?? "").trim();
+  if (appendSeed && callId && !state.calls.has(callId) && state.knownCallIds.has(callId)) {
+    return true;
+  }
+  const resultPos = callId ? (state.resultCounts.get(callId) ?? 0) : 0;
+  if (callId) {
+    state.resultCounts.set(callId, resultPos + 1);
+  }
+  const found = callId ? state.calls.get(callId) : undefined;
+  const toolName = row.tool_name || found?.name || "tool";
+  const text = row.content ?? "";
+  const textSize = bytes(text);
+
+  const slotIndex = state.slots.length;
+  state.slots.push({
+    kind: "tool",
+    tool_name: toolName,
+    tool_call_id: callId,
+    computed_item_id: `display_hermes_${rowId}`,
+    result_position: resultPos,
+    manageable: false,
+    source: "display_only",
+    summary_line: formatToolSummary(toolName, text) || `[${toolName}]`,
+    bytes_size: textSize,
+    db_row_id: rowId,
+    ...(found ? { assistant_row_id: found.assistantRowId } : {}),
+  });
+
+  if (
+    callId &&
+    found &&
+    found.rowOrdinal < ordinal &&
+    found.name === toolName &&
+    found.manageableCall &&
+    found.filteredDigest !== undefined
+  ) {
+    state.toolCandidates.push({
+      slotIndex,
+      callId,
+      toolName,
+      rowId,
+      rowOrdinal: ordinal,
+      resultPos,
+      byteSize: textSize,
+      contentSha: sha256(text),
+      found,
+    });
+  }
+  return false;
+}
+
+function scanHermesMessageRows(
+  db: DatabaseSync,
+  targetSessionId: string,
+  scanEndId: number,
+  lastSummaryId: number | null,
+  seed: HermesIndexSeed | undefined,
+  state: HermesScanState,
+  isCodexMode: boolean,
+  profileMismatch: boolean,
+): boolean {
+  const colsSql = `id, role, content, tool_call_id, tool_calls, tool_name,
+              codex_message_items, api_content, compacted`;
+  const firstBatchStmt =
+    lastSummaryId !== null
+      ? db.prepare(
+          `SELECT ${colsSql} FROM messages
+           WHERE session_id = ? AND active = 1 AND id >= ? AND id <= ?
+           ORDER BY id ASC LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
+        )
+      : db.prepare(
+          `SELECT ${colsSql} FROM messages
+           WHERE session_id = ? AND active = 1 AND id <= ?
+           ORDER BY id ASC LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
+        );
+  const nextBatchStmt = db.prepare(
+    `SELECT ${colsSql} FROM messages
+     WHERE session_id = ? AND active = 1 AND id > ? AND id <= ?
+     ORDER BY id ASC LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
+  );
+  const appendBatchStmt = db.prepare(
+    `SELECT ${colsSql} FROM messages
+     WHERE session_id = ? AND active = 1 AND id > ? AND id <= ?
+     ORDER BY id ASC LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
+  );
+
+  let firstBatch = !seed;
+  let cursorId = seed?.maxRowId ?? 0;
+
+  while (true) {
+    const batch = (
+      seed
+        ? appendBatchStmt.all(targetSessionId, cursorId, scanEndId)
+        : firstBatch
+          ? lastSummaryId !== null
+            ? firstBatchStmt.all(targetSessionId, lastSummaryId, scanEndId)
+            : firstBatchStmt.all(targetSessionId, scanEndId)
+          : nextBatchStmt.all(targetSessionId, cursorId, scanEndId)
+    ) as HermesMessageRow[];
+    firstBatch = false;
+    if (batch.length === 0) break;
+
+    for (const row of batch) {
+      const rowId = Number(row.id);
+      cursorId = rowId;
+      const ordinal = state.rowOrdinal++;
+      const isFlaggedSummary = lastSummaryId !== null && rowId === lastSummaryId;
+      const isUncompacted = Number(row.compacted ?? 0) === 0;
+
+      if (row.role === "user") {
+        emitHermesUserRow(
+          row,
+          rowId,
+          isUncompacted,
+          isFlaggedSummary,
+          state,
+          isCodexMode,
+          profileMismatch,
+        );
+        continue;
+      }
+
+      if (row.role === "assistant") {
+        if (
+          handleHermesAssistantRow(
+            row,
+            rowId,
+            ordinal,
+            isUncompacted,
+            isFlaggedSummary,
+            state,
+            isCodexMode,
+            profileMismatch,
+            Boolean(seed),
+          )
+        ) {
+          return true;
+        }
+        continue;
+      }
+
+      if (row.role !== "tool") continue;
+      if (handleHermesToolRow(row, rowId, ordinal, state, Boolean(seed))) {
+        return true;
+      }
+    }
+
+    if (batch.length < HERMES_KEYSET_BATCH_SIZE) break;
+  }
+  return false;
+}
+
+function finalizeHermesManageableRecords(
+  state: HermesScanState,
+  appendSeed: boolean,
+  profileMismatch: boolean,
+  effectiveScope: string,
+  seedRecordsCapped: boolean,
+  seedAcceptedBytes: number,
+  seedAcceptedCount: number,
+): { recordsCapped: boolean; rebuild: boolean } {
+  // Apply MAX_HERMES_RECORD_BYTES / MAX_HERMES_RECORDS from newest to oldest.
+  let totalRecordBytes = seedAcceptedBytes;
+  let recordCount = seedAcceptedCount;
+  let recordsCapped = seedRecordsCapped;
+  if (appendSeed && recordsCapped && state.toolCandidates.length > 0) {
+    return { recordsCapped, rebuild: true };
+  }
+  const recordedCallIds = new Set<string>();
+  for (let i = profileMismatch ? -1 : state.toolCandidates.length - 1; i >= 0; i--) {
+    const candidate = state.toolCandidates[i];
+    if (
+      state.duplicate.has(candidate.callId) ||
+      state.resultCounts.get(candidate.callId) !== 1
+    ) {
+      continue;
+    }
+    if (recordedCallIds.has(candidate.callId)) continue;
+    if (
+      totalRecordBytes + candidate.byteSize <= MAX_HERMES_RECORD_BYTES &&
+      recordCount < MAX_HERMES_RECORDS
+    ) {
+      totalRecordBytes += candidate.byteSize;
+      recordCount += 1;
+      recordedCallIds.add(candidate.callId);
+      const slot = state.slots[candidate.slotIndex];
+      slot.computed_item_id = itemId(
+        effectiveScope,
+        candidate.callId,
+        candidate.contentSha,
+        candidate.found!.filteredDigest!,
+        candidate.resultPos,
+      );
+      slot.manageable = true;
+      slot.source = "unrecorded";
+    } else if (appendSeed) {
+      return { recordsCapped, rebuild: true };
+    } else {
+      recordsCapped = true;
+    }
+  }
+  return { recordsCapped, rebuild: false };
+}
+
+function buildHermesTimelineIndex(args: {
+  db: DatabaseSync;
+  scope: string;
+  effectiveScope: string;
+  dbPath: string;
+  dbProfile: string;
+  profileMismatch: boolean;
+  snapshot: string;
+  seedBuiltAt: number | undefined;
+  apiMode: string;
+  usedTokens: number | undefined;
+  targetSessionId: string;
+  candidates: readonly string[];
+  scanEndId: number;
+  lastSummaryId: number | null;
+  state: HermesScanState;
+  recordsCapped: boolean;
+}): HermesTimelineIndex {
+  const { state } = args;
+  const pendingCalls: HermesPendingCall[] = [...state.calls.entries()]
+    .filter(([id]) => (state.resultCounts.get(id) ?? 0) === 0)
+    .map(([id, entry]) => ({ id, ...entry }));
+  return {
+    requestedScope: args.scope,
+    effectiveScope: args.effectiveScope,
+    dbPath: args.dbPath,
+    dbProfile: args.dbProfile,
+    profileMismatch: args.profileMismatch,
+    snapshot: args.snapshot,
+    builtAt: args.seedBuiltAt ?? Date.now(),
+    apiMode: args.apiMode,
+    usedTokens: args.usedTokens,
+    targetSessionId: args.targetSessionId,
+    candidatePaths: args.candidates.map((path) => resolve(path)),
+    maxRowId: args.scanEndId,
+    lastSummaryId: args.lastSummaryId,
+    prefixStats: readHermesPrefixStats(args.db, args.targetSessionId, args.scanEndId),
+    msgPos: state.msgPos,
+    rowOrdinal: state.rowOrdinal,
+    pendingCalls,
+    knownCallIds: [...state.knownCallIds],
+    duplicateCallIds: [...state.duplicate],
+    canonicalSummaryKey: state.canonicalSummaryKey,
+    canonicalSummarySlotIdx: state.canonicalSummarySlotIdx,
+    slots: state.slots,
+    chunkAuthoritative: true,
+    recordsCapped: args.recordsCapped,
+    estimatedBytes:
+      estimateHermesIndexBytes(state.slots) +
+      state.knownCallIds.size * 48 +
+      pendingCalls.length * 96,
+  };
+}
+
+function recordHermesIndexPerf(
+  started: number,
+  ok: boolean,
+  cacheHit: boolean,
+  extra?: {
+    errorCode?: string;
+    indexMode?: "append" | "full";
+    rowCount?: number;
+    indexBytes?: number;
+  },
+): void {
+  recordServerPerf({
+    op: "hermes_timeline_index",
+    duration_ms: performance.now() - started,
+    ok,
+    ...(extra?.errorCode ? { error_code: extra.errorCode } : {}),
+    adapter: "hermes",
+    lane: "read",
+    cache_hit: cacheHit,
+    ...(extra?.indexMode ? { index_mode: extra.indexMode } : {}),
+    ...(extra?.rowCount !== undefined ? { row_count: extra.rowCount } : {}),
+    ...(extra?.indexBytes !== undefined ? { index_bytes: extra.indexBytes } : {}),
+  });
+}
+
+type HermesCandidateOutcome =
+  | { kind: "no_session" }
+  | { kind: "rebuild" }
+  | { kind: "index"; index: HermesTimelineIndex };
+
+function loadHermesIndexFromCandidate(args: {
+  dbPath: string;
+  dbProfile: string;
+  profileMismatch: boolean;
+  scope: string;
+  profile: string;
+  sessionId: string;
+  branch: string;
+  candidates: readonly string[];
+  cached: HermesTimelineIndex | undefined;
+  forceFull: boolean;
+  cacheKey: string;
+  snapshot: string;
+  started: number;
+  matched: { value: boolean };
+}): HermesCandidateOutcome {
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(args.dbPath, { readOnly: true });
+    const rotationSchema = readHermesRotationSchema(db);
+    const match = resolveHermesCandidateSession(
+      db,
+      args.sessionId,
+      rotationSchema,
+      args.dbProfile,
+      args.profile,
+      args.profileMismatch,
+      args.branch,
+      args.scope,
+    );
+    if (!match) return { kind: "no_session" };
+    args.matched.value = true;
+    const { sessionRow, targetSessionId, effectiveScope } = match;
+    const { apiMode, usedTokens } = readHermesSessionUsage(sessionRow);
+
+    assertHermesActiveRowsWithinLimit(db, targetSessionId);
+    const lastSummaryId = readHermesLastSummaryId(
+      db,
+      targetSessionId,
+      rotationSchema.hasCompressedSummary,
+    );
+
+    const seed = resolveHermesAppendSeed({
+      db,
+      cached: args.cached,
+      dbPath: args.dbPath,
+      targetSessionId,
+      effectiveScope,
+      apiMode,
+      usedTokens,
+      lastSummaryId,
+      profileMismatch: args.profileMismatch,
+      candidates: args.candidates,
+      forceFull: args.forceFull,
+    });
+
+    const scanEndId = seed?.scanEndId ?? readHermesSessionMaxId(db, targetSessionId);
+    const isCodexMode = apiMode === "codex_responses";
+    let msgPos = seed?.msgPos ?? 0;
+
+    // Count pre-summary slots without loading content/api_content blobs.
+    if (lastSummaryId !== null && !seed) {
+      msgPos = countHermesPreSummarySlots(
+        db,
+        targetSessionId,
+        lastSummaryId,
+        isCodexMode,
+        msgPos,
+      );
+    }
+
+    const state: HermesScanState = {
+      calls: new Map<string, HermesIndexedCallEntry>(),
+      duplicate: new Set<string>(seed?.duplicate),
+      knownCallIds: new Set<string>(seed?.knownCallIds),
+      resultCounts: new Map<string, number>(),
+      slots: seed ? [...seed.slots] : [],
+      toolCandidates: [],
+      canonicalSummaryKey: seed?.canonicalSummaryKey ?? null,
+      canonicalSummarySlotIdx: seed?.canonicalSummarySlotIdx ?? -1,
+      msgPos,
+      rowOrdinal: seed?.rowOrdinal ?? 0,
+    };
+    for (const pending of seed?.pendingCalls ?? []) {
+      state.calls.set(pending.id, {
+        name: pending.name,
+        rowOrdinal: pending.rowOrdinal,
+        assistantRowId: pending.assistantRowId,
+        filteredDigest: pending.filteredDigest,
+        optionsOmitted: pending.optionsOmitted,
+        manageableCall: pending.manageableCall,
+      });
+    }
+
+    if (
+      scanHermesMessageRows(
+        db,
+        targetSessionId,
+        scanEndId,
+        lastSummaryId,
+        seed,
+        state,
+        isCodexMode,
+        args.profileMismatch,
+      )
+    ) {
+      return { kind: "rebuild" };
+    }
+
+    const capped = finalizeHermesManageableRecords(
+      state,
+      Boolean(seed),
+      args.profileMismatch,
+      effectiveScope,
+      seed?.recordsCapped ?? false,
+      seed?.acceptedBytes ?? 0,
+      seed?.acceptedCount ?? 0,
+    );
+    if (capped.rebuild) return { kind: "rebuild" };
+
+    const built = buildHermesTimelineIndex({
+      db,
+      scope: args.scope,
+      effectiveScope,
+      dbPath: args.dbPath,
+      dbProfile: args.dbProfile,
+      profileMismatch: args.profileMismatch,
+      snapshot: args.snapshot,
+      seedBuiltAt: seed?.builtAt,
+      apiMode,
+      usedTokens,
+      targetSessionId,
+      candidates: args.candidates,
+      scanEndId,
+      lastSummaryId,
+      state,
+      recordsCapped: capped.recordsCapped,
+    });
+    setHermesIndexCache(args.cacheKey, built);
+    recordHermesIndexPerf(args.started, true, false, {
+      indexMode: seed ? "append" : "full",
+      rowCount: built.slots.length,
+      indexBytes: built.estimatedBytes,
+    });
+    return { kind: "index", index: built };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close errors.
+    }
+  }
+}
+
+function parseAssistantToolCallArgs(toolCalls: string | null): Map<string, unknown> {
+  const callMap = new Map<string, unknown>();
+  if (typeof toolCalls !== "string" || !toolCalls.trim()) return callMap;
+  try {
+    const parsedCalls = JSON.parse(toolCalls);
+    if (Array.isArray(parsedCalls)) {
+      for (const entry of parsedCalls) {
+        const rawCid =
+          typeof entry?.call_id === "string" && entry.call_id.trim()
+            ? entry.call_id
+            : typeof entry?.id === "string"
+              ? entry.id
+              : "";
+        const cid = rawCid.trim();
+        if (cid && !callMap.has(cid)) {
+          callMap.set(cid, parseCallArguments(entry?.function?.arguments ?? {}));
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed tool_calls.
+  }
+  return callMap;
+}
+
+function findHermesToolInputMatches(
+  index: HermesTimelineIndex,
+  overlaidSlots: readonly HermesOverlaidSlot[],
+  toolInputChecks: readonly number[],
+  query: string,
+): number[] {
+  const q = query.toLowerCase();
+  const matched: number[] = [];
+  const assistantIds = [
+    ...new Set(toolInputChecks.map((idx) => overlaidSlots[idx].assistant_row_id!)),
+  ];
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(index.dbPath, { readOnly: true });
+    const rowsById = fetchRowsByIds(db, assistantIds);
+    const parsedCalls = new Map<number, Map<string, unknown>>();
+    for (const idx of toolInputChecks) {
+      const slot = overlaidSlots[idx];
+      const aId = slot.assistant_row_id!;
+      let callMap = parsedCalls.get(aId);
+      if (!callMap) {
+        callMap = parseAssistantToolCallArgs(rowsById.get(aId)?.tool_calls ?? null);
+        parsedCalls.set(aId, callMap);
+      }
+      const args = callMap.get(slot.tool_call_id);
+      if (args !== undefined && preview(args).toLowerCase().includes(q)) {
+        matched.push(idx);
+      }
+    }
+  } catch {
+    // Ignore DB read issues during search fallback.
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close errors.
+    }
+  }
+  return matched;
+}
+
+function indexRawToolCallArgs(
+  callMap: Map<string, unknown>,
+  toolCalls: string | null,
+): void {
+  if (typeof toolCalls !== "string") return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(toolCalls);
+  } catch {
+    // Ignore malformed tool_calls.
+    return;
+  }
+  if (!Array.isArray(parsed)) return;
+  for (const entry of parsed) {
+    const rawCid =
+      typeof entry?.call_id === "string" && entry.call_id.trim()
+        ? entry.call_id
+        : typeof entry?.id === "string"
+          ? entry.id
+          : "";
+    const cid = rawCid.trim();
+    if (!cid || callMap.has(cid)) continue;
+    callMap.set(cid, entry?.function?.arguments ?? {});
+  }
+}
+
+function rawToolCallArgsForAssistant(
+  rowsById: ReadonlyMap<number, HydratedDbRow>,
+  cache: Map<number, Map<string, unknown>>,
+  assistantRowId: number,
+): Map<string, unknown> {
+  const cached = cache.get(assistantRowId);
+  if (cached) return cached;
+  const callMap = new Map<string, unknown>();
+  cache.set(assistantRowId, callMap);
+  indexRawToolCallArgs(callMap, rowsById.get(assistantRowId)?.tool_calls ?? null);
+  return callMap;
+}
+
+function buildHermesExtendedRecord(
+  slot: HermesIndexSlot,
+  toolRow: HydratedDbRow,
+  invocation: { tool_name: string; arguments: Record<string, Json> },
+  omitted: Record<string, Json> | undefined,
+): HermesExtendedRecord {
+  const text = toolRow.content ?? "";
+  return {
+    call_id: slot.tool_call_id,
+    content: text,
+    content_sha256: sha256(text),
+    invocation,
+    invocation_digest: invocationDigest(invocation, omitted),
+    result_position: slot.result_position,
+    status: "ok",
+    ...(omitted ? { options_omitted: true } : {}),
+  };
+}
+
+function buildHermesExtendedRecords(
+  index: HermesTimelineIndex,
+): Map<string, HermesExtendedRecord> {
+  const records = new Map<string, HermesExtendedRecord>();
+  const recordEligibleSlots = index.slots.filter(
+    (s) => s.kind === "tool" && s.source === "unrecorded" && s.assistant_row_id !== undefined,
+  );
+  if (recordEligibleSlots.length === 0) return records;
+  const ids = new Set<number>();
+  for (const s of recordEligibleSlots) {
+    ids.add(s.db_row_id);
+    ids.add(s.assistant_row_id!);
+  }
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(index.dbPath, { readOnly: true });
+    const rowsById = fetchRowsByIds(db, [...ids]);
+    const callArgsByAssistantId = new Map<number, Map<string, unknown>>();
+    for (const s of recordEligibleSlots) {
+      const callArgs = rawToolCallArgsForAssistant(
+        rowsById,
+        callArgsByAssistantId,
+        s.assistant_row_id!,
+      );
+      const toolRow = rowsById.get(s.db_row_id);
+      if (!toolRow) continue;
+      const filtered = hermesFilterInvocation(s.tool_name, callArgs.get(s.tool_call_id));
+      if (!filtered) continue;
+      records.set(
+        s.tool_call_id,
+        buildHermesExtendedRecord(s, toolRow, filtered.invocation, filtered.omitted),
+      );
+    }
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close errors.
+    }
+  }
+  return records;
+}
+
 export function loadHermesTimelineIndex(
   home: string,
   scope: string,
   options?: { forceFull?: boolean },
 ): HermesTimelineIndexResult {
   const started = performance.now();
-  const forceFullRebuild = (): HermesTimelineIndexResult =>
-    loadHermesTimelineIndex(home, scope, { forceFull: true });
-  const parts = scope.split(":");
-  if (parts[0] !== "hermes") return { index: null };
-  const profile = !parts[1] ? "default" : parts[1];
-  const sessionId = parts[2] ?? "";
-  const branch = parts[3] ?? "unknown";
-  if (!sessionId) return { index: null };
+  const parsedScope = parseHermesIndexScope(scope);
+  if (!parsedScope) return { index: null };
+  const { profile, sessionId, branch } = parsedScope;
 
   const candidateEntries = candidateHermesDbEntries(home, profile);
   if (candidateEntries.length === 0) return { index: null };
@@ -1218,15 +2470,9 @@ export function loadHermesTimelineIndex(
   if (cached && cached.snapshot === snapshot) {
     hermesIndexCache.delete(cacheKey);
     hermesIndexCache.set(cacheKey, cached);
-    recordServerPerf({
-      op: "hermes_timeline_index",
-      duration_ms: performance.now() - started,
-      ok: true,
-      adapter: "hermes",
-      lane: "read",
-      cache_hit: true,
-      row_count: cached.slots.length,
-      index_bytes: cached.estimatedBytes,
+    recordHermesIndexPerf(started, true, true, {
+      rowCount: cached.slots.length,
+      indexBytes: cached.estimatedBytes,
     });
     return { index: cached };
   }
@@ -1241,744 +2487,34 @@ export function loadHermesTimelineIndex(
     const dbPath = candidateEntry.dbPath;
     const dbProfile = candidateEntry.dbProfile;
     const profileMismatch = dbProfile !== profile;
-    let db: DatabaseSync | undefined;
-    let matchedInThisDb = false;
+    const matched = { value: false };
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true });
-      const rotationSchema = readHermesRotationSchema(db);
-      const hasParentSessionId = rotationSchema.hasParentSessionId;
-      const hasCompressedSummary = rotationSchema.hasCompressedSummary;
-
-      let sessionRow: { id?: string; model_config?: string | null } | undefined;
-      try {
-        sessionRow = db
-          .prepare("SELECT id, model_config FROM sessions WHERE id = ?")
-          .get(sessionId) as { id?: string; model_config?: string | null } | undefined;
-      } catch {
-        // Ignore missing sessions table.
-      }
-      let hasSession = Boolean(sessionRow?.id);
-      if (!hasSession && hasParentSessionId) {
-        try {
-          hasSession = Boolean(
-            db.prepare("SELECT 1 FROM sessions WHERE parent_session_id = ? LIMIT 1").get(sessionId),
-          );
-        } catch {
-          // Ignore query error.
-        }
-      }
-      if (!hasSession) {
-        try {
-          hasSession = Boolean(
-            db.prepare("SELECT 1 FROM messages WHERE session_id = ? AND active = 1 LIMIT 1").get(sessionId),
-          );
-        } catch {
-          // Ignore unreadable messages table.
-        }
-      }
-      if (!hasSession) continue;
-      matchedInThisDb = true;
-
-      const targetSessionId = resolveRotationTargetSessionId(
-        db,
-        sessionId,
-        rotationSchema,
-      );
-      if (targetSessionId !== sessionId) {
-        try {
-          const targetRow = db
-            .prepare("SELECT id, model_config FROM sessions WHERE id = ?")
-            .get(targetSessionId) as { id?: string; model_config?: string | null } | undefined;
-          if (targetRow && typeof targetRow.id === "string") {
-            sessionRow = targetRow;
-          }
-        } catch {
-          // Keep initial sessionRow fallback.
-        }
-      }
-
-      const effectiveScope = profileMismatch
-        ? `hermes:${dbProfile}:${targetSessionId}:${targetSessionId === sessionId ? branch : "unknown"}`
-        : targetSessionId === sessionId
-          ? scope
-          : `hermes:${profile}:${targetSessionId}:unknown`;
-
-      let apiMode = "chat_completions";
-      let usedTokens: number | undefined;
-      if (typeof sessionRow?.model_config === "string" && sessionRow.model_config) {
-        try {
-          const cfg = JSON.parse(sessionRow.model_config) as Record<string, any>;
-          if (typeof cfg?.gateway_runtime?.api_mode === "string") {
-            apiMode = cfg.gateway_runtime.api_mode;
-          }
-          const anchor = cfg?._usage_anchor;
-          if (anchor && typeof anchor.prompt_tokens === "number" && anchor.prompt_tokens > 0) {
-            usedTokens = Math.trunc(anchor.prompt_tokens + (Number(anchor.completion_tokens) || 0));
-          }
-        } catch {
-          // Ignore malformed model_config JSON.
-        }
-      }
-
-      // P1-4: pre-count guard runs before scanning or allocating chunk rows.
-      const activeCount = db
-        .prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id = ? AND active = 1")
-        .get(targetSessionId) as { n?: number } | undefined;
-      if ((activeCount?.n ?? 0) > MAX_HISTORY_ROWS) {
-        throw new HistoryTooLargeError(
-          `hermes session chunk exceeds ${MAX_HISTORY_ROWS} active rows (${activeCount?.n})`,
-        );
-      }
-
-      let lastSummaryId: number | null = null;
-      if (hasCompressedSummary) {
-        const sumRow = db
-          .prepare(
-            "SELECT MAX(id) AS last_summary_id FROM messages WHERE session_id = ? AND active = 1 AND _compressed_summary = 1",
-          )
-          .get(targetSessionId) as { last_summary_id?: number | null } | undefined;
-        if (typeof sumRow?.last_summary_id === "number" && Number.isFinite(sumRow.last_summary_id)) {
-          lastSummaryId = Number(sumRow.last_summary_id);
-        }
-      }
-
-      let seed:
-        | {
-            slots: HermesIndexSlot[];
-            pendingCalls: readonly HermesPendingCall[];
-            duplicate: Set<string>;
-            knownCallIds: Set<string>;
-            canonicalSummaryKey: string | null;
-            canonicalSummarySlotIdx: number;
-            msgPos: number;
-            rowOrdinal: number;
-            maxRowId: number;
-            scanEndId: number;
-            prefixStats: HermesPrefixStats;
-            acceptedBytes: number;
-            acceptedCount: number;
-            recordsCapped: boolean;
-            builtAt: number;
-          }
-        | undefined;
-
-      if (
-        !options?.forceFull &&
-        cached &&
-        cached.dbPath === dbPath &&
-        cached.targetSessionId === targetSessionId &&
-        cached.effectiveScope === effectiveScope &&
-        cached.apiMode === apiMode &&
-        cached.usedTokens === usedTokens &&
-        cached.lastSummaryId === lastSummaryId &&
-        cached.profileMismatch === profileMismatch &&
-        Number.isFinite(cached.builtAt) &&
-        Date.now() - cached.builtAt < HERMES_INDEX_TTL_MS &&
-        cached.candidatePaths.length === candidates.length &&
-        cached.candidatePaths.every(
-          (path, index) => resolve(path) === resolve(candidates[index]),
-        )
-      ) {
-        const sessionMaxId = readHermesSessionMaxId(db, targetSessionId);
-        if (sessionMaxId > cached.maxRowId) {
-          const prefixStats = readHermesPrefixStats(db, targetSessionId, cached.maxRowId);
-          if (
-            sessionMaxId > cached.maxRowId &&
-            sameHermesPrefixStats(prefixStats, cached.prefixStats)
-          ) {
-            const accepted = cached.slots.filter((slot) => slot.manageable);
-            seed = {
-              slots: cached.slots,
-              pendingCalls: cached.pendingCalls,
-              duplicate: new Set(cached.duplicateCallIds),
-              knownCallIds: new Set(cached.knownCallIds),
-              canonicalSummaryKey: cached.canonicalSummaryKey,
-              canonicalSummarySlotIdx: cached.canonicalSummarySlotIdx,
-              msgPos: cached.msgPos,
-              rowOrdinal: cached.rowOrdinal,
-              maxRowId: cached.maxRowId,
-              scanEndId: sessionMaxId,
-              prefixStats,
-              acceptedBytes: accepted.reduce((sum, slot) => sum + slot.bytes_size, 0),
-              acceptedCount: accepted.length,
-              recordsCapped: cached.recordsCapped,
-              builtAt: cached.builtAt,
-            };
-          }
-        }
-      }
-
-      const scanEndId = seed?.scanEndId ?? readHermesSessionMaxId(db, targetSessionId);
-      const isCodexMode = apiMode === "codex_responses";
-      let msgPos = seed?.msgPos ?? 0;
-
-      // Count pre-summary slots without loading content/api_content blobs.
-      if (lastSummaryId !== null && !seed) {
-        let preFirst = true;
-        let preCursorId = 0;
-        const preFirstStmt = db.prepare(
-          `SELECT id, role, codex_message_items,
-                  CASE WHEN typeof(content) = 'text' AND length(content) > 0 THEN 1 ELSE 0 END AS has_content
-           FROM messages
-           WHERE session_id = ? AND active = 1 AND id < ?
-           ORDER BY id ASC
-           LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
-        );
-        const preNextStmt = db.prepare(
-          `SELECT id, role, codex_message_items,
-                  CASE WHEN typeof(content) = 'text' AND length(content) > 0 THEN 1 ELSE 0 END AS has_content
-           FROM messages
-           WHERE session_id = ? AND active = 1 AND id < ? AND id > ?
-           ORDER BY id ASC
-           LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
-        );
-        while (true) {
-          const batch = (
-            preFirst
-              ? preFirstStmt.all(targetSessionId, lastSummaryId)
-              : preNextStmt.all(targetSessionId, lastSummaryId, preCursorId)
-          ) as Array<{
-            id: number;
-            role: string;
-            codex_message_items: string | null;
-            has_content: number;
-          }>;
-          preFirst = false;
-          if (batch.length === 0) break;
-          for (const row of batch) {
-            msgPos += countHermesMessageSlots(
-              {
-                role: row.role,
-                content: row.has_content ? "x" : null,
-                codex_message_items: row.codex_message_items,
-              },
-              isCodexMode,
-            );
-            preCursorId = Number(row.id);
-          }
-          if (batch.length < HERMES_KEYSET_BATCH_SIZE) break;
-        }
-      }
-
-      type IndexedCallEntry = {
-        name: string;
-        rowOrdinal: number;
-        assistantRowId: number;
-        filteredDigest?: string;
-        optionsOmitted?: boolean;
-        manageableCall: boolean;
-      };
-      type ToolCandidate = {
-        slotIndex: number;
-        callId: string;
-        toolName: string;
-        rowId: number;
-        rowOrdinal: number;
-        resultPos: number;
-        byteSize: number;
-        contentSha: string;
-        found?: IndexedCallEntry;
-      };
-
-      const calls = new Map<string, IndexedCallEntry>();
-      for (const pending of seed?.pendingCalls ?? []) {
-        calls.set(pending.id, {
-          name: pending.name,
-          rowOrdinal: pending.rowOrdinal,
-          assistantRowId: pending.assistantRowId,
-          filteredDigest: pending.filteredDigest,
-          optionsOmitted: pending.optionsOmitted,
-          manageableCall: pending.manageableCall,
-        });
-      }
-      const duplicate = new Set<string>(seed?.duplicate);
-      const knownCallIds = new Set<string>(seed?.knownCallIds);
-      const resultCounts = new Map<string, number>();
-      const slots: HermesIndexSlot[] = seed ? [...seed.slots] : [];
-      const toolCandidates: ToolCandidate[] = [];
-
-      let canonicalSummaryKey: string | null = seed?.canonicalSummaryKey ?? null;
-      let canonicalSummarySlotIdx = seed?.canonicalSummarySlotIdx ?? -1;
-      const emitMessageSlot = (
-        slot: HermesIndexSlot,
-        fullText: string,
-        isFlaggedSummary: boolean,
-      ): void => {
-        if (isFlaggedSummary && canonicalSummaryKey === null) {
-          canonicalSummaryKey = summaryDedupeKey(fullText);
-          canonicalSummarySlotIdx = slots.length;
-          slots.push(slot);
-          return;
-        }
-        if (canonicalSummaryKey !== null && summaryDedupeKey(fullText) === canonicalSummaryKey) {
-          const kept = slots[canonicalSummarySlotIdx];
-          if (kept) {
-            if (slot.manageable && !kept.manageable) {
-              slots[canonicalSummarySlotIdx] = slot;
-            } else {
-              kept.manageable = Boolean(kept.manageable || slot.manageable);
-              if (
-                kept.computed_item_id.startsWith("hist_") &&
-                slot.computed_item_id.startsWith("msg:")
-              ) {
-                kept.computed_item_id = slot.computed_item_id;
-                kept.msg_role_pos = slot.msg_role_pos;
-              }
-            }
-          }
-          return;
-        }
-        slots.push(slot);
-      };
-
-      const computeMsgId = (
-        role: "user" | "assistant",
-        pos: number,
-        wireContent: unknown,
-      ): { computedId: string; rolePos: string } => {
-        const serialized =
-          typeof wireContent === "string" ? wireContent : pythonSortedJson(wireContent);
-        return {
-          computedId: `msg:${role}:p${pos}:${sha256(serialized).slice(0, 12)}`,
-          rolePos: `${role}:p${pos}`,
-        };
-      };
-
-      const colsSql = `id, role, content, tool_call_id, tool_calls, tool_name,
-                  codex_message_items, api_content, compacted`;
-      const firstBatchStmt =
-        lastSummaryId !== null
-          ? db.prepare(
-              `SELECT ${colsSql} FROM messages
-               WHERE session_id = ? AND active = 1 AND id >= ? AND id <= ?
-               ORDER BY id ASC LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
-            )
-          : db.prepare(
-              `SELECT ${colsSql} FROM messages
-               WHERE session_id = ? AND active = 1 AND id <= ?
-               ORDER BY id ASC LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
-            );
-      const nextBatchStmt = db.prepare(
-        `SELECT ${colsSql} FROM messages
-         WHERE session_id = ? AND active = 1 AND id > ? AND id <= ?
-         ORDER BY id ASC LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
-      );
-      const appendBatchStmt = db.prepare(
-        `SELECT ${colsSql} FROM messages
-         WHERE session_id = ? AND active = 1 AND id > ? AND id <= ?
-         ORDER BY id ASC LIMIT ${HERMES_KEYSET_BATCH_SIZE}`,
-      );
-
-      let firstBatch = !seed;
-      let cursorId = seed?.maxRowId ?? 0;
-      let rowOrdinal = seed?.rowOrdinal ?? 0;
-
-      while (true) {
-        const batch = (
-          seed
-            ? appendBatchStmt.all(targetSessionId, cursorId, scanEndId)
-            : firstBatch
-              ? lastSummaryId !== null
-                ? firstBatchStmt.all(targetSessionId, lastSummaryId, scanEndId)
-                : firstBatchStmt.all(targetSessionId, scanEndId)
-              : nextBatchStmt.all(targetSessionId, cursorId, scanEndId)
-        ) as Array<{
-          id: number;
-          role: string;
-          content: string | null;
-          tool_call_id: string | null;
-          tool_calls: string | null;
-          tool_name: string | null;
-          codex_message_items: string | null;
-          api_content: string | null;
-          compacted: number | null;
-        }>;
-        firstBatch = false;
-        if (batch.length === 0) break;
-
-        for (const row of batch) {
-          const rowId = Number(row.id);
-          cursorId = rowId;
-          const ordinal = rowOrdinal++;
-          const isFlaggedSummary = lastSummaryId !== null && rowId === lastSummaryId;
-          const isUncompacted = Number(row.compacted ?? 0) === 0;
-
-          if (row.role === "user") {
-            const displayText = row.content ?? row.api_content ?? "";
-            let rowIdStr = `hist_user_${rowId}`;
-            let rolePos: string | undefined;
-            if (isUncompacted) {
-              const rawApi = row.api_content !== null ? row.api_content : (row.content ?? "");
-              const wireContent = isCodexMode ? [{ text: rawApi, type: "input_text" }] : rawApi;
-              const info = computeMsgId("user", msgPos, wireContent);
-              rowIdStr = info.computedId;
-              rolePos = info.rolePos;
-            }
-            msgPos += 1;
-            if (displayText.trim()) {
-              emitMessageSlot(
-                {
-                  kind: "user",
-                  tool_name: "user",
-                  tool_call_id: "",
-                  computed_item_id: rowIdStr,
-                  ...(rolePos ? { msg_role_pos: rolePos } : {}),
-                  result_position: 0,
-                  manageable: isUncompacted && !profileMismatch,
-                  source: "display_only",
-                  summary_line: summaryLine(displayText),
-                  bytes_size: bytes(displayText),
-                  db_row_id: rowId,
-                },
-                displayText,
-                isFlaggedSummary,
-              );
-            }
-            continue;
-          }
-
-          if (row.role === "assistant") {
-            if (typeof row.tool_calls === "string" && row.tool_calls.trim()) {
-              try {
-                const parsedCalls = JSON.parse(row.tool_calls);
-                if (Array.isArray(parsedCalls)) {
-                  for (const entry of parsedCalls) {
-                    const rawCid =
-                      typeof entry?.call_id === "string" && entry.call_id.trim()
-                        ? entry.call_id
-                        : typeof entry?.id === "string"
-                          ? entry.id
-                          : "";
-                    const cid = rawCid.trim();
-                    const fnName = typeof entry?.function?.name === "string" ? entry.function.name : "";
-                    if (!cid) continue;
-                    const rawArgs = entry?.function?.arguments ?? {};
-                    if (calls.has(cid)) {
-                      duplicate.add(cid);
-                    } else if (seed && knownCallIds.has(cid)) {
-                      return forceFullRebuild();
-                    } else {
-                      const filtered = fnName ? hermesFilterInvocation(fnName, rawArgs) : null;
-                      calls.set(cid, {
-                        name: fnName,
-                        rowOrdinal: ordinal,
-                        assistantRowId: rowId,
-                        manageableCall: Boolean(filtered),
-                        ...(filtered
-                          ? {
-                              filteredDigest: invocationDigest(
-                                filtered.invocation,
-                                filtered.omitted,
-                              ),
-                              optionsOmitted: Boolean(filtered.omitted),
-                            }
-                          : {}),
-                      });
-                      knownCallIds.add(cid);
-                    }
-                  }
-                }
-              } catch {
-                // Ignore malformed tool_calls JSON.
-              }
-            }
-
-            let handledViaCodexItems = false;
-            if (typeof row.codex_message_items === "string" && row.codex_message_items.trim()) {
-              try {
-                const items = JSON.parse(row.codex_message_items);
-                if (Array.isArray(items) && items.length > 0) {
-                  for (let subIdx = 0; subIdx < items.length; subIdx++) {
-                    const it = items[subIdx];
-                    if (
-                      !it ||
-                      typeof it !== "object" ||
-                      (it.type ?? "message") !== "message" ||
-                      it.role !== "assistant"
-                    ) {
-                      continue;
-                    }
-                    handledViaCodexItems = true;
-                    const ic = it.content;
-                    const text =
-                      typeof ic === "string"
-                        ? ic
-                        : Array.isArray(ic)
-                          ? ic
-                              .map((p: any) =>
-                                p && typeof p === "object" && typeof p.text === "string"
-                                  ? p.text
-                                  : "",
-                              )
-                              .join("")
-                          : "";
-                    let rowIdStr = `hist_ast_${rowId}_${subIdx}`;
-                    let rolePos: string | undefined;
-                    if (isUncompacted) {
-                      const info = computeMsgId("assistant", msgPos, ic);
-                      rowIdStr = info.computedId;
-                      rolePos = info.rolePos;
-                    }
-                    msgPos += 1;
-                    if (text.trim()) {
-                      emitMessageSlot(
-                        {
-                          kind: "assistant",
-                          tool_name: "assistant",
-                          tool_call_id: "",
-                          computed_item_id: rowIdStr,
-                          ...(rolePos ? { msg_role_pos: rolePos } : {}),
-                          result_position: 0,
-                          manageable: isUncompacted && !profileMismatch,
-                          source: "display_only",
-                          summary_line: summaryLine(text),
-                          bytes_size: bytes(text),
-                          db_row_id: rowId,
-                          codex_sub_index: subIdx,
-                        },
-                        text,
-                        isFlaggedSummary,
-                      );
-                    }
-                  }
-                }
-              } catch {
-                handledViaCodexItems = false;
-              }
-            }
-            if (!handledViaCodexItems) {
-              if (isCodexMode) {
-                if (typeof row.content === "string" && row.content.length > 0) {
-                  const text = row.content;
-                  let rowIdStr = `hist_ast_${rowId}`;
-                  let rolePos: string | undefined;
-                  if (isUncompacted) {
-                    const wireContent = [{ text, type: "output_text" }];
-                    const info = computeMsgId("assistant", msgPos, wireContent);
-                    rowIdStr = info.computedId;
-                    rolePos = info.rolePos;
-                  }
-                  msgPos += 1;
-                  if (text.trim()) {
-                    emitMessageSlot(
-                      {
-                        kind: "assistant",
-                        tool_name: "assistant",
-                        tool_call_id: "",
-                        computed_item_id: rowIdStr,
-                        ...(rolePos ? { msg_role_pos: rolePos } : {}),
-                        result_position: 0,
-                        manageable: isUncompacted && !profileMismatch,
-                        source: "display_only",
-                        summary_line: summaryLine(text),
-                        bytes_size: bytes(text),
-                        db_row_id: rowId,
-                      },
-                      text,
-                      isFlaggedSummary,
-                    );
-                  }
-                }
-              } else {
-                const wireContent =
-                  typeof row.api_content === "string"
-                    ? row.api_content
-                    : typeof row.content === "string"
-                      ? row.content
-                      : "";
-                const text =
-                  typeof row.content === "string" && row.content.length > 0
-                    ? row.content
-                    : typeof row.api_content === "string"
-                      ? row.api_content
-                      : "";
-                let rowIdStr = `hist_ast_${rowId}`;
-                let rolePos: string | undefined;
-                if (isUncompacted) {
-                  const info = computeMsgId("assistant", msgPos, wireContent);
-                  rowIdStr = info.computedId;
-                  rolePos = info.rolePos;
-                }
-                msgPos += 1;
-                if (text.trim()) {
-                  emitMessageSlot(
-                    {
-                      kind: "assistant",
-                      tool_name: "assistant",
-                      tool_call_id: "",
-                      computed_item_id: rowIdStr,
-                      ...(rolePos ? { msg_role_pos: rolePos } : {}),
-                      result_position: 0,
-                      manageable: isUncompacted && !profileMismatch,
-                      source: "display_only",
-                      summary_line: summaryLine(text),
-                      bytes_size: bytes(text),
-                      db_row_id: rowId,
-                    },
-                    text,
-                    isFlaggedSummary,
-                  );
-                }
-              }
-            }
-            continue;
-          }
-
-          if (row.role !== "tool") continue;
-          const callId = (row.tool_call_id ?? "").trim();
-          if (seed && callId && !calls.has(callId) && knownCallIds.has(callId)) {
-            return forceFullRebuild();
-          }
-          const resultPos = callId ? (resultCounts.get(callId) ?? 0) : 0;
-          if (callId) {
-            resultCounts.set(callId, resultPos + 1);
-          }
-          const found = callId ? calls.get(callId) : undefined;
-          const toolName = row.tool_name || found?.name || "tool";
-          const text = row.content ?? "";
-          const textSize = bytes(text);
-
-          const slotIndex = slots.length;
-          slots.push({
-            kind: "tool",
-            tool_name: toolName,
-            tool_call_id: callId,
-            computed_item_id: `display_hermes_${rowId}`,
-            result_position: resultPos,
-            manageable: false,
-            source: "display_only",
-            summary_line: formatToolSummary(toolName, text) || `[${toolName}]`,
-            bytes_size: textSize,
-            db_row_id: rowId,
-            ...(found ? { assistant_row_id: found.assistantRowId } : {}),
-          });
-
-          if (
-            callId &&
-            found &&
-            found.rowOrdinal < ordinal &&
-            found.name === toolName &&
-            found.manageableCall &&
-            found.filteredDigest !== undefined
-          ) {
-            toolCandidates.push({
-              slotIndex,
-              callId,
-              toolName,
-              rowId,
-              rowOrdinal: ordinal,
-              resultPos,
-              byteSize: textSize,
-              contentSha: sha256(text),
-              found,
-            });
-          }
-        }
-
-        if (batch.length < HERMES_KEYSET_BATCH_SIZE) break;
-      }
-
-      // Apply MAX_HERMES_RECORD_BYTES / MAX_HERMES_RECORDS from newest to oldest.
-      let totalRecordBytes = seed?.acceptedBytes ?? 0;
-      let recordCount = seed?.acceptedCount ?? 0;
-      let recordsCapped = seed?.recordsCapped ?? false;
-      if (seed && recordsCapped && toolCandidates.length > 0) {
-        return forceFullRebuild();
-      }
-      const recordedCallIds = new Set<string>();
-      for (let i = profileMismatch ? -1 : toolCandidates.length - 1; i >= 0; i--) {
-        const candidate = toolCandidates[i];
-        if (
-          duplicate.has(candidate.callId) ||
-          resultCounts.get(candidate.callId) !== 1
-        ) {
-          continue;
-        }
-        if (recordedCallIds.has(candidate.callId)) continue;
-        if (
-          totalRecordBytes + candidate.byteSize <= MAX_HERMES_RECORD_BYTES &&
-          recordCount < MAX_HERMES_RECORDS
-        ) {
-          totalRecordBytes += candidate.byteSize;
-          recordCount += 1;
-          recordedCallIds.add(candidate.callId);
-          const slot = slots[candidate.slotIndex];
-          slot.computed_item_id = itemId(
-            effectiveScope,
-            candidate.callId,
-            candidate.contentSha,
-            candidate.found!.filteredDigest!,
-            candidate.resultPos,
-          );
-          slot.manageable = true;
-          slot.source = "unrecorded";
-        } else if (seed) {
-          return forceFullRebuild();
-        } else {
-          recordsCapped = true;
-        }
-      }
-
-      const pendingCalls: HermesPendingCall[] = [...calls.entries()]
-        .filter(([id]) => (resultCounts.get(id) ?? 0) === 0)
-        .map(([id, entry]) => ({ id, ...entry }));
-      const built: HermesTimelineIndex = {
-        requestedScope: scope,
-        effectiveScope,
+      const outcome = loadHermesIndexFromCandidate({
         dbPath,
         dbProfile,
         profileMismatch,
+        scope,
+        profile,
+        sessionId,
+        branch,
+        candidates,
+        cached,
+        forceFull: Boolean(options?.forceFull),
+        cacheKey,
         snapshot,
-        builtAt: seed?.builtAt ?? Date.now(),
-        apiMode,
-        usedTokens,
-        targetSessionId,
-        candidatePaths: candidates.map((path) => resolve(path)),
-        maxRowId: scanEndId,
-        lastSummaryId,
-        prefixStats: readHermesPrefixStats(db, targetSessionId, scanEndId),
-        msgPos,
-        rowOrdinal,
-        pendingCalls,
-        knownCallIds: [...knownCallIds],
-        duplicateCallIds: [...duplicate],
-        canonicalSummaryKey,
-        canonicalSummarySlotIdx,
-        slots,
-        chunkAuthoritative: true,
-        recordsCapped,
-        estimatedBytes:
-          estimateHermesIndexBytes(slots) +
-          knownCallIds.size * 48 +
-          pendingCalls.length * 96,
-      };
-      setHermesIndexCache(cacheKey, built);
-      recordServerPerf({
-        op: "hermes_timeline_index",
-        duration_ms: performance.now() - started,
-        ok: true,
-        adapter: "hermes",
-        lane: "read",
-        cache_hit: false,
-        index_mode: seed ? "append" : "full",
-        row_count: built.slots.length,
-        index_bytes: built.estimatedBytes,
+        started,
+        matched,
       });
-      return { index: built };
+      if (outcome.kind === "index") return { index: outcome.index };
+      if (outcome.kind === "rebuild") {
+        return loadHermesTimelineIndex(home, scope, { forceFull: true });
+      }
     } catch (err) {
       if (err instanceof HistoryTooLargeError) {
-        recordServerPerf({
-          op: "hermes_timeline_index",
-          duration_ms: performance.now() - started,
-          ok: false,
-          error_code: sanitizeErrorCode(err),
-          adapter: "hermes",
-          lane: "read",
-          cache_hit: false,
-        });
+        recordHermesIndexPerf(started, false, false, { errorCode: sanitizeErrorCode(err) });
         throw err;
       }
-      if (matchedInThisDb && !matchedReadError) {
+      if (matched.value && !matchedReadError) {
         matchedReadError = {
           dbPath,
           dbProfile,
@@ -1987,25 +2523,11 @@ export function loadHermesTimelineIndex(
         };
       }
       // Ignore unreadable or busy candidate DBs and try next candidate.
-    } finally {
-      try {
-        db?.close();
-      } catch {
-        // Ignore close errors.
-      }
     }
   }
 
   if (matchedReadError) {
-    recordServerPerf({
-      op: "hermes_timeline_index",
-      duration_ms: performance.now() - started,
-      ok: false,
-      error_code: "history_read_error",
-      adapter: "hermes",
-      lane: "read",
-      cache_hit: false,
-    });
+    recordHermesIndexPerf(started, false, false, { errorCode: "history_read_error" });
     return {
       index: null,
       readError: matchedReadError.error,
@@ -2176,30 +2698,8 @@ export function hydrateHermesRows(
   const getToolArgs = (assistantRowId: number, callId: string): unknown => {
     let callMap = parsedCallsByAssistantId.get(assistantRowId);
     if (!callMap) {
-      callMap = new Map<string, unknown>();
+      callMap = parseAssistantToolCallArgs(rowsById.get(assistantRowId)?.tool_calls ?? null);
       parsedCallsByAssistantId.set(assistantRowId, callMap);
-      const aRow = rowsById.get(assistantRowId);
-      if (aRow && typeof aRow.tool_calls === "string" && aRow.tool_calls.trim()) {
-        try {
-          const parsedCalls = JSON.parse(aRow.tool_calls);
-          if (Array.isArray(parsedCalls)) {
-            for (const entry of parsedCalls) {
-              const rawCid =
-                typeof entry?.call_id === "string" && entry.call_id.trim()
-                  ? entry.call_id
-                  : typeof entry?.id === "string"
-                    ? entry.id
-                    : "";
-              const cid = rawCid.trim();
-              if (cid && !callMap.has(cid)) {
-                callMap.set(cid, parseCallArguments(entry?.function?.arguments ?? {}));
-              }
-            }
-          }
-        } catch {
-          // Ignore malformed tool_calls.
-        }
-      }
     }
     return callMap.get(callId);
   };
@@ -2293,55 +2793,8 @@ export function searchHermesIndex(
   }
 
   if (toolInputChecks.length > 0) {
-    const assistantIds = [...new Set(toolInputChecks.map((idx) => overlaidSlots[idx].assistant_row_id!))];
-    let db: DatabaseSync | undefined;
-    try {
-      db = new DatabaseSync(index.dbPath, { readOnly: true });
-      const rowsById = fetchRowsByIds(db, assistantIds);
-      const parsedCalls = new Map<number, Map<string, unknown>>();
-      for (const idx of toolInputChecks) {
-        const slot = overlaidSlots[idx];
-        const aId = slot.assistant_row_id!;
-        let callMap = parsedCalls.get(aId);
-        if (!callMap) {
-          callMap = new Map<string, unknown>();
-          parsedCalls.set(aId, callMap);
-          const aRow = rowsById.get(aId);
-          if (aRow && typeof aRow.tool_calls === "string" && aRow.tool_calls.trim()) {
-            try {
-              const arr = JSON.parse(aRow.tool_calls);
-              if (Array.isArray(arr)) {
-                for (const entry of arr) {
-                  const rawCid =
-                    typeof entry?.call_id === "string" && entry.call_id.trim()
-                      ? entry.call_id
-                      : typeof entry?.id === "string"
-                        ? entry.id
-                        : "";
-                  const cid = rawCid.trim();
-                  if (cid && !callMap.has(cid)) {
-                    callMap.set(cid, parseCallArguments(entry?.function?.arguments ?? {}));
-                  }
-                }
-              }
-            } catch {
-              // Ignore malformed JSON.
-            }
-          }
-        }
-        const args = callMap.get(slot.tool_call_id);
-        if (args !== undefined && preview(args).toLowerCase().includes(q)) {
-          matched.add(idx);
-        }
-      }
-    } catch {
-      // Ignore DB read issues during search fallback.
-    } finally {
-      try {
-        db?.close();
-      } catch {
-        // Ignore close errors.
-      }
+    for (const idx of findHermesToolInputMatches(index, overlaidSlots, toolInputChecks, query)) {
+      matched.add(idx);
     }
   }
 
@@ -2478,72 +2931,7 @@ export function loadHermesTimeline(
   const overlaid = applyHermesOverlay(index, storedItems, storedUnits);
   const rows = hydrateHermesRows(index, overlaid);
 
-  const records = new Map<string, HermesExtendedRecord>();
-  const recordEligibleSlots = index.slots.filter(
-    (s) => s.kind === "tool" && s.source === "unrecorded" && s.assistant_row_id !== undefined,
-  );
-  if (recordEligibleSlots.length > 0) {
-    const ids = new Set<number>();
-    for (const s of recordEligibleSlots) {
-      ids.add(s.db_row_id);
-      ids.add(s.assistant_row_id!);
-    }
-    let db: DatabaseSync | undefined;
-    try {
-      db = new DatabaseSync(index.dbPath, { readOnly: true });
-      const rowsById = fetchRowsByIds(db, [...ids]);
-      const callArgsByAssistantId = new Map<number, Map<string, unknown>>();
-      for (const s of recordEligibleSlots) {
-        let cmap = callArgsByAssistantId.get(s.assistant_row_id!);
-        if (!cmap) {
-          cmap = new Map();
-          callArgsByAssistantId.set(s.assistant_row_id!, cmap);
-          const aRow = rowsById.get(s.assistant_row_id!);
-          if (aRow && typeof aRow.tool_calls === "string") {
-            try {
-              const arr = JSON.parse(aRow.tool_calls);
-              if (Array.isArray(arr)) {
-                for (const entry of arr) {
-                  const rawCid =
-                    typeof entry?.call_id === "string" && entry.call_id.trim()
-                      ? entry.call_id
-                      : typeof entry?.id === "string"
-                        ? entry.id
-                        : "";
-                  const cid = rawCid.trim();
-                  if (cid && !cmap.has(cid)) {
-                    cmap.set(cid, entry?.function?.arguments ?? {});
-                  }
-                }
-              }
-            } catch {
-              // Ignore malformed tool_calls.
-            }
-          }
-        }
-        const toolRow = rowsById.get(s.db_row_id);
-        const filtered = hermesFilterInvocation(s.tool_name, cmap.get(s.tool_call_id));
-        if (!toolRow || !filtered) continue;
-        const text = toolRow.content ?? "";
-        records.set(s.tool_call_id, {
-          call_id: s.tool_call_id,
-          content: text,
-          content_sha256: sha256(text),
-          invocation: filtered.invocation,
-          invocation_digest: invocationDigest(filtered.invocation, filtered.omitted),
-          result_position: s.result_position,
-          status: "ok",
-          ...(filtered.omitted ? { options_omitted: true } : {}),
-        });
-      }
-    } finally {
-      try {
-        db?.close();
-      } catch {
-        // Ignore close errors.
-      }
-    }
-  }
+  const records = buildHermesExtendedRecords(index);
 
   const history: History = {
     messages: [],
