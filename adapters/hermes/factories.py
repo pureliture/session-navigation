@@ -1063,121 +1063,33 @@ def make_manage_handler(state: PluginState) -> Callable[..., str]:
             return _manage_error_response("not_found")
         _refresh_registration(state, scope)
         params = args if isinstance(args, dict) else {}
-        want = params.get("tool_call_ids")
-        if want is None or want == []:
-            return _manage_error_response("tool_call_ids_required")
-        if not isinstance(want, list) or not all(isinstance(x, str) and x.strip() for x in want):
-            return _manage_error_response("invalid_tool_call_ids")
-        action = params.get("action", "auto")
-        if action not in ("auto", "hide", "summarize"):
-            return _manage_error_response("invalid_action")
-        keep_lines = params.get("keep_lines")
-        if keep_lines == []:
-            keep_lines = None
-        if keep_lines is not None and action != "hide":
-            return _manage_error_response("invalid_keep_lines_action")
-        if action == "summarize" and state.summarizer is None:
-            return _manage_error_response("summarizer_unavailable")
-        results: list[dict[str, Any]] = []
+        want, action, keep_lines, param_error = _validate_manage_params(
+            params, state.summarizer is not None
+        )
+        if param_error is not None:
+            return _manage_error_response(param_error)
         entries = state.store.entries(scope.scope_key())
-        known_ids = set(entry.call_id for entry in entries)
-        resolved_ids = []
-        for requested_id in dict.fromkeys(want):
-            actual_id = requested_id
-            if requested_id not in known_ids and len(requested_id) >= 28:
-                matches = [candidate for candidate in known_ids if candidate.startswith(requested_id)]
-                if len(matches) == 1:
-                    actual_id = matches[0]
-            resolved_ids.append(actual_id)
-        wanted_ids = list(dict.fromkeys(resolved_ids))
-        sequence_summaries: dict[str, str] = {}
-        sequence_failure: str | None = None
-        sequence_report: dict[str, Any] | None = None
-        sequence_run = False
-        deadline = time.monotonic() + (AUTO_SUMMARY_DEADLINE_SECONDS if action == "auto" else SUMMARIZE_DEADLINE_SECONDS)
+        wanted_ids = _resolve_requested_ids(want, {entry.call_id for entry in entries})
+        deadline = time.monotonic() + (
+            AUTO_SUMMARY_DEADLINE_SECONDS if action == "auto" else SUMMARIZE_DEADLINE_SECONDS
+        )
         use_sequence = (
             action in ("summarize", "auto")
             and state.summarizer is not None
             and callable(getattr(state.summarizer, "summarize_sequence", None))
         )
-        eligible_by_id: dict[str, Any] = {}
-        ordered_entries: list[Any] = []
-        selected_ids: set[str] = set()
-        selection_reasons: dict[str, str] = {}
-        if action in ("summarize", "auto"):
-            for call_id in wanted_ids:
-                matches = state.store.lookup(scope.scope_key(), call_id)
-                if matches and _cleanup_error(state, scope, matches[0]) is None:
-                    eligible_by_id[call_id] = matches[0]
-            ordered_entries = [
-                entry
-                for entry in entries
-                if entry.call_id in eligible_by_id
-            ]
-            recovery_ids: set[str] = set()
-            if action == "auto" and use_sequence and getattr(state.summarizer, "accepts_budget", False):
-                now = time.monotonic()
-                recovery_ids = {
-                    call_id
-                    for call_id, (error, expires_at) in state.cleanup_rejections.get(scope.scope_key(), {}).items()
-                    if error in _SUMMARY_RECOVERABLE_REJECTIONS and expires_at <= now and call_id in eligible_by_id
-                }
-            summary_gate = None
-            if action == "auto":
-                if state.summarizer is None:
-                    summary_gate = "summary_unavailable"
-                else:
-                    prompt_tokens, window = state.usage.context_usage(scope.session_id)
-                    if not (prompt_tokens and window and prompt_tokens / window >= AUTO_SUMMARY_MIN_UTILIZATION):
-                        summary_gate = "low_context_pressure"
-                if summary_gate is None and not (
-                    callable(getattr(state.summarizer, "summarize_sequence", None))
-                    and getattr(state.summarizer, "accepts_budget", False)
-                ):
-                    summary_gate = "summary_unavailable"
-            selected_ids, selection_reasons = _select_summary_targets(
-                action, ordered_entries, summary_gate, gate_exempt_ids=recovery_ids,
-            )
+        ordered_entries, selected_ids, selection_reasons = _manage_summary_selection(
+            state, scope, action, wanted_ids, entries, use_sequence
+        )
+        sequence_summaries: dict[str, str] = {}
+        sequence_failure: str | None = None
+        sequence_report: dict[str, Any] | None = None
+        sequence_run = False
         if use_sequence:
-            from .allowlist import AdapterRejected, filter_invocation
+            sequence_summaries, sequence_failure, sequence_report, sequence_run = _run_manage_sequence(
+                state, scope, action, deadline, ordered_entries, selected_ids
+            )
 
-            seq_steps: list[dict[str, Any]] = []
-            for entry in ordered_entries:
-                if entry.call_id not in selected_ids:
-                    continue
-                try:
-                    inv, _ = filter_invocation(entry.tool_name, entry.raw_arguments)
-                except AdapterRejected:
-                    continue
-                seq_steps.append({
-                    "call_id": entry.call_id,
-                    "tool_name": entry.tool_name,
-                    "invocation": inv,
-                    "content": entry.content,
-                })
-            if seq_steps:
-                sequence_run = True
-                if getattr(state.summarizer, "accepts_budget", False):
-                    sequence_report = {}
-                    sequence_summaries, sequence_failure = state.summarizer.summarize_sequence(
-                        seq_steps, action=action, scope_key=scope.scope_key(),
-                        deadline=deadline, report=sequence_report,
-                        token_budget=AUTO_SUMMARY_TOKEN_BUDGET if action == "auto" else None,
-                    )
-                else:
-                    sequence_summaries, sequence_failure = state.summarizer.summarize_sequence(
-                        seq_steps, action=action, scope_key=scope.scope_key()
-                    )
-        def _fmt_byte_pair(post_b: int, pre_b: int) -> str:
-            post = max(0, post_b)
-            pre = max(0, pre_b)
-            if pre < 1024 and post < 1024:
-                return f"{post}/{pre} B"
-            pre_kib = f"{pre / 1024:.1f}"
-            if post == 0:
-                return f"0/{pre_kib} KiB"
-            post_kib = post / 1024
-            return f"<0.1/{pre_kib} KiB" if post_kib < 0.05 else f"{post_kib:.1f}/{pre_kib} KiB"
         def _item_metrics(target_entry: Any, saved_id: str) -> dict[str, Any]:
             stored_item = state.engine.store.get(scope, saved_id)
             pre_b = len(target_entry.content.encode("utf-8"))
@@ -1192,7 +1104,7 @@ def make_manage_handler(state: PluginState) -> Callable[..., str]:
                 "mode": mode,
                 "compacted_bytes": post_b,
                 "original_bytes": pre_b,
-                "size": _fmt_byte_pair(post_b, pre_b),
+                "size": _format_byte_pair(post_b, pre_b),
             }
 
         def _rule_row(entry: Any, hide_reason: str | None = None) -> dict[str, Any]:
@@ -1225,188 +1137,355 @@ def make_manage_handler(state: PluginState) -> Callable[..., str]:
                 return "summary_unverified"
             return "summary_error"
 
-        for call_id in wanted_ids:
+        def _sequence_row(entry: Any) -> dict[str, Any]:
+            seq_text = sequence_summaries.get(entry.call_id)
+            if seq_text:
+                ok_seq, err_seq, item_id = _apply_sequence_summary_for_manage(
+                    state, scope, entry, seq_text
+                )
+                if ok_seq and item_id is not None:
+                    return {
+                        "tool_call_id": entry.call_id,
+                        "ok": True,
+                        "item_id": item_id,
+                        **_item_metrics(entry, item_id),
+                    }
+                if action == "summarize":
+                    return {
+                        "tool_call_id": entry.call_id,
+                        "tool_name": entry.tool_name,
+                        "ok": False,
+                        "error": err_seq or "verification_failed",
+                    }
+                return _rule_row(entry, _auto_sequence_reason(entry.call_id, err_seq))
+            if action == "summarize":
+                return {
+                    "tool_call_id": entry.call_id,
+                    "tool_name": entry.tool_name,
+                    "ok": False,
+                    "error": sequence_failure or "summarizer_unavailable",
+                }
+            if entry.call_id in selected_ids:
+                return _rule_row(entry, _auto_sequence_reason(entry.call_id))
+            return _rule_row(entry)
+
+        def _summarizer_row(entry: Any) -> dict[str, Any]:
+            if time.monotonic() >= deadline:
+                if action == "summarize":
+                    return {
+                        "tool_call_id": entry.call_id,
+                        "tool_name": entry.tool_name,
+                        "ok": False,
+                        "error": "summary_deadline",
+                    }
+                return _rule_row(entry, "summary_deadline")
+            if state.summarizer is not None and hasattr(state.summarizer, "current_scope_key"):
+                state.summarizer.current_scope_key = scope.scope_key()
+            outcome = _engine_summarize(
+                state.engine, state.store, scope, entry.call_id, state.summarizer
+            )
+            if outcome.ok and outcome.plan is not None:
+                item_id = outcome.plan.item_id
+                state.presentations.record_compacted(
+                    scope.scope_key(), item_id, len(entry.content.encode("utf-8"))
+                )
+                return {
+                    "tool_call_id": entry.call_id,
+                    "ok": True,
+                    "item_id": item_id,
+                    **_item_metrics(entry, item_id),
+                }
+            if action == "summarize":
+                return {
+                    "tool_call_id": entry.call_id,
+                    "tool_name": entry.tool_name,
+                    "ok": False,
+                    "error": outcome.error or "not_found",
+                }
+            reason = "summary_unverified" if outcome.error == "verification_failed" else "summary_error"
+            return _rule_row(entry, reason)
+
+        def _entry_row(call_id: str) -> dict[str, Any]:
             matches = state.store.lookup(scope.scope_key(), call_id)
             error = _cleanup_error(state, scope, matches[0]) if matches else "not_found"
             if error is not None:
                 failed_row: dict[str, Any] = {"tool_call_id": call_id, "ok": False, "error": error}
                 if matches and matches[0].tool_name:
                     failed_row["tool_name"] = matches[0].tool_name
-                results.append(failed_row)
-                continue
+                return failed_row
             entry = matches[0]
-            use_summarizer = action == "summarize" or (action == "auto" and state.summarizer is not None)
-            item_id: str | None = None
             if action == "auto" and call_id in selection_reasons:
-                results.append(_rule_row(entry, selection_reasons[call_id]))
-                continue
+                return _rule_row(entry, selection_reasons[call_id])
             if use_sequence:
-                seq_text = sequence_summaries.get(entry.call_id)
-                if seq_text:
-                    ok_seq, err_seq, item_id = _apply_sequence_summary_for_manage(
-                        state, scope, entry, seq_text
-                    )
-                    if ok_seq and item_id is not None:
-                        results.append({
-                            "tool_call_id": entry.call_id,
-                            "ok": True,
-                            "item_id": item_id,
-                            **_item_metrics(entry, item_id),
-                        })
-                        continue
-                    if action == "summarize":
-                        results.append({
-                            "tool_call_id": entry.call_id,
-                            "tool_name": entry.tool_name,
-                            "ok": False,
-                            "error": err_seq or "verification_failed",
-                        })
-                        continue
-                    results.append(_rule_row(entry, _auto_sequence_reason(entry.call_id, err_seq)))
-                    continue
-                if action == "summarize":
-                    results.append({
-                        "tool_call_id": entry.call_id,
-                        "tool_name": entry.tool_name,
-                        "ok": False,
-                        "error": sequence_failure or "summarizer_unavailable",
-                    })
-                    continue
-                if entry.call_id in selected_ids:
-                    results.append(_rule_row(entry, _auto_sequence_reason(entry.call_id)))
-                    continue
-            elif use_summarizer:
-                if time.monotonic() >= deadline:
-                    if action == "summarize":
-                        results.append({
-                            "tool_call_id": entry.call_id,
-                            "tool_name": entry.tool_name,
-                            "ok": False,
-                            "error": "summary_deadline",
-                        })
-                    else:
-                        results.append(_rule_row(entry, "summary_deadline"))
-                    continue
-                if state.summarizer is not None and hasattr(state.summarizer, "current_scope_key"):
-                    state.summarizer.current_scope_key = scope.scope_key()
-                outcome = _engine_summarize(
-                    state.engine, state.store, scope, entry.call_id, state.summarizer)
-                if outcome.ok and outcome.plan is not None:
-                    item_id = outcome.plan.item_id
-                    state.presentations.record_compacted(
-                        scope.scope_key(), item_id, len(entry.content.encode("utf-8")))
-                    results.append({
-                        "tool_call_id": entry.call_id,
-                        "ok": True,
-                        "item_id": item_id,
-                        **_item_metrics(entry, item_id),
-                    })
-                    continue
-                if action == "summarize":
-                    results.append({
-                        "tool_call_id": entry.call_id,
-                        "tool_name": entry.tool_name,
-                        "ok": False,
-                        "error": outcome.error or "not_found",
-                    })
-                    continue
-                reason = "summary_unverified" if outcome.error == "verification_failed" else "summary_error"
-                results.append(_rule_row(entry, reason))
-                continue
-            results.append(_rule_row(entry))
-        for row in results:
-            if row.get("ok") is not False:
-                continue
-            error = row.get("error")
-            if not isinstance(error, str) or error not in _KNOWN_MANAGE_ROW_ERRORS:
-                error = "request_failed"
-                row["error"] = error
-            row["retryable"] = error in _RETRYABLE_CLEANUP_ERRORS
-            row["cause"] = "unknown_id" if error == "not_found" else error
-        scope_rejections = state.cleanup_rejections.get(scope.scope_key())
-        if scope_rejections:
-            for row in results:
-                if row.get("ok"):
-                    scope_rejections.pop(row["tool_call_id"], None)
-        if action == "auto":
-            for row in results:
-                error = row.get("error")
-                if row.get("ok") or not (error == "protected_error" or error in _SUMMARY_RECOVERABLE_REJECTIONS):
-                    continue
-                expires_at = (
-                    time.monotonic() + VERIFICATION_REJECTION_TTL_SECONDS
-                    if error in _SUMMARY_RECOVERABLE_REJECTIONS
-                    else float("inf")
-                )
-                state.cleanup_rejections.setdefault(scope.scope_key(), {})[row["tool_call_id"]] = (error, expires_at)
-        applied_rows = [r for r in results if r.get("ok")]
-        skipped_rows = [
-            r for r in results
-            if not r.get("ok") and (r.get("skipped") is True or r.get("error") in _MANAGE_SKIP_CODES)
-        ]
-        skipped_ids = {id(r) for r in skipped_rows}
-        failed_rows = [r for r in results if not r.get("ok") and id(r) not in skipped_ids]
-        for row in skipped_rows:
-            row["skipped"] = True
-        applied = len(applied_rows)
-        skipped = len(skipped_rows)
-        if applied > 0:
-            _guarded_register(state, scope, True)
-        failed = len(failed_rows)
-        total_post = sum(int(r.get("compacted_bytes", 0)) for r in applied_rows)
-        total_pre = sum(int(r.get("original_bytes", 0)) for r in applied_rows)
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        for row in failed_rows:
-            log_manage_context_error(
-                logger,
-                code=row.get("error"),
-                tool="batch",
-                mode=action,
-                duration_ms=elapsed_ms,
-                session_id=session_id,
-            )
-        status = "success" if not failed else ("partial_success" if applied else "failed")
-        payload: dict[str, Any] = {
-            "ok": failed == 0,
-            "status": status,
-            "applied": applied,
-            "skipped": skipped,
-            "failed": failed,
-            "compacted_bytes": total_post,
-            "original_bytes": total_pre,
-            "items": results,
-        }
-        if applied > 0:
-            payload["size"] = _fmt_byte_pair(total_post, total_pre)
-        summarized = sum(1 for row in applied_rows if row.get("mode") == "summarize")
-        hidden = sum(1 for row in applied_rows if row.get("mode") == "hide")
-        payload["summarized"] = summarized
-        payload["hidden"] = hidden
-        reason_counts: dict[str, int] = {}
-        for row in applied_rows:
-            value = row.get("hide_reason")
-            if isinstance(value, str):
-                reason_counts[value] = reason_counts.get(value, 0) + 1
-        if reason_counts:
-            payload["hide_reasons"] = dict(sorted(reason_counts.items()))
-        if sequence_run and sequence_report is not None:
-            payload["llm_calls"] = sequence_report.get("llm_calls", 0)
-            payload["llm_tokens"] = sequence_report.get("llm_tokens", 0)
-        payload["elapsed_ms"] = elapsed_ms
-        log_event(
-            logger, "manage", action=action, requested=len(wanted_ids),
-            status=status, retryable_failed=sum(1 for row in failed_rows if row.get("retryable") is True),
-            applied=applied, skipped=skipped, failed=failed, summarized=summarized, hidden=hidden,
-            hide_reasons=_compact_code_counts(applied_rows, "hide_reason"),
-            errors=_compact_code_counts(failed_rows, "error"),
-            original_bytes=total_pre, compacted_bytes=total_post,
-            llm_calls=(sequence_report.get("llm_calls", 0) if sequence_report is not None else 0),
-            llm_tokens=(sequence_report.get("llm_tokens", 0) if sequence_report is not None else 0),
-            elapsed_ms=elapsed_ms,
+                return _sequence_row(entry)
+            if action == "summarize" or (action == "auto" and state.summarizer is not None):
+                return _summarizer_row(entry)
+            return _rule_row(entry)
+
+        results = [_entry_row(call_id) for call_id in wanted_ids]
+        _normalize_manage_rows(results)
+        _update_cleanup_rejections(state, scope, action, results)
+        return _finalize_manage_payload(
+            state, scope, action, session_id, started, wanted_ids, results,
+            sequence_run, sequence_report,
         )
-        return _dump(payload)
 
     return _track_mutation(state, manage_context, telemetry_tool="manage_context", telemetry_mode="auto")
+
+
+def _validate_manage_params(
+    params: dict[str, Any], has_summarizer: bool
+) -> tuple[list[str], str, list[str] | None, str | None]:
+    """Validate manage_context arguments; the last element is an error code."""
+    want = params.get("tool_call_ids")
+    if want is None or want == []:
+        return [], "auto", None, "tool_call_ids_required"
+    if not isinstance(want, list) or not all(isinstance(x, str) and x.strip() for x in want):
+        return [], "auto", None, "invalid_tool_call_ids"
+    action = params.get("action", "auto")
+    if action not in ("auto", "hide", "summarize"):
+        return [], "auto", None, "invalid_action"
+    keep_lines = params.get("keep_lines")
+    if keep_lines == []:
+        keep_lines = None
+    if keep_lines is not None and action != "hide":
+        return [], action, None, "invalid_keep_lines_action"
+    if action == "summarize" and not has_summarizer:
+        return [], action, None, "summarizer_unavailable"
+    return want, action, keep_lines, None
+
+
+def _resolve_requested_ids(want: list[str], known_ids: set[str]) -> list[str]:
+    """Expand unique 28+ character id prefixes, preserving request order."""
+    resolved_ids = []
+    for requested_id in dict.fromkeys(want):
+        actual_id = requested_id
+        if requested_id not in known_ids and len(requested_id) >= 28:
+            matches = [candidate for candidate in known_ids if candidate.startswith(requested_id)]
+            if len(matches) == 1:
+                actual_id = matches[0]
+        resolved_ids.append(actual_id)
+    return list(dict.fromkeys(resolved_ids))
+
+
+def _manage_summary_gate(
+    state: PluginState, action: str, scope: Scope, use_sequence: bool
+) -> str | None:
+    """Return why auto-summary is unavailable, or None when it may run."""
+    if action != "auto":
+        return None
+    if state.summarizer is None:
+        return "summary_unavailable"
+    prompt_tokens, window = state.usage.context_usage(scope.session_id)
+    if not (prompt_tokens and window and prompt_tokens / window >= AUTO_SUMMARY_MIN_UTILIZATION):
+        return "low_context_pressure"
+    if not (
+        callable(getattr(state.summarizer, "summarize_sequence", None))
+        and getattr(state.summarizer, "accepts_budget", False)
+    ):
+        return "summary_unavailable"
+    return None
+
+
+def _manage_summary_selection(
+    state: PluginState,
+    scope: Scope,
+    action: str,
+    wanted_ids: list[str],
+    entries: list[Any],
+    use_sequence: bool,
+) -> tuple[list[Any], set[str], dict[str, str]]:
+    """Pick summarize targets and their skip reasons for this manage request."""
+    if action not in ("summarize", "auto"):
+        return [], set(), {}
+    eligible_by_id: dict[str, Any] = {}
+    for call_id in wanted_ids:
+        matches = state.store.lookup(scope.scope_key(), call_id)
+        if matches and _cleanup_error(state, scope, matches[0]) is None:
+            eligible_by_id[call_id] = matches[0]
+    ordered_entries = [entry for entry in entries if entry.call_id in eligible_by_id]
+    recovery_ids: set[str] = set()
+    if action == "auto" and use_sequence and getattr(state.summarizer, "accepts_budget", False):
+        now = time.monotonic()
+        recovery_ids = {
+            call_id
+            for call_id, (error, expires_at) in state.cleanup_rejections.get(scope.scope_key(), {}).items()
+            if error in _SUMMARY_RECOVERABLE_REJECTIONS and expires_at <= now and call_id in eligible_by_id
+        }
+    selected_ids, selection_reasons = _select_summary_targets(
+        action, ordered_entries, _manage_summary_gate(state, action, scope, use_sequence),
+        gate_exempt_ids=recovery_ids,
+    )
+    return ordered_entries, selected_ids, selection_reasons
+
+
+def _run_manage_sequence(
+    state: PluginState,
+    scope: Scope,
+    action: str,
+    deadline: float,
+    ordered_entries: list[Any],
+    selected_ids: set[str],
+) -> tuple[dict[str, str], str | None, dict[str, Any] | None, bool]:
+    """Build sequence steps and run the model's sequence summarizer once."""
+    from .allowlist import AdapterRejected, filter_invocation
+
+    seq_steps: list[dict[str, Any]] = []
+    for entry in ordered_entries:
+        if entry.call_id not in selected_ids:
+            continue
+        try:
+            inv, _ = filter_invocation(entry.tool_name, entry.raw_arguments)
+        except AdapterRejected:
+            continue
+        seq_steps.append({
+            "call_id": entry.call_id,
+            "tool_name": entry.tool_name,
+            "invocation": inv,
+            "content": entry.content,
+        })
+    if not seq_steps:
+        return {}, None, None, False
+    if getattr(state.summarizer, "accepts_budget", False):
+        sequence_report: dict[str, Any] = {}
+        summaries, failure = state.summarizer.summarize_sequence(
+            seq_steps, action=action, scope_key=scope.scope_key(),
+            deadline=deadline, report=sequence_report,
+            token_budget=AUTO_SUMMARY_TOKEN_BUDGET if action == "auto" else None,
+        )
+        return summaries, failure, sequence_report, True
+    summaries, failure = state.summarizer.summarize_sequence(
+        seq_steps, action=action, scope_key=scope.scope_key()
+    )
+    return summaries, failure, None, True
+
+
+def _format_byte_pair(post_b: int, pre_b: int) -> str:
+    post = max(0, post_b)
+    pre = max(0, pre_b)
+    if pre < 1024 and post < 1024:
+        return f"{post}/{pre} B"
+    pre_kib = f"{pre / 1024:.1f}"
+    if post == 0:
+        return f"0/{pre_kib} KiB"
+    post_kib = post / 1024
+    return f"<0.1/{pre_kib} KiB" if post_kib < 0.05 else f"{post_kib:.1f}/{pre_kib} KiB"
+
+
+def _normalize_manage_rows(results: list[dict[str, Any]]) -> None:
+    """Map unknown row errors to request_failed and annotate retryability."""
+    for row in results:
+        if row.get("ok") is not False:
+            continue
+        error = row.get("error")
+        if not isinstance(error, str) or error not in _KNOWN_MANAGE_ROW_ERRORS:
+            error = "request_failed"
+            row["error"] = error
+        row["retryable"] = error in _RETRYABLE_CLEANUP_ERRORS
+        row["cause"] = "unknown_id" if error == "not_found" else error
+
+
+def _update_cleanup_rejections(
+    state: PluginState, scope: Scope, action: str, results: list[dict[str, Any]]
+) -> None:
+    """Clear resolved rejections and cache recoverable auto-summary failures."""
+    scope_rejections = state.cleanup_rejections.get(scope.scope_key())
+    if scope_rejections:
+        for row in results:
+            if row.get("ok"):
+                scope_rejections.pop(row["tool_call_id"], None)
+    if action != "auto":
+        return
+    for row in results:
+        error = row.get("error")
+        if row.get("ok") or not (error == "protected_error" or error in _SUMMARY_RECOVERABLE_REJECTIONS):
+            continue
+        expires_at = (
+            time.monotonic() + VERIFICATION_REJECTION_TTL_SECONDS
+            if error in _SUMMARY_RECOVERABLE_REJECTIONS
+            else float("inf")
+        )
+        state.cleanup_rejections.setdefault(scope.scope_key(), {})[row["tool_call_id"]] = (error, expires_at)
+
+
+def _finalize_manage_payload(
+    state: PluginState,
+    scope: Scope,
+    action: str,
+    session_id: str,
+    started: float,
+    wanted_ids: list[str],
+    results: list[dict[str, Any]],
+    sequence_run: bool,
+    sequence_report: dict[str, Any] | None,
+) -> str:
+    """Aggregate per-item rows, register capabilities, log, and render the reply."""
+    applied_rows = [r for r in results if r.get("ok")]
+    skipped_rows = [
+        r for r in results
+        if not r.get("ok") and (r.get("skipped") is True or r.get("error") in _MANAGE_SKIP_CODES)
+    ]
+    skipped_ids = {id(r) for r in skipped_rows}
+    failed_rows = [r for r in results if not r.get("ok") and id(r) not in skipped_ids]
+    for row in skipped_rows:
+        row["skipped"] = True
+    applied = len(applied_rows)
+    skipped = len(skipped_rows)
+    if applied > 0:
+        _guarded_register(state, scope, True)
+    failed = len(failed_rows)
+    total_post = sum(int(r.get("compacted_bytes", 0)) for r in applied_rows)
+    total_pre = sum(int(r.get("original_bytes", 0)) for r in applied_rows)
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    for row in failed_rows:
+        log_manage_context_error(
+            logger,
+            code=row.get("error"),
+            tool="batch",
+            mode=action,
+            duration_ms=elapsed_ms,
+            session_id=session_id,
+        )
+    status = "success" if not failed else ("partial_success" if applied else "failed")
+    payload: dict[str, Any] = {
+        "ok": failed == 0,
+        "status": status,
+        "applied": applied,
+        "skipped": skipped,
+        "failed": failed,
+        "compacted_bytes": total_post,
+        "original_bytes": total_pre,
+        "items": results,
+    }
+    if applied > 0:
+        payload["size"] = _format_byte_pair(total_post, total_pre)
+    summarized = sum(1 for row in applied_rows if row.get("mode") == "summarize")
+    hidden = sum(1 for row in applied_rows if row.get("mode") == "hide")
+    payload["summarized"] = summarized
+    payload["hidden"] = hidden
+    reason_counts: dict[str, int] = {}
+    for row in applied_rows:
+        value = row.get("hide_reason")
+        if isinstance(value, str):
+            reason_counts[value] = reason_counts.get(value, 0) + 1
+    if reason_counts:
+        payload["hide_reasons"] = dict(sorted(reason_counts.items()))
+    if sequence_run and sequence_report is not None:
+        payload["llm_calls"] = sequence_report.get("llm_calls", 0)
+        payload["llm_tokens"] = sequence_report.get("llm_tokens", 0)
+    payload["elapsed_ms"] = elapsed_ms
+    log_event(
+        logger, "manage", action=action, requested=len(wanted_ids),
+        status=status, retryable_failed=sum(1 for row in failed_rows if row.get("retryable") is True),
+        applied=applied, skipped=skipped, failed=failed, summarized=summarized, hidden=hidden,
+        hide_reasons=_compact_code_counts(applied_rows, "hide_reason"),
+        errors=_compact_code_counts(failed_rows, "error"),
+        original_bytes=total_pre, compacted_bytes=total_post,
+        llm_calls=(sequence_report.get("llm_calls", 0) if sequence_report is not None else 0),
+        llm_tokens=(sequence_report.get("llm_tokens", 0) if sequence_report is not None else 0),
+        elapsed_ms=elapsed_ms,
+    )
+    return _dump(payload)
 
 _PLUGIN_SECTIONS_START = "<!-- hermes-plugin-sections:start -->"
 _PLUGIN_SECTIONS_END = "<!-- hermes-plugin-sections:end -->"
@@ -2001,315 +2080,8 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
 
         try:
             if not _is_effectively_enabled(state, on_error=emit_middleware_error):
-                scope = scope_for(state, kwargs.get("session_id", ""))
-                try:
-                    registration, hidden_items, hidden_messages, hidden_scopes = _load_protection_state(state, scope)
-                except Exception as exc:
-                    # Reads failed: protection cannot see what is hidden, so
-                    # fail loudly (pending flag + raise) instead of blind.
-                    logger.error(
-                        "manage-context middleware cannot load hidden state: %s",
-                        type(exc).__name__,
-                    )
-                    state.db_error_pending = True
-                    raise
-                request = kwargs.get("request")
-                child = bool(
-                    scope is not None
-                    and (state.child_links.get(scope.session_id) or (registration and registration.get("parent_scope")))
-                )
-                if child and isinstance(request, dict):
-                    request = _child_request(request)
-                api_mode = kwargs.get("api_mode", "")
-                if not isinstance(api_mode, str):
-                    api_mode = ""
-                users = _request_users(api_mode, request) if isinstance(request, dict) else []
-                context_reason, _stop_reason = _context_decision(api_mode, request, users, child, kwargs) if isinstance(request, dict) else (None, None)
-                restricted = context_reason
-                if restricted is not None and scope is not None:
-                    state.usage.ignore_request(scope.session_id, kwargs.get("api_request_id"))
-                if scope is not None and isinstance(request, dict) and (hidden_items or hidden_messages):
-                    try:
-                        rewritten = _protection_only_rewrite(
-                            state,
-                            scope,
-                            api_mode,
-                            request,
-                            hidden_items,
-                            hidden_messages,
-                            hidden_scopes=hidden_scopes,
-                        )
-                    except Exception as exc:
-                        logger.error(
-                            "manage-context middleware protection rewrite failed: %s",
-                            type(exc).__name__,
-                        )
-                        state.db_error_pending = True
-                        raise
-                    # Registration is bookkeeping: a write failure (read-only,
-                    # locked, disk-full) must not skip the rewrite above.
-                    if restricted is None and (registration is not None or hidden_items or hidden_messages):
-                        _guarded_register(state, scope, False, on_error=emit_middleware_error)
-                    return rewritten
-                if scope is not None and restricted is None and (registration is not None or hidden_items or hidden_messages):
-                    _guarded_register(state, scope, False, on_error=emit_middleware_error)
-                if (
-                    scope is not None
-                    and not child
-                    and isinstance(request, dict)
-                ):
-                    stripped = copy.deepcopy(request)
-                    if _strip_supervision_text(stripped):
-                        return {"request": stripped, "source": SOURCE,
-                                "reason": "protection_only (supervision disabled)"}
-                if child and isinstance(request, dict):
-                    return {"request": request, "source": SOURCE}
-                return None
-            request = kwargs.get("request")
-            if not isinstance(request, dict):
-                return None
-            scope = scope_for(state, kwargs.get("session_id", ""))
-            if scope is None:
-                return {
-                    "request": copy.deepcopy(request),
-                    "source": SOURCE,
-                    "reason": "missing_session",
-                }
-            api_mode = kwargs.get("api_mode", "")
-            if not isinstance(api_mode, str):
-                api_mode = ""
-            registration = state.engine.store.adapter_session(scope)
-            child = bool(state.child_links.get(scope.session_id) or (registration and registration.get("parent_scope")))
-            if child:
-                request = _child_request(request)
-            users = _request_users(api_mode, request)
-            context_reason, stop_reason = _context_decision(api_mode, request, users, child, kwargs)
-            restricted = context_reason
-            if restricted is not None:
-                state.usage.ignore_request(scope.session_id, kwargs.get("api_request_id"))
-                log_event(
-                    logger, "restricted",
-                    level=logging.INFO if restricted in ("background_review", "denied") else logging.DEBUG,
-                    reason=restricted,
-                )
-            if restricted is None:
-                state.usage.record_messages(scope.session_id, message_keys(api_mode, request))
-            try:
-                raw_other_middlewares = state.count_middlewares()
-            except Exception:
-                raw_other_middlewares = None
-            other_middlewares: int | None = (
-                raw_other_middlewares
-                if type(raw_other_middlewares) is int and raw_other_middlewares >= 0
-                else None
-            )
-            supported = api_mode in SUPPORTED_API_MODES
-            # Registration is bookkeeping: guard its write so a read-only,
-            # locked, or full database cannot skip the rewrite below.
-            if restricted is None:
-                _guarded_register(state, scope, supported, on_error=emit_middleware_error)
-            step_started = time.monotonic()
-            try:
-                step_store = SessionTranscriptStore(max_sessions=1) if restricted is not None else state.store
-                step = _engine_step(state.engine, step_store, scope, api_mode, request,
-                                   publish_targets=supported and restricted is None,
-                                   summarizer=state.summarizer,
-                                   record_units=restricted is None)
-            except Exception as exc:
-                # Fail closed: the host sends the original request when
-                # middleware raises, so fall back to a protection-only rewrite
-                # from reads (which still work on read-only databases) instead.
-                emit_middleware_error(exc, (time.monotonic() - step_started) * 1000)
-                logger.error(
-                    "manage-context middleware step failed (%s); using protection-only fallback",
-                    type(exc).__name__,
-                )
-                state.db_error_pending = True
-                return _protection_only_fallback(
-                    state,
-                    scope,
-                    api_mode,
-                    request,
-                    strip_supervision=restricted in ("background_review", "denied"),
-                )
-            if isinstance(step.get("trace"), dict):
-                step["trace"]["other_middlewares"] = other_middlewares
-            applied = step["applied"]
-            skipped = step["skipped"]
-            reason = step["trace"].get("reason", "")
-            if reason == "db_error" or any(
-                    (isinstance(x, dict) and x.get("reason") == "db_error") for x in (skipped or [])):
-                # D9: the host swallows middleware exceptions and proceeds with the
-                # original (fail-open by host contract). There is no abort hook, so
-                # the request cannot be stopped here. Record the failure LOUDLY:
-                # error log + pending flag surfaced in list output + trace reason.
-                # Model-request fail-open (original preserved) is separate from
-                # persistence-failure reporting per spec D9.
-                emit_middleware_error("db_error", (time.monotonic() - step_started) * 1000)
-                logger.error("manage-context DB error during middleware: persistence failed, request proceeds with originals")
-                state.db_error_pending = True
-                fail_open = copy.deepcopy(request)
-                if restricted in ("background_review", "denied"):
-                    _strip_supervision_text(fail_open)
-                return {
-                    "request": fail_open,
-                    "source": SOURCE,
-                    "reason": "db_error_persistence_failed_request_fail_open",
-                    "pending": True,
-                }
-            if not reason:
-                reason = f"applied {len(applied)}, skipped {len(skipped)}"
-            other_middlewares_label = "unknown" if other_middlewares is None else str(other_middlewares)
-            logger.debug(
-                "manage-context middleware: %s (found %s, other_middlewares=%s)",
-                reason, step["trace"].get("found", 0), other_middlewares_label)
-            request_out = step["request"]
-            if isinstance(request_out, dict):
-                store = state.engine.store
-                if restricted is None:
-                    found = message_keys(api_mode, request_out)
-                    try:
-                        store.ensure_message_units(scope, [
-                            (key, role, hashlib.sha256(text.encode("utf-8")).hexdigest(), len(text))
-                            for key, role, _index, text in found])
-                    except Exception as exc:
-                        # Message-unit bookkeeping must not lose the rewrite above.
-                        emit_middleware_error(exc)
-                        logger.warning(
-                            "manage-context message-unit write failed (%s); continuing with rewritten request",
-                            type(exc).__name__,
-                        )
-                        state.db_error_pending = True
-                hidden: set[str] = set()
-                for cand in _scope_candidates(scope):
-                    hidden.update(store.hidden_message_keys(cand))
-                if hidden:
-                    request_out = drop_messages(api_mode, request_out, hidden)
-                if users and not child and restricted is None:
-                    try:
-                        entries = state.store.entries(scope.scope_key())
-                    except Exception as exc:
-                        logger.warning(
-                            "manage-context transcript read failed (%s); skipping reminder note",
-                            type(exc).__name__,
-                        )
-                        state.db_error_pending = True
-                        entries = []
-                    candidates = []
-                    for entry in reversed(entries):
-                        if _candidate_cleanup_error(state, scope, entry) is not None:
-                            continue
-                        index = entry.host_handle.get("index", -1)
-                        candidates.append({"tool_call_id": entry.call_id, "tool_name": entry.tool_name,
-                                           "hint": entry.raw_arguments.get("command") or entry.raw_arguments.get("path") or "",
-                                           "bytes_size": len(entry.content.encode()),
-                                           "turn": sum(i <= index for i, _text in users)})
-                    candidate_bytes = sum(
-                        item["bytes_size"] for item in candidates
-                        if type(item.get("bytes_size")) is int and item["bytes_size"] > 0
-                    )
-                    if stop_reason == "disabled":
-                        log_event(
-                            logger, "reminder", level=logging.DEBUG, fired=False,
-                            reason="disabled", eligible=len(candidates), bytes=candidate_bytes,
-                        )
-                    else:
-                        after_tool = False
-                        seq_len: int | None = None
-                        if api_mode == "chat_completions" and isinstance(request_out.get("messages"), list):
-                            seq = request_out["messages"]
-                            seq_len = len(seq)
-                            navigation_ids = navigation_call_ids(api_mode, request_out, _navigation_call)
-                            for m in reversed(seq):
-                                if not isinstance(m, dict) or m.get("role") != "tool":
-                                    break
-                                if m.get("tool_call_id") in navigation_ids:
-                                    after_tool = False
-                                    break
-                                after_tool = True
-                        elif isinstance(request_out.get("input"), list):
-                            seq = request_out["input"]
-                            seq_len = len(seq)
-                            navigation_ids = navigation_call_ids(api_mode, request_out, _navigation_call)
-                            for item in reversed(seq):
-                                if not isinstance(item, dict) or item.get("type") != "function_call_output":
-                                    break
-                                if item.get("call_id") in navigation_ids:
-                                    after_tool = False
-                                    break
-                                after_tool = True
-                        turn = f"{len(users)}:{hashlib.sha256(users[-1][1].encode()).hexdigest()}"
-                        prompt_tokens = state.usage.prompt_tokens(scope.session_id) or 0
-                        window = kwargs.get("context_length") or state.usage.context_window(scope.session_id)
-                        note, reminder_reason, reminder_total, reminder_bytes = state.reminders.note_with_reason(
-                            scope.scope_key(), turn,
-                            prompt_tokens,
-                            window,
-                            candidates, after_tool=after_tool, step_key=seq_len)
-                        if note is None:
-                            log_event(
-                                logger, "reminder", level=logging.DEBUG, fired=False,
-                                reason=reminder_reason, eligible=reminder_total, bytes=reminder_bytes,
-                            )
-                        if note:
-                            can_supervise = _can_add_supervision(request_out, api_mode, kwargs.get("turn_id"))
-                            intent = (
-                                _classify_cleanup_intent(state, users[-1][1], turn, scope.scope_key())
-                                if can_supervise
-                                else "unavailable"
-                            )
-                            if intent in ("defer", "restore"):
-                                log_event(
-                                    logger, "reminder", level=logging.DEBUG, fired=False,
-                                    reason=f"intent_{intent}", eligible=reminder_total, bytes=reminder_bytes,
-                                )
-                            else:
-                                allow_force = can_supervise and intent == "cleanup_allowed"
-                                request_out = copy.deepcopy(request_out)
-                                bridge = bool(allow_force and _deferred_manage_available(request_out.get("tools")))
-                                note_out = (
-                                    note
-                                    + '\n(Deferred bridge active: invoke tool_call with '
-                                    '{"calls":[{"name":"manage_context","arguments":{"tool_call_ids":[...],"action":"auto"}}]} '
-                                    '— action may be "hide", "summarize", or "auto".)'
-                                    if bridge
-                                    else note
-                                )
-                                note_appended = False
-                                if api_mode == "chat_completions" and isinstance(request_out.get("messages"), list):
-                                    request_out["messages"].append({"role": "user", "content": note_out})
-                                    note_appended = True
-                                elif isinstance(request_out.get("input"), list):
-                                    request_out["input"].append({"role": "user", "content": [{"type": "input_text", "text": note_out}]})
-                                    note_appended = True
-                                before_choice = copy.deepcopy(request_out.get("tool_choice"))
-                                forced = False
-                                if allow_force:
-                                    forced_out = _force_manage_tool_choice(request_out, api_mode)
-                                    forced = forced_out.get("tool_choice") != before_choice
-                                    request_out = forced_out
-                                utilization = None
-                                if type(prompt_tokens) is int and prompt_tokens > 0 and type(window) is int and window > 0:
-                                    utilization = int(100 * prompt_tokens / window)
-                                if note_appended:
-                                    log_event(
-                                        logger, "reminder", fired=True, eligible=reminder_total,
-                                        bytes=reminder_bytes, intent=intent, forced=forced,
-                                        bridge=bridge, utilization=utilization,
-                                    )
-                if restricted in ("background_review", "denied"):
-                    _strip_supervision_text(request_out)
-                elif not child and _can_add_supervision(request_out, api_mode, kwargs.get("turn_id")):
-                    request_out = _ensure_supervision_text(request_out, api_mode)
-                if restricted is None and not child:
-                    _log_prefix_event(state, scope, request_out)
-            if restricted is not None:
-                reason = f"{reason}; restricted_context={restricted}"
-            return {
-                "request": request_out,
-                "source": SOURCE,
-                "reason": reason,
-            }
+                return _paused_middleware_outcome(state, kwargs, emit_middleware_error)
+            return _enabled_middleware_outcome(state, kwargs, emit_middleware_error)
         except Exception as exc:
             emit_middleware_error(exc)
             logger.error("manage-context middleware DB error: %s", type(exc).__name__)
@@ -2319,6 +2091,422 @@ def make_middleware(state: PluginState) -> Callable[..., dict[str, Any] | None]:
                 pass
             raise
     return on_llm_request
+
+
+def _paused_middleware_outcome(
+    state: PluginState,
+    kwargs: dict[str, Any],
+    emit_error: Callable[[Any, int | float | None], None],
+) -> dict[str, Any] | None:
+    """Protection-only path when the adapter is paused or disabled."""
+    scope = scope_for(state, kwargs.get("session_id", ""))
+    try:
+        registration, hidden_items, hidden_messages, hidden_scopes = _load_protection_state(state, scope)
+    except Exception as exc:
+        # Reads failed: protection cannot see what is hidden, so
+        # fail loudly (pending flag + raise) instead of blind.
+        logger.error(
+            "manage-context middleware cannot load hidden state: %s",
+            type(exc).__name__,
+        )
+        state.db_error_pending = True
+        raise
+    request = kwargs.get("request")
+    child = bool(
+        scope is not None
+        and (state.child_links.get(scope.session_id) or (registration and registration.get("parent_scope")))
+    )
+    if child and isinstance(request, dict):
+        request = _child_request(request)
+    api_mode = kwargs.get("api_mode", "")
+    if not isinstance(api_mode, str):
+        api_mode = ""
+    users = _request_users(api_mode, request) if isinstance(request, dict) else []
+    context_reason, _stop_reason = (
+        _context_decision(api_mode, request, users, child, kwargs)
+        if isinstance(request, dict)
+        else (None, None)
+    )
+    restricted = context_reason
+    if restricted is not None and scope is not None:
+        state.usage.ignore_request(scope.session_id, kwargs.get("api_request_id"))
+    if scope is not None and isinstance(request, dict) and (hidden_items or hidden_messages):
+        try:
+            rewritten = _protection_only_rewrite(
+                state,
+                scope,
+                api_mode,
+                request,
+                hidden_items,
+                hidden_messages,
+                hidden_scopes=hidden_scopes,
+            )
+        except Exception as exc:
+            logger.error(
+                "manage-context middleware protection rewrite failed: %s",
+                type(exc).__name__,
+            )
+            state.db_error_pending = True
+            raise
+        # Registration is bookkeeping: a write failure (read-only,
+        # locked, disk-full) must not skip the rewrite above.
+        if restricted is None and (registration is not None or hidden_items or hidden_messages):
+            _guarded_register(state, scope, False, on_error=emit_error)
+        return rewritten
+    if scope is not None and restricted is None and (registration is not None or hidden_items or hidden_messages):
+        _guarded_register(state, scope, False, on_error=emit_error)
+    if (
+        scope is not None
+        and not child
+        and isinstance(request, dict)
+    ):
+        stripped = copy.deepcopy(request)
+        if _strip_supervision_text(stripped):
+            return {"request": stripped, "source": SOURCE,
+                    "reason": "protection_only (supervision disabled)"}
+    if child and isinstance(request, dict):
+        return {"request": request, "source": SOURCE}
+    return None
+
+
+def _other_middleware_count(state: PluginState) -> int | None:
+    """Return a non-negative middleware count, or None when unobserved."""
+    try:
+        raw_other_middlewares = state.count_middlewares()
+    except Exception:
+        return None
+    return (
+        raw_other_middlewares
+        if type(raw_other_middlewares) is int and raw_other_middlewares >= 0
+        else None
+    )
+
+
+def _db_error_middleware_outcome(
+    request: dict[str, Any], restricted: str | None
+) -> dict[str, Any]:
+    """Fail open with the original request while flagging the DB error."""
+    fail_open = copy.deepcopy(request)
+    if restricted in ("background_review", "denied"):
+        _strip_supervision_text(fail_open)
+    return {
+        "request": fail_open,
+        "source": SOURCE,
+        "reason": "db_error_persistence_failed_request_fail_open",
+        "pending": True,
+    }
+
+
+def _enabled_middleware_outcome(
+    state: PluginState,
+    kwargs: dict[str, Any],
+    emit_error: Callable[[Any, int | float | None], None],
+) -> dict[str, Any] | None:
+    """Full middleware pass while the adapter is enabled."""
+    request = kwargs.get("request")
+    if not isinstance(request, dict):
+        return None
+    scope = scope_for(state, kwargs.get("session_id", ""))
+    if scope is None:
+        return {
+            "request": copy.deepcopy(request),
+            "source": SOURCE,
+            "reason": "missing_session",
+        }
+    api_mode = kwargs.get("api_mode", "")
+    if not isinstance(api_mode, str):
+        api_mode = ""
+    registration = state.engine.store.adapter_session(scope)
+    child = bool(state.child_links.get(scope.session_id) or (registration and registration.get("parent_scope")))
+    if child:
+        request = _child_request(request)
+    users = _request_users(api_mode, request)
+    context_reason, stop_reason = _context_decision(api_mode, request, users, child, kwargs)
+    restricted = context_reason
+    if restricted is not None:
+        state.usage.ignore_request(scope.session_id, kwargs.get("api_request_id"))
+        log_event(
+            logger, "restricted",
+            level=logging.INFO if restricted in ("background_review", "denied") else logging.DEBUG,
+            reason=restricted,
+        )
+    else:
+        state.usage.record_messages(scope.session_id, message_keys(api_mode, request))
+    other_middlewares = _other_middleware_count(state)
+    supported = api_mode in SUPPORTED_API_MODES
+    # Registration is bookkeeping: guard its write so a read-only,
+    # locked, or full database cannot skip the rewrite below.
+    if restricted is None:
+        _guarded_register(state, scope, supported, on_error=emit_error)
+    step_started = time.monotonic()
+    try:
+        step_store = SessionTranscriptStore(max_sessions=1) if restricted is not None else state.store
+        step = _engine_step(state.engine, step_store, scope, api_mode, request,
+                           publish_targets=supported and restricted is None,
+                           summarizer=state.summarizer,
+                           record_units=restricted is None)
+    except Exception as exc:
+        # Fail closed: the host sends the original request when
+        # middleware raises, so fall back to a protection-only rewrite
+        # from reads (which still work on read-only databases) instead.
+        emit_error(exc, (time.monotonic() - step_started) * 1000)
+        logger.error(
+            "manage-context middleware step failed (%s); using protection-only fallback",
+            type(exc).__name__,
+        )
+        state.db_error_pending = True
+        return _protection_only_fallback(
+            state,
+            scope,
+            api_mode,
+            request,
+            strip_supervision=restricted in ("background_review", "denied"),
+        )
+    if isinstance(step.get("trace"), dict):
+        step["trace"]["other_middlewares"] = other_middlewares
+    applied = step["applied"]
+    skipped = step["skipped"]
+    reason = step["trace"].get("reason", "")
+    if reason == "db_error" or any(
+            (isinstance(x, dict) and x.get("reason") == "db_error") for x in (skipped or [])):
+        # D9: the host swallows middleware exceptions and proceeds with the
+        # original (fail-open by host contract). There is no abort hook, so
+        # the request cannot be stopped here. Record the failure LOUDLY:
+        # error log + pending flag surfaced in list output + trace reason.
+        # Model-request fail-open (original preserved) is separate from
+        # persistence-failure reporting per spec D9.
+        emit_error("db_error", (time.monotonic() - step_started) * 1000)
+        logger.error("manage-context DB error during middleware: persistence failed, request proceeds with originals")
+        state.db_error_pending = True
+        return _db_error_middleware_outcome(request, restricted)
+    if not reason:
+        reason = f"applied {len(applied)}, skipped {len(skipped)}"
+    other_middlewares_label = "unknown" if other_middlewares is None else str(other_middlewares)
+    logger.debug(
+        "manage-context middleware: %s (found %s, other_middlewares=%s)",
+        reason, step["trace"].get("found", 0), other_middlewares_label)
+    request_out = step["request"]
+    if isinstance(request_out, dict):
+        request_out = _postprocess_middleware_request(
+            state, scope, request_out, api_mode, kwargs, users, child,
+            restricted, stop_reason, emit_error,
+        )
+    if restricted is not None:
+        reason = f"{reason}; restricted_context={restricted}"
+    return {
+        "request": request_out,
+        "source": SOURCE,
+        "reason": reason,
+    }
+
+
+def _postprocess_middleware_request(
+    state: PluginState,
+    scope: Scope,
+    request_out: dict[str, Any],
+    api_mode: str,
+    kwargs: dict[str, Any],
+    users: list[tuple[int, str]],
+    child: bool,
+    restricted: str | None,
+    stop_reason: str | None,
+    emit_error: Callable[[Any, int | float | None], None],
+) -> dict[str, Any]:
+    """Drop hidden messages, add reminders/supervision, and log the prefix."""
+    store = state.engine.store
+    if restricted is None:
+        found = message_keys(api_mode, request_out)
+        try:
+            store.ensure_message_units(scope, [
+                (key, role, hashlib.sha256(text.encode("utf-8")).hexdigest(), len(text))
+                for key, role, _index, text in found])
+        except Exception as exc:
+            # Message-unit bookkeeping must not lose the rewrite above.
+            emit_error(exc)
+            logger.warning(
+                "manage-context message-unit write failed (%s); continuing with rewritten request",
+                type(exc).__name__,
+            )
+            state.db_error_pending = True
+    hidden: set[str] = set()
+    for cand in _scope_candidates(scope):
+        hidden.update(store.hidden_message_keys(cand))
+    if hidden:
+        request_out = drop_messages(api_mode, request_out, hidden)
+    if users and not child and restricted is None:
+        request_out = _append_reminder_note(
+            state, scope, kwargs, api_mode, request_out, users, stop_reason
+        )
+    if restricted in ("background_review", "denied"):
+        _strip_supervision_text(request_out)
+    elif not child and _can_add_supervision(request_out, api_mode, kwargs.get("turn_id")):
+        request_out = _ensure_supervision_text(request_out, api_mode)
+    if restricted is None and not child:
+        _log_prefix_event(state, scope, request_out)
+    return request_out
+
+
+def _reminder_candidates(
+    state: PluginState, scope: Scope, entries: list[Any], users: list[tuple[int, str]]
+) -> list[dict[str, Any]]:
+    """Collect cleanup candidates newest first with their turn numbers."""
+    candidates = []
+    for entry in reversed(entries):
+        if _candidate_cleanup_error(state, scope, entry) is not None:
+            continue
+        index = entry.host_handle.get("index", -1)
+        candidates.append({
+            "tool_call_id": entry.call_id,
+            "tool_name": entry.tool_name,
+            "hint": entry.raw_arguments.get("command") or entry.raw_arguments.get("path") or "",
+            "bytes_size": len(entry.content.encode()),
+            "turn": sum(i <= index for i, _text in users),
+        })
+    return candidates
+
+
+def _after_tool_and_seq_len(
+    api_mode: str, request_out: dict[str, Any]
+) -> tuple[bool, int | None]:
+    """Detect whether the last sequence entry is a non-navigation tool result."""
+    after_tool = False
+    seq_len: int | None = None
+    if api_mode == "chat_completions" and isinstance(request_out.get("messages"), list):
+        seq = request_out["messages"]
+        seq_len = len(seq)
+        navigation_ids = navigation_call_ids(api_mode, request_out, _navigation_call)
+        for m in reversed(seq):
+            if not isinstance(m, dict) or m.get("role") != "tool":
+                break
+            if m.get("tool_call_id") in navigation_ids:
+                after_tool = False
+                break
+            after_tool = True
+    elif isinstance(request_out.get("input"), list):
+        seq = request_out["input"]
+        seq_len = len(seq)
+        navigation_ids = navigation_call_ids(api_mode, request_out, _navigation_call)
+        for item in reversed(seq):
+            if not isinstance(item, dict) or item.get("type") != "function_call_output":
+                break
+            if item.get("call_id") in navigation_ids:
+                after_tool = False
+                break
+            after_tool = True
+    return after_tool, seq_len
+
+
+def _inject_reminder(
+    kwargs: dict[str, Any],
+    api_mode: str,
+    request_out: dict[str, Any],
+    note: str,
+    intent: str,
+    can_supervise: bool,
+    prompt_tokens: Any,
+    window: Any,
+    reminder_total: int,
+    reminder_bytes: int,
+) -> dict[str, Any]:
+    """Append the reminder note and optionally force the manage tool choice."""
+    allow_force = can_supervise and intent == "cleanup_allowed"
+    request_out = copy.deepcopy(request_out)
+    bridge = bool(allow_force and _deferred_manage_available(request_out.get("tools")))
+    note_out = (
+        note
+        + '\n(Deferred bridge active: invoke tool_call with '
+        '{"calls":[{"name":"manage_context","arguments":{"tool_call_ids":[...],"action":"auto"}}]} '
+        '— action may be "hide", "summarize", or "auto".)'
+        if bridge
+        else note
+    )
+    note_appended = False
+    if api_mode == "chat_completions" and isinstance(request_out.get("messages"), list):
+        request_out["messages"].append({"role": "user", "content": note_out})
+        note_appended = True
+    elif isinstance(request_out.get("input"), list):
+        request_out["input"].append({"role": "user", "content": [{"type": "input_text", "text": note_out}]})
+        note_appended = True
+    before_choice = copy.deepcopy(request_out.get("tool_choice"))
+    forced = False
+    if allow_force:
+        forced_out = _force_manage_tool_choice(request_out, api_mode)
+        forced = forced_out.get("tool_choice") != before_choice
+        request_out = forced_out
+    utilization = None
+    if type(prompt_tokens) is int and prompt_tokens > 0 and type(window) is int and window > 0:
+        utilization = int(100 * prompt_tokens / window)
+    if note_appended:
+        log_event(
+            logger, "reminder", fired=True, eligible=reminder_total,
+            bytes=reminder_bytes, intent=intent, forced=forced,
+            bridge=bridge, utilization=utilization,
+        )
+    return request_out
+
+
+def _append_reminder_note(
+    state: PluginState,
+    scope: Scope,
+    kwargs: dict[str, Any],
+    api_mode: str,
+    request_out: dict[str, Any],
+    users: list[tuple[int, str]],
+    stop_reason: str | None,
+) -> dict[str, Any]:
+    """Decide, render, and inject the cleanup reminder for the latest user turn."""
+    try:
+        entries = state.store.entries(scope.scope_key())
+    except Exception as exc:
+        logger.warning(
+            "manage-context transcript read failed (%s); skipping reminder note",
+            type(exc).__name__,
+        )
+        state.db_error_pending = True
+        entries = []
+    candidates = _reminder_candidates(state, scope, entries, users)
+    candidate_bytes = sum(
+        item["bytes_size"] for item in candidates
+        if type(item.get("bytes_size")) is int and item["bytes_size"] > 0
+    )
+    if stop_reason == "disabled":
+        log_event(
+            logger, "reminder", level=logging.DEBUG, fired=False,
+            reason="disabled", eligible=len(candidates), bytes=candidate_bytes,
+        )
+        return request_out
+    after_tool, seq_len = _after_tool_and_seq_len(api_mode, request_out)
+    turn = f"{len(users)}:{hashlib.sha256(users[-1][1].encode()).hexdigest()}"
+    prompt_tokens = state.usage.prompt_tokens(scope.session_id) or 0
+    window = kwargs.get("context_length") or state.usage.context_window(scope.session_id)
+    note, reminder_reason, reminder_total, reminder_bytes = state.reminders.note_with_reason(
+        scope.scope_key(), turn,
+        prompt_tokens,
+        window,
+        candidates, after_tool=after_tool, step_key=seq_len)
+    if note is None:
+        log_event(
+            logger, "reminder", level=logging.DEBUG, fired=False,
+            reason=reminder_reason, eligible=reminder_total, bytes=reminder_bytes,
+        )
+    if not note:
+        return request_out
+    can_supervise = _can_add_supervision(request_out, api_mode, kwargs.get("turn_id"))
+    intent = (
+        _classify_cleanup_intent(state, users[-1][1], turn, scope.scope_key())
+        if can_supervise
+        else "unavailable"
+    )
+    if intent in ("defer", "restore"):
+        log_event(
+            logger, "reminder", level=logging.DEBUG, fired=False,
+            reason=f"intent_{intent}", eligible=reminder_total, bytes=reminder_bytes,
+        )
+        return request_out
+    return _inject_reminder(
+        kwargs, api_mode, request_out, note, intent, can_supervise,
+        prompt_tokens, window, reminder_total, reminder_bytes,
+    )
 
 
 def _register_adapter(state: PluginState, scope: Scope, projecting: bool) -> None:

@@ -240,62 +240,11 @@ def resolve_plan_dicts(
     candidates = scope_candidates(scope)
     primary_scope = candidates[0]
     alias_scope = candidates[1] if len(candidates) > 1 else None
-
-    store_obj = getattr(engine, "store", None)
-    items_fn = getattr(store_obj, "items", None)
-    items_by_scope: dict[str, list[Any]] = {}
-    if callable(items_fn):
-        for cand in candidates:
-            items_by_scope[cand.scope_key()] = list(items_fn(cand))
-
-    if extra_items:
-        p_key = primary_scope.scope_key()
-        a_key = alias_scope.scope_key() if alias_scope is not None else None
-        seen_ids = {
-            getattr(it, "item_id", None)
-            for lst in items_by_scope.values()
-            for it in lst
-        }
-        for it in extra_items:
-            iid = getattr(it, "item_id", None)
-            if iid in seen_ids:
-                continue
-            target_key = p_key
-            item_scope_key = getattr(it, "scope_key", None)
-            if isinstance(item_scope_key, str) and item_scope_key == a_key and a_key is not None:
-                target_key = a_key
-            items_by_scope.setdefault(target_key, []).append(it)
-            if iid is not None:
-                seen_ids.add(iid)
-
+    items_by_scope = _items_by_scope(engine, candidates, extra_items)
     primary_items = items_by_scope.get(primary_scope.scope_key(), [])
     alias_items = items_by_scope.get(alias_scope.scope_key(), []) if alias_scope is not None else []
-
-    primary_by_exact: dict[tuple[str, int, str, str], Any] = {}
-    primary_by_pair: dict[tuple[str, str], list[Any]] = {}
-    for it in primary_items:
-        ekey = _exact_key(
-            getattr(it, "tool_call_id", ""),
-            getattr(it, "result_position", 0),
-            getattr(it, "content_sha256", ""),
-            getattr(it, "invocation_digest", ""),
-        )
-        primary_by_exact[ekey] = it
-        pkey = _pair_key(getattr(it, "tool_call_id", ""), getattr(it, "content_sha256", ""))
-        primary_by_pair.setdefault(pkey, []).append(it)
-
-    alias_by_exact: dict[tuple[str, int, str, str], Any] = {}
-    alias_by_pair: dict[tuple[str, str], list[Any]] = {}
-    for it in alias_items:
-        ekey = _exact_key(
-            getattr(it, "tool_call_id", ""),
-            getattr(it, "result_position", 0),
-            getattr(it, "content_sha256", ""),
-            getattr(it, "invocation_digest", ""),
-        )
-        alias_by_exact[ekey] = it
-        pkey = _pair_key(getattr(it, "tool_call_id", ""), getattr(it, "content_sha256", ""))
-        alias_by_pair.setdefault(pkey, []).append(it)
+    primary_by_exact, primary_by_pair = _index_scope_items(primary_items)
+    alias_by_exact, alias_by_pair = _index_scope_items(alias_items)
 
     valid_records = [record for _cid, _pos, _sha, _handle, record in entries if record is not None]
     if primary_plans is None:
@@ -314,83 +263,29 @@ def resolve_plan_dicts(
         hkey = _handle_key(host_handle)
         if hkey in seen_handles:
             continue
-        pair = _pair_key(call_id, content_sha)
-        p_pair_items = primary_by_pair.get(pair, [])
-        a_pair_items = alias_by_pair.get(pair, [])
-        p_pair_hidden = [it for it in p_pair_items if getattr(it, "visibility", None) == "hidden"]
-        a_pair_hidden = [it for it in a_pair_items if getattr(it, "visibility", None) == "hidden"]
-
+        p_pair_items, a_pair_items, p_pair_hidden, a_pair_hidden = _pair_state(
+            call_id, content_sha, primary_by_pair, alias_by_pair
+        )
+        same_inv_other_pos_hidden = _same_inv_other_pos_hidden(
+            record, pos, p_pair_hidden, a_pair_hidden
+        )
         p_exact = None
         a_exact = None
-        same_inv_other_pos_hidden: list[Any] = []
         if record is not None:
             ekey = _exact_key(call_id, pos, content_sha, record.invocation_digest)
             p_exact = primary_by_exact.get(ekey)
             a_exact = alias_by_exact.get(ekey)
-            same_inv_other_pos_hidden = [
-                it for it in (p_pair_hidden + a_pair_hidden)
-                if str(getattr(it, "invocation_digest", "")) == record.invocation_digest
-                and int(getattr(it, "result_position", 0) or 0) != int(pos or 0)
-            ]
 
-        if p_exact is not None and a_exact is not None:
+        if p_exact is not None or a_exact is not None:
             seen_handles.add(hkey)
-            p_vis = getattr(p_exact, "visibility", None)
-            a_vis = getattr(a_exact, "visibility", None)
-            if p_vis != a_vis:
-                conflict_id = str(getattr(p_exact if p_vis == "hidden" else a_exact, "item_id", ""))
-                plan_dicts.append(_to_conflict_dict(conflict_id, host_handle, content_sha))
-            elif p_vis == "visible":
-                if same_inv_other_pos_hidden:
-                    conflict_id = str(
-                        sorted(same_inv_other_pos_hidden, key=lambda it: str(getattr(it, "item_id", "")))[0].item_id
-                    )
-                    plan_dicts.append(_to_conflict_dict(conflict_id, host_handle, content_sha))
-                continue
-            elif str(getattr(p_exact, "compacted", "")) != str(getattr(a_exact, "compacted", "")):
-                plan_dicts.append(_to_conflict_dict(str(p_exact.item_id), host_handle, content_sha))
-            else:
-                plan_dicts.append(
-                    _to_plan_dict(primary_plan_by_handle.get(hkey), p_exact, host_handle, content_sha)
-                )
-            continue
-
-        if p_exact is not None and a_exact is None:
-            seen_handles.add(hkey)
-            p_vis = getattr(p_exact, "visibility", None)
-            if p_vis == "visible":
-                ambiguous_hidden = same_inv_other_pos_hidden or a_pair_hidden
-                if ambiguous_hidden:
-                    conflict_id = str(
-                        sorted(ambiguous_hidden, key=lambda it: str(getattr(it, "item_id", "")))[0].item_id
-                    )
-                    plan_dicts.append(_to_conflict_dict(conflict_id, host_handle, content_sha))
-                continue
-            if a_pair_items:
-                plan_dicts.append(_to_conflict_dict(str(p_exact.item_id), host_handle, content_sha))
-            else:
-                plan_dicts.append(
-                    _to_plan_dict(primary_plan_by_handle.get(hkey), p_exact, host_handle, content_sha)
-                )
-            continue
-
-        if p_exact is None and a_exact is not None:
-            seen_handles.add(hkey)
-            a_vis = getattr(a_exact, "visibility", None)
-            if a_vis == "visible":
-                ambiguous_hidden = same_inv_other_pos_hidden or p_pair_hidden
-                if ambiguous_hidden:
-                    conflict_id = str(
-                        sorted(ambiguous_hidden, key=lambda it: str(getattr(it, "item_id", "")))[0].item_id
-                    )
-                    plan_dicts.append(_to_conflict_dict(conflict_id, host_handle, content_sha))
-                continue
-            if p_pair_items:
-                plan_dicts.append(_to_conflict_dict(str(a_exact.item_id), host_handle, content_sha))
-            else:
-                plan_dicts.append(
-                    _to_plan_dict(alias_plan_by_handle.get(hkey), a_exact, host_handle, content_sha)
-                )
+            plan = _exact_match_plan(
+                p_exact, a_exact, same_inv_other_pos_hidden,
+                p_pair_items, a_pair_items, p_pair_hidden, a_pair_hidden,
+                primary_plan_by_handle.get(hkey), alias_plan_by_handle.get(hkey),
+                host_handle, content_sha,
+            )
+            if plan is not None:
+                plan_dicts.append(plan)
             continue
 
         # Step B: No exact 5-tuple match applies.
@@ -408,12 +303,187 @@ def resolve_plan_dicts(
             if int(getattr(it, "result_position", 0) or 0) == int(pos or 0)
         ]
         conflict_pool = same_pos_hidden or p_pair_hidden or a_pair_hidden
-        conflict_id = str(
-            getattr(sorted(conflict_pool, key=lambda it: str(getattr(it, "item_id", "")))[0], "item_id", "")
-        )
-        plan_dicts.append(_to_conflict_dict(conflict_id, host_handle, content_sha))
-
+        plan_dicts.append(_to_conflict_dict(_conflict_item_id(conflict_pool), host_handle, content_sha))
     return plan_dicts
+
+
+def _items_by_scope(
+    engine: SessionNavigationEngine,
+    candidates: list[Scope],
+    extra_items: list[Any] | None,
+) -> dict[str, list[Any]]:
+    """Load stored items per candidate scope and merge caller-supplied extras."""
+    store_obj = getattr(engine, "store", None)
+    items_fn = getattr(store_obj, "items", None)
+    items_by_scope: dict[str, list[Any]] = {}
+    if callable(items_fn):
+        for cand in candidates:
+            items_by_scope[cand.scope_key()] = list(items_fn(cand))
+
+    if extra_items:
+        primary_key = candidates[0].scope_key()
+        alias_key = candidates[1].scope_key() if len(candidates) > 1 else None
+        seen_ids = {
+            getattr(it, "item_id", None)
+            for lst in items_by_scope.values()
+            for it in lst
+        }
+        for it in extra_items:
+            iid = getattr(it, "item_id", None)
+            if iid in seen_ids:
+                continue
+            target_key = primary_key
+            item_scope_key = getattr(it, "scope_key", None)
+            if isinstance(item_scope_key, str) and item_scope_key == alias_key and alias_key is not None:
+                target_key = alias_key
+            items_by_scope.setdefault(target_key, []).append(it)
+            if iid is not None:
+                seen_ids.add(iid)
+    return items_by_scope
+
+
+def _index_scope_items(
+    items: list[Any],
+) -> tuple[dict[tuple[str, int, str, str], Any], dict[tuple[str, str], list[Any]]]:
+    """Index one scope's items by exact 5-tuple identity and by call/content pair."""
+    by_exact: dict[tuple[str, int, str, str], Any] = {}
+    by_pair: dict[tuple[str, str], list[Any]] = {}
+    for it in items:
+        exact_key = _exact_key(
+            getattr(it, "tool_call_id", ""),
+            getattr(it, "result_position", 0),
+            getattr(it, "content_sha256", ""),
+            getattr(it, "invocation_digest", ""),
+        )
+        by_exact[exact_key] = it
+        pair_key = _pair_key(getattr(it, "tool_call_id", ""), getattr(it, "content_sha256", ""))
+        by_pair.setdefault(pair_key, []).append(it)
+    return by_exact, by_pair
+
+
+def _pair_state(
+    call_id: Any,
+    content_sha: str,
+    primary_by_pair: dict[tuple[str, str], list[Any]],
+    alias_by_pair: dict[tuple[str, str], list[Any]],
+) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
+    """Return pair candidates and hidden pair candidates for both scopes."""
+    pair = _pair_key(call_id, content_sha)
+    p_pair_items = primary_by_pair.get(pair, [])
+    a_pair_items = alias_by_pair.get(pair, [])
+    p_pair_hidden = [it for it in p_pair_items if getattr(it, "visibility", None) == "hidden"]
+    a_pair_hidden = [it for it in a_pair_items if getattr(it, "visibility", None) == "hidden"]
+    return p_pair_items, a_pair_items, p_pair_hidden, a_pair_hidden
+
+
+def _same_inv_other_pos_hidden(
+    record: ToolResultRecord | None,
+    pos: Any,
+    p_pair_hidden: list[Any],
+    a_pair_hidden: list[Any],
+) -> list[Any]:
+    """Hidden items sharing the record's invocation digest at another position."""
+    if record is None:
+        return []
+    return [
+        it for it in (p_pair_hidden + a_pair_hidden)
+        if str(getattr(it, "invocation_digest", "")) == record.invocation_digest
+        and int(getattr(it, "result_position", 0) or 0) != int(pos or 0)
+    ]
+
+
+def _conflict_item_id(items: list[Any]) -> str:
+    """Deterministically pick the first item id from a conflict pool."""
+    return str(sorted(items, key=lambda it: str(getattr(it, "item_id", "")))[0].item_id)
+
+
+def _both_exact_plan(
+    p_exact: Any,
+    a_exact: Any,
+    same_inv_other_pos_hidden: list[Any],
+    primary_plan: Any,
+    host_handle: dict[str, Any],
+    content_sha: str,
+) -> dict[str, Any] | None:
+    p_vis = getattr(p_exact, "visibility", None)
+    a_vis = getattr(a_exact, "visibility", None)
+    if p_vis != a_vis:
+        conflict_id = str(getattr(p_exact if p_vis == "hidden" else a_exact, "item_id", ""))
+        return _to_conflict_dict(conflict_id, host_handle, content_sha)
+    if p_vis == "visible":
+        if same_inv_other_pos_hidden:
+            return _to_conflict_dict(_conflict_item_id(same_inv_other_pos_hidden), host_handle, content_sha)
+        return None
+    if str(getattr(p_exact, "compacted", "")) != str(getattr(a_exact, "compacted", "")):
+        return _to_conflict_dict(str(p_exact.item_id), host_handle, content_sha)
+    return _to_plan_dict(primary_plan, p_exact, host_handle, content_sha)
+
+
+def _primary_exact_plan(
+    p_exact: Any,
+    same_inv_other_pos_hidden: list[Any],
+    a_pair_items: list[Any],
+    a_pair_hidden: list[Any],
+    primary_plan: Any,
+    host_handle: dict[str, Any],
+    content_sha: str,
+) -> dict[str, Any] | None:
+    if getattr(p_exact, "visibility", None) == "visible":
+        ambiguous_hidden = same_inv_other_pos_hidden or a_pair_hidden
+        if ambiguous_hidden:
+            return _to_conflict_dict(_conflict_item_id(ambiguous_hidden), host_handle, content_sha)
+        return None
+    if a_pair_items:
+        return _to_conflict_dict(str(p_exact.item_id), host_handle, content_sha)
+    return _to_plan_dict(primary_plan, p_exact, host_handle, content_sha)
+
+
+def _alias_exact_plan(
+    a_exact: Any,
+    same_inv_other_pos_hidden: list[Any],
+    p_pair_items: list[Any],
+    p_pair_hidden: list[Any],
+    alias_plan: Any,
+    host_handle: dict[str, Any],
+    content_sha: str,
+) -> dict[str, Any] | None:
+    if getattr(a_exact, "visibility", None) == "visible":
+        ambiguous_hidden = same_inv_other_pos_hidden or p_pair_hidden
+        if ambiguous_hidden:
+            return _to_conflict_dict(_conflict_item_id(ambiguous_hidden), host_handle, content_sha)
+        return None
+    if p_pair_items:
+        return _to_conflict_dict(str(a_exact.item_id), host_handle, content_sha)
+    return _to_plan_dict(alias_plan, a_exact, host_handle, content_sha)
+
+
+def _exact_match_plan(
+    p_exact: Any,
+    a_exact: Any,
+    same_inv_other_pos_hidden: list[Any],
+    p_pair_items: list[Any],
+    a_pair_items: list[Any],
+    p_pair_hidden: list[Any],
+    a_pair_hidden: list[Any],
+    primary_plan: Any,
+    alias_plan: Any,
+    host_handle: dict[str, Any],
+    content_sha: str,
+) -> dict[str, Any] | None:
+    """Resolve one entry that has at least one exact 5-tuple match."""
+    if p_exact is not None and a_exact is not None:
+        return _both_exact_plan(
+            p_exact, a_exact, same_inv_other_pos_hidden, primary_plan, host_handle, content_sha
+        )
+    if p_exact is not None:
+        return _primary_exact_plan(
+            p_exact, same_inv_other_pos_hidden, a_pair_items, a_pair_hidden,
+            primary_plan, host_handle, content_sha,
+        )
+    return _alias_exact_plan(
+        a_exact, same_inv_other_pos_hidden, p_pair_items, p_pair_hidden,
+        alias_plan, host_handle, content_sha,
+    )
 
 
 def middleware_step(
