@@ -28,7 +28,7 @@ export type UseSessionFollowSyncParams = {
   onClearTransientOverlays: () => void;
 };
 
-function createQueryClientFollowCache(queryClient: QueryClient): FollowTimelineCache {
+export function createQueryClientFollowCache(queryClient: QueryClient): FollowTimelineCache {
   return {
     getKnownTimelineIds: (id: string): readonly string[] | undefined => {
       const completeEntry = queryClient.getQueryData<{ ids: string[]; complete: boolean }>([

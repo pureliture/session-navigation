@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { QueryClient } from "@tanstack/react-query";
 import { FollowSelectionCoordinator, type SessionTimelinePage } from "./sessionFollowing";
 import {
   createSessionFollowSyncController,
@@ -6,6 +7,7 @@ import {
   readLiveNativeObservationForSignal,
   type FollowTimelineCache,
 } from "./sessionFollowSyncController";
+import { createQueryClientFollowCache } from "./useSessionFollowSync";
 
 function makeMemoryCache(): {
   cache: FollowTimelineCache;
@@ -286,5 +288,69 @@ describe("sessionFollowSyncController", () => {
     expect(docRemoved).toEqual(["click", "keyup"]);
     expect(winRemoved).toEqual(["popstate", "focus"]);
     expect(unsubscribed).toBe(true);
+  });
+});
+
+describe("createQueryClientFollowCache", () => {
+  test("stores complete and tail entries under the exact QueryClient keys and prioritizes complete ids", () => {
+    const queryClient = new QueryClient();
+    const cache = createQueryClientFollowCache(queryClient);
+
+    expect(cache.getKnownTimelineIds("agent-1")).toBeUndefined();
+
+    const tailPage: SessionTimelinePage = { ids: ["m-tail-1", "m-tail-2"], complete: false };
+    cache.setTailPage("agent-1", tailPage);
+    expect(queryClient.getQueryData(["session-nav-follow-tail", "agent-1"])).toEqual(tailPage);
+    expect(cache.getKnownTimelineIds("agent-1")).toEqual(["m-tail-1", "m-tail-2"]);
+
+    cache.setCompleteIds("agent-1", ["m-1", "m-2", "m-3"]);
+    expect(queryClient.getQueryData(["session-nav-follow", "agent-1"])).toEqual({
+      ids: ["m-1", "m-2", "m-3"],
+      complete: true,
+    });
+    expect(cache.getKnownTimelineIds("agent-1")).toEqual(["m-1", "m-2", "m-3"]);
+  });
+
+  test("enforces 10s freshness for complete entries and 4s freshness for tail entries", () => {
+    const queryClient = new QueryClient();
+    const cache = createQueryClientFollowCache(queryClient);
+
+    cache.setCompleteIds("agent-a", ["m-1"]);
+    const completeUpdatedAt = queryClient.getQueryState(["session-nav-follow", "agent-a"])!.dataUpdatedAt;
+    expect(completeUpdatedAt).toBeGreaterThan(0);
+    expect(cache.getFreshCompleteIds("agent-a", completeUpdatedAt + 10_000)).toEqual({
+      ids: ["m-1"],
+      complete: true,
+    });
+    expect(cache.getFreshCompleteIds("agent-a", completeUpdatedAt + 10_001)).toBeUndefined();
+
+    const tailPage: SessionTimelinePage = { ids: ["m-tail"], complete: false };
+    cache.setTailPage("agent-a", tailPage);
+    const tailUpdatedAt = queryClient.getQueryState(["session-nav-follow-tail", "agent-a"])!.dataUpdatedAt;
+    expect(tailUpdatedAt).toBeGreaterThan(0);
+    expect(cache.getFreshTailPage("agent-a", tailUpdatedAt + 4_000)).toEqual(tailPage);
+    expect(cache.getFreshTailPage("agent-a", tailUpdatedAt + 4_001)).toBeUndefined();
+  });
+
+  test("removeTailPage removes only the exact tail query without clearing complete cache or sibling agents", () => {
+    const queryClient = new QueryClient();
+    const cache = createQueryClientFollowCache(queryClient);
+
+    cache.setTailPage("agent-a", { ids: ["t-a"], complete: false });
+    cache.setTailPage("agent-b", { ids: ["t-b"], complete: false });
+    cache.setCompleteIds("agent-a", ["c-a"]);
+
+    cache.removeTailPage("agent-a");
+
+    expect(queryClient.getQueryData(["session-nav-follow-tail", "agent-a"])).toBeUndefined();
+    expect(queryClient.getQueryState(["session-nav-follow-tail", "agent-a"])).toBeUndefined();
+    expect(queryClient.getQueryData(["session-nav-follow-tail", "agent-b"])).toEqual({
+      ids: ["t-b"],
+      complete: false,
+    });
+    expect(queryClient.getQueryData(["session-nav-follow", "agent-a"])).toEqual({
+      ids: ["c-a"],
+      complete: true,
+    });
   });
 });

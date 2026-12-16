@@ -26,14 +26,26 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
+import tempfile
 import time
 import urllib.request
 
 import websockets
 
 from chrome_bin import build_headless_chrome_args
+
+
+def _pick_free_port(env_var: str) -> int:
+    override = os.environ.get(env_var, "").strip()
+    if override:
+        return int(override)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
 
 ROOT = Path("/tmp/sn-panel-e2e")
 RESULTS = Path("/tmp/sn-panel-e2e-results")
@@ -42,9 +54,29 @@ FAKEHOME = ROOT / "fakehome"
 CHROME_PROFILE = ROOT / "chrome-profile"
 PLUGIN = Path(__file__).resolve().parents[2] / "paseo-plugin"
 
-LISTEN_ADDR = "127.0.0.1:17691"
-BASE_URL = "http://127.0.0.1:17691/"
-CDP_PORT = 19331
+LISTEN_ADDR = "127.0.0.1:0"
+BASE_URL = "http://127.0.0.1:0/"
+CDP_PORT = 0
+
+
+def _init_runtime_env() -> None:
+    global ROOT, RESULTS, PASEO_HOME, FAKEHOME, CHROME_PROFILE, LISTEN_ADDR, BASE_URL, CDP_PORT
+    ROOT = Path(tempfile.mkdtemp(prefix="sn-panel-e2e-"))
+    results_override = os.environ.get("SN_PANEL_E2E_RESULTS", "").strip()
+    RESULTS = Path(results_override) if results_override else Path(tempfile.mkdtemp(prefix="sn-panel-e2e-results-"))
+    PASEO_HOME = ROOT / "home"
+    FAKEHOME = ROOT / "fakehome"
+    CHROME_PROFILE = ROOT / "chrome-profile"
+    daemon_port = _pick_free_port("SN_PANEL_E2E_DAEMON_PORT")
+    cdp_override = os.environ.get("SN_PANEL_E2E_CDP_PORT", "").strip()
+    CDP_PORT = _pick_free_port("SN_PANEL_E2E_CDP_PORT")
+    if CDP_PORT == daemon_port:
+        if cdp_override:
+            raise ValueError(f"SN_PANEL_E2E_CDP_PORT ({CDP_PORT}) must differ from daemon port ({daemon_port})")
+        while CDP_PORT == daemon_port:
+            CDP_PORT = _pick_free_port("SN_PANEL_E2E_CDP_PORT")
+    LISTEN_ADDR = f"127.0.0.1:{daemon_port}"
+    BASE_URL = f"http://{LISTEN_ADDR}/"
 
 WORKSPACE_ID = "wks_e2e0000000000001"
 PROJECT_ID = "prj_e2e0000000000001"
@@ -293,42 +325,58 @@ def start_daemon():
     env["SESSION_NAVIGATION_STATE_PATH"] = str(PASEO_HOME / "nav-state" / "state.sqlite3")
     (PASEO_HOME / "nav-state").mkdir(parents=True, exist_ok=True)
     log_fp = open(PASEO_HOME / "daemon-stdout.log", "w", encoding="utf-8")
-    proc = subprocess.Popen(
-        ["paseo", "daemon", "run", "--home", str(PASEO_HOME)],
-        env=env, stdout=log_fp, stderr=subprocess.STDOUT, start_new_session=True,
-    )
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"daemon exited ({proc.returncode}): {(PASEO_HOME / 'daemon-stdout.log').read_text(errors='replace')[-2000:]}")
-        text = ""
-        for name in ("daemon.log", "daemon-stdout.log"):
-            fp = PASEO_HOME / name
-            if fp.is_file():
-                text += fp.read_text(errors="replace")
-        plugin_loaded = any(
-            '"pluginId":"paseo-plugin"' in line and ('"msg":"Loaded plugin"' in line or "Plugin ready" in line)
-            for line in text.splitlines()
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            ["paseo", "daemon", "run", "--home", str(PASEO_HOME)],
+            env=env, stdout=log_fp, stderr=subprocess.STDOUT, start_new_session=True,
         )
-        if "Agent registry loaded" in text and "Server listening" in text and plugin_loaded and health_ok():
-            return proc, log_fp, env
-        time.sleep(0.25)
-    raise RuntimeError("sandbox daemon did not become healthy")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"daemon exited ({proc.returncode}): "
+                    f"{(PASEO_HOME / 'daemon-stdout.log').read_text(errors='replace')[-2000:]}"
+                )
+            text = ""
+            for name in ("daemon.log", "daemon-stdout.log"):
+                fp = PASEO_HOME / name
+                if fp.is_file():
+                    text += fp.read_text(errors="replace")
+            plugin_loaded = any(
+                '"pluginId":"paseo-plugin"' in line and ('"msg":"Loaded plugin"' in line or "Plugin ready" in line)
+                for line in text.splitlines()
+            )
+            if "Agent registry loaded" in text and "Server listening" in text and plugin_loaded and health_ok():
+                return proc, log_fp, env
+            time.sleep(0.25)
+        raise RuntimeError("sandbox daemon did not become healthy")
+    except BaseException:
+        kill_proc(proc)
+        log_fp.close()
+        raise
 
 
 def start_chrome():
     CHROME_PROFILE.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(
-        build_headless_chrome_args(CDP_PORT, CHROME_PROFILE),
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-    )
-    for _ in range(100):
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{CDP_PORT}/json/version", timeout=1) as resp:
-                return proc, json.load(resp)
-        except Exception:
-            time.sleep(0.1)
-    raise RuntimeError("Chrome CDP did not start")
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            build_headless_chrome_args(CDP_PORT, CHROME_PROFILE),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        for _ in range(100):
+            if proc.poll() is not None:
+                raise RuntimeError(f"Chrome exited early ({proc.returncode})")
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{CDP_PORT}/json/version", timeout=1) as resp:
+                    return proc, json.load(resp)
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("Chrome CDP did not start")
+    except BaseException:
+        kill_proc(proc)
+        raise
 
 
 def kill_proc(proc: subprocess.Popen | None) -> None:
@@ -373,6 +421,48 @@ class CDP:
         res = await self.call("Page.captureScreenshot", format="png", fromSurface=True)
         path.write_bytes(base64.b64decode(res["data"]))
 
+
+FIND_SCROLLER = """(() => {
+  const row = document.querySelector('[aria-label="User prompt"], [aria-label="Agent response"], [aria-label^="Tool group:"]');
+  if (row) {
+    let cur = row.parentElement;
+    while (cur && cur !== document.body) {
+      const r = cur.getBoundingClientRect();
+      if (r.width > 120 && r.height > 100 && /(auto|scroll)/.test(getComputedStyle(cur).overflowY)) return cur;
+      cur = cur.parentElement;
+    }
+  }
+  const btn = document.querySelector('[aria-label="Refresh outline"]');
+  if (!btn) return null;
+  let root = btn;
+  for (let i = 0; i < 12 && root.parentElement; i++) {
+    root = root.parentElement;
+    const found = Array.from(root.querySelectorAll('*')).find(el =>
+      el.clientHeight > 100 && /(auto|scroll)/.test(getComputedStyle(el).overflowY));
+    if (found) return found;
+  }
+  return null;
+})()"""
+
+FIND_PANEL = """(() => {
+  const btn = document.querySelector('[aria-label="Refresh outline"]');
+  const s = """ + FIND_SCROLLER + """;
+  let cur = btn || s;
+  if (!cur) return null;
+  for (let i = 0; i < 8 && cur.parentElement; i++) {
+    cur = cur.parentElement;
+    const r = cur.getBoundingClientRect();
+    if (r.width >= 200 && r.height >= 200) return cur;
+  }
+  return cur;
+})()"""
+
+OUTLINE_ROWS_TEXT = """(() => {
+  const panel = """ + FIND_PANEL + """;
+  if (!panel) return "";
+  const rows = panel.querySelectorAll('[aria-label="User prompt"], [aria-label="Agent response"], [aria-label^="Tool group:"]');
+  return Array.from(rows).map(el => el.textContent || "").join("\\n");
+})()"""
 
 CLICK_JS = """(el) => {
   if (!el) return false;
@@ -514,39 +604,85 @@ async def setup_panel(cdp: CDP, server_id: str, report: dict) -> bool:
         if clicked_sn.get("clicked") and await wait_for(cdp, '!!document.querySelector(\'[aria-label="Refresh outline"]\')', 5.0):
             break
 
-    ready = await wait_for(cdp, "document.body.innerText.includes('NeedleAlpha')", 15.0)
+    ready = await wait_for(cdp, f"({OUTLINE_ROWS_TEXT}).includes('NeedleAlpha')", 15.0)
     report["setup"] = {"outlineReady": bool(ready), "pluginAllowed": plugin_allowed, "url": await cdp.js("location.href")}
     return bool(ready)
 
 
 async def scenario_follow_selection(cdp: CDP) -> dict:
-    # Install scrollTo probe on outline scroller
-    await cdp.js("""(() => {
+    # Install scrollTo probe scoped to outline scroller + overall Element.prototype.scrollTo
+    await cdp.js(f"""(() => {{
+      const isOutlineScroller = (el) => {{
+        if (!(el instanceof Element)) return false;
+        const p = {FIND_PANEL};
+        if (p && (p === el || p.contains(el))) return true;
+        return !!el.querySelector('[aria-label="User prompt"], [aria-label="Agent response"], [aria-label^="Tool group:"]');
+      }};
+      const isHiddenEl = (el) => {{
+        if (!(el instanceof Element) || !el.isConnected) return true;
+        const r = el.getBoundingClientRect();
+        return r.width <= 0 || r.height <= 0 || el.clientHeight <= 0;
+      }};
       window.__e2eScrollCalls = 0;
+      window.__e2eOutlineScrollCalls = 0;
+      window.__e2eHiddenOutlineScrollCalls = 0;
       const orig = Element.prototype.scrollTo;
-      window.__e2eRestoreScrollTo = () => { Element.prototype.scrollTo = orig; };
-      Element.prototype.scrollTo = function(...args) {
+      window.__e2eRestoreScrollTo = () => {{ Element.prototype.scrollTo = orig; }};
+      Element.prototype.scrollTo = function(...args) {{
         window.__e2eScrollCalls += 1;
+        if (isOutlineScroller(this)) {{
+          window.__e2eOutlineScrollCalls += 1;
+          if (isHiddenEl(this)) window.__e2eHiddenOutlineScrollCalls += 1;
+        }}
         return orig.apply(this, args);
-      };
-    })()""")
+      }};
+    }})()""")
     try:
         sw_b = await switch_navigator_agent(cdp, TITLE_B)
-        b_loaded = await wait_for(cdp, "document.body.innerText.includes('BravoMarker') && !document.body.innerText.includes('NeedleAlpha')", 10.0)
+        b_loaded = await wait_for(
+            cdp,
+            f"(() => {{ const t = {OUTLINE_ROWS_TEXT}; return t.includes('BravoMarker') && !t.includes('NeedleAlpha'); }})()",
+            10.0,
+        )
         hdr_b = await cdp.js('document.querySelector(\'[aria-label="Choose navigator agent"]\')?.textContent?.trim() || ""')
 
         sw_a = await switch_navigator_agent(cdp, TITLE_A)
-        a_loaded = await wait_for(cdp, "document.body.innerText.includes('NeedleAlpha') && !document.body.innerText.includes('BravoMarker')", 10.0)
+        a_loaded = await wait_for(
+            cdp,
+            f"(() => {{ const t = {OUTLINE_ROWS_TEXT}; return t.includes('NeedleAlpha') && !t.includes('BravoMarker'); }})()",
+            10.0,
+        )
         hdr_a = await cdp.js('document.querySelector(\'[aria-label="Choose navigator agent"]\')?.textContent?.trim() || ""')
 
+        scroll_stats = await cdp.js("""({
+          total: window.__e2eScrollCalls || 0,
+          outline: window.__e2eOutlineScrollCalls || 0,
+          hiddenOutline: window.__e2eHiddenOutlineScrollCalls || 0,
+        })""")
+        no_scroll_regression = (
+            isinstance(scroll_stats, dict)
+            and scroll_stats.get("hiddenOutline", 0) == 0
+            and scroll_stats.get("outline", 0) <= 6
+        )
+
         return {
-            "pass": bool(sw_b and b_loaded and TITLE_B in hdr_b and sw_a and a_loaded and TITLE_A in hdr_a),
+            "pass": bool(
+                sw_b
+                and b_loaded
+                and TITLE_B in hdr_b
+                and sw_a
+                and a_loaded
+                and TITLE_A in hdr_a
+                and no_scroll_regression
+            ),
             "switchedToB": bool(sw_b),
             "bLoaded": bool(b_loaded),
             "headerB": hdr_b,
             "switchedToA": bool(sw_a),
             "aLoaded": bool(a_loaded),
             "headerA": hdr_a,
+            "scrollToCalls": scroll_stats,
+            "noScrollRegression": bool(no_scroll_regression),
         }
     finally:
         await cdp.js("window.__e2eRestoreScrollTo && window.__e2eRestoreScrollTo()")
@@ -565,7 +701,7 @@ async def scenario_search_filter_focus(cdp: CDP) -> dict:
 
     filtered = await wait_for(
         cdp,
-        "document.body.innerText.includes('NeedleBeta') && !document.body.innerText.includes('NeedleAlpha')",
+        f"(() => {{ const t = {OUTLINE_ROWS_TEXT}; return t.includes('NeedleBeta') && !t.includes('NeedleAlpha'); }})()",
         8.0,
     )
     focus_state = await cdp.js("""(() => {
@@ -584,7 +720,11 @@ async def scenario_search_filter_focus(cdp: CDP) -> dict:
     await cdp.call("Input.dispatchKeyEvent", type="keyDown", key="Backspace", code="Backspace", windowsVirtualKeyCode=8)
     await cdp.call("Input.dispatchKeyEvent", type="keyUp", key="Backspace", code="Backspace", windowsVirtualKeyCode=8)
     await asyncio.sleep(0.4)
-    restored = await wait_for(cdp, "document.body.innerText.includes('NeedleAlpha') && document.body.innerText.includes('NeedleGamma')", 8.0)
+    restored = await wait_for(
+        cdp,
+        f"(() => {{ const t = {OUTLINE_ROWS_TEXT}; return t.includes('NeedleAlpha') && t.includes('NeedleGamma'); }})()",
+        8.0,
+    )
 
     # Close search bar
     await click_box(cdp, 'document.querySelector(\'[aria-label="Toggle filter search"]\')')
@@ -664,17 +804,29 @@ async def scenario_hide_unhide_and_batch(cdp: CDP) -> dict:
 
 async def scenario_empty_session_recovery(cdp: CDP) -> dict:
     sw_empty = await switch_navigator_agent(cdp, TITLE_EMPTY)
-    # Wait until NeedleAlpha disappears and empty session state settles without loading spinner
+    # Wait until the outline panel renders zero rows + an explicit empty-state message without loading text
     settled_empty = await wait_for(
         cdp,
-        "(!document.body.innerText.includes('NeedleAlpha')) && (!/Loading outline|Loading sessions/i.test(document.body.innerText))",
+        f"""(() => {{
+          const panel = {FIND_PANEL};
+          if (!panel) return false;
+          const rows = panel.querySelectorAll('[aria-label="User prompt"], [aria-label="Agent response"], [aria-label^="Tool group:"]');
+          const text = panel.textContent || "";
+          const hasEmptyCopy = /No activity recorded in this session yet\\.|No active session/i.test(text);
+          const hasLoading = /Loading outline|Loading sessions/i.test(text);
+          return rows.length === 0 && hasEmptyCopy && !hasLoading && !text.includes('NeedleAlpha');
+        }})()""",
         10.0,
     )
     empty_header = await cdp.js('document.querySelector(\'[aria-label="Choose navigator agent"]\')?.textContent?.trim() || ""')
 
     # Recover by switching back to Session A
     sw_back = await switch_navigator_agent(cdp, TITLE_A)
-    recovered = await wait_for(cdp, "document.body.innerText.includes('NeedleAlpha') && document.body.innerText.includes('NeedleGamma')", 10.0)
+    recovered = await wait_for(
+        cdp,
+        f"(() => {{ const t = {OUTLINE_ROWS_TEXT}; return t.includes('NeedleAlpha') && t.includes('NeedleGamma'); }})()",
+        10.0,
+    )
     return {
         "pass": bool(sw_empty and settled_empty and TITLE_EMPTY in empty_header and sw_back and recovered),
         "switchedToEmpty": bool(sw_empty),
@@ -707,12 +859,8 @@ async def run_suite(server_id: str, report: dict) -> None:
 
 
 def main() -> int:
-    if ROOT.exists():
-        shutil.rmtree(ROOT)
+    _init_runtime_env()
     RESULTS.mkdir(parents=True, exist_ok=True)
-    for fp in RESULTS.glob("*"):
-        if fp.is_file():
-            fp.unlink()
 
     daemon_proc = chrome_proc = None
     log_fp = None

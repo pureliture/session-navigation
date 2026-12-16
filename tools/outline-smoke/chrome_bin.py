@@ -35,6 +35,7 @@ def _is_executable(path: Path) -> bool:
 def _playwright_candidates() -> list[Path]:
     cache_roots = [
         Path.home() / ".cache" / "ms-playwright",
+        Path.home() / "Library" / "Caches" / "ms-playwright",
         Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")) if os.environ.get("PLAYWRIGHT_BROWSERS_PATH") else None,
     ]
     found: list[Path] = []
@@ -45,6 +46,8 @@ def _playwright_candidates() -> list[Path]:
             "chromium-*/chrome-linux/chrome",
             "chromium-*/chrome-linux64/chrome",
             "chromium_headless_shell-*/chrome-linux/headless_shell",
+            "chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium",
+            "chromium_headless_shell-*/chrome-mac*/headless_shell",
         ):
             for candidate in sorted(root.glob(pattern), reverse=True):
                 if _is_executable(candidate):
