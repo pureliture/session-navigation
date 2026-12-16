@@ -574,7 +574,8 @@ test("reconcileFollowSelection clears stale previous session on uncertain failur
 
   // 5. Structural guard: SessionNavPanel clears agentId when !inView || followUncertain and gates mutations
   const panelSource = readFileSync(join(import.meta.dir, "sessionNavPanel.tsx"), "utf8");
-  expect(panelSource).toContain("inView && !followUncertain");
+  const followHookSource = readFileSync(join(import.meta.dir, "useSessionFollowSync.ts"), "utf8");
+  expect(followHookSource).toContain("inView && !followUncertain");
   expect(panelSource).toContain("canMutateSession");
   expect(panelSource).toContain("Retry session match");
 });
@@ -717,10 +718,13 @@ test("variable-height >160 row outline keeps full scroll anchoring across width 
   expect(scrollTop).toBe(7450);
   driver.dispose();
 
-  // Regression guard: SessionNavPanel renders groupedRows directly in ScrollView without synthetic spacer slicing.
+  // Regression guard: OutlineTimelineList renders groupedRows directly in ScrollView without synthetic spacer slicing.
   const panelSource = readFileSync(join(import.meta.dir, "sessionNavPanel.tsx"), "utf8");
-  expect(panelSource).toContain("{groupedRows.map((item) => {");
+  const viewsSource = readFileSync(join(import.meta.dir, "sessionNavPanelViews.tsx"), "utf8");
+  expect(panelSource).toContain("<OutlineTimelineList");
+  expect(viewsSource).toContain("{groupedRows.map((item) => {");
   expect(panelSource).not.toContain("computeOutlineWindow");
+  expect(viewsSource).not.toContain("computeOutlineWindow");
 });
 
 test("client diagnostics keep bounded ring buffer and reject user content or stdout writes", () => {
@@ -1101,10 +1105,13 @@ test("FollowSelectionCoordinator handles direct tab supersede, uncertain failure
 
   // Structural guard verifying SessionNavPanel wires FollowSelectionCoordinator, sync ref guard, and live probe.
   const panelSource = readFileSync(join(import.meta.dir, "sessionNavPanel.tsx"), "utf8");
-  expect(panelSource).toContain("FollowSelectionCoordinator");
+  const followHookSource = readFileSync(join(import.meta.dir, "useSessionFollowSync.ts"), "utf8");
+  const followCtrlSource = readFileSync(join(import.meta.dir, "sessionFollowSyncController.ts"), "utf8");
+  expect(panelSource).toContain("useSessionFollowSync");
   expect(panelSource).toContain("followActionBlockedRef");
   expect(panelSource).toContain("isMutationAllowedNow");
-  expect(panelSource).toContain("isStale: () => cancelled || !coordinator.isCurrent(attempt.generation)");
-  expect(panelSource).toContain("coordinator.commitAttempt");
   expect(panelSource).toContain("Switching session…");
+  expect(followHookSource).toContain("FollowSelectionCoordinator");
+  expect(followCtrlSource).toContain("isStale: () => cancelled || !coordinator.isCurrent(generation)");
+  expect(followCtrlSource).toContain("coordinator.commitAttempt");
 });
