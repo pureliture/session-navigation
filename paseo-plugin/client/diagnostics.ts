@@ -169,154 +169,188 @@ function publishGlobalHandle(): void {
   }
 }
 
-export function recordClientPerf(input: ClientPerfDiagInput): ClientPerfDiagEntry {
-  const mode = clientPerfDiagMode();
-  const durationMs = finiteNonNeg(input.duration_ms, true) ?? 0;
-  const ok = Boolean(input.ok);
+const ENTRY_NUMERIC_KEYS = [
+  "row_count",
+  "rendered_count",
+  "window_start",
+  "window_end",
+  "page_count",
+  "candidate_count",
+] as const;
+const ENTRY_BOOLEAN_KEYS = ["cache_hit", "virtualized"] as const;
 
+const SEEK_NUMERIC_KEYS = [
+  "target_order",
+  "row_candidates",
+  "with_history_row_id",
+  "with_message_id",
+  "user_message_inside",
+  "user_message_outside",
+  "assistant_message_inside",
+  "assistant_message_outside",
+  "mounted_min_order",
+  "mounted_max_order",
+  "best_gap",
+  "scroll_position",
+  "scroll_extent",
+  "older_requests",
+] as const;
+const SEEK_BOOLEAN_KEYS = [
+  "needle_outside_rows",
+  "older_edge_reached",
+  "virtual_index_zero_mounted",
+  "pagination_slot_mounted",
+  "pagination_pending",
+  "pagination_observed",
+  "spinner_mounted",
+  "paging_inflight",
+] as const;
+const SEEK_CODE_KEYS = ["target_kind", "cutoff"] as const;
+
+const RAIL_NUMERIC_KEYS = [
+  "target_seq",
+  "tick_count",
+  "tick_seq",
+  "mount_timeout_ms",
+  "idle_timeout_ms",
+  "progress_events",
+  "arrival_timeout_ms",
+] as const;
+const RAIL_ROUNDED_NUMERIC_KEYS = [
+  "click_at_ms",
+  "mount_detected_at_ms",
+  "mount_timeout_at_ms",
+  "idle_fallback_at_ms",
+  "active_tick_observed_at_ms",
+  "arrival_detected_at_ms",
+  "arrival_timeout_at_ms",
+  "settle_ms",
+  "navigate_ms",
+  "rail_phase_ms",
+  "fallback_ms",
+  "total_ms",
+] as const;
+const RAIL_BOOLEAN_KEYS = [
+  "tick_found",
+  "mount_detected",
+  "mount_timed_out",
+  "idle_fallback",
+  "target_exact_tick",
+  "tick_active_initially",
+  "active_tick_observed",
+  "arrival_detected",
+  "arrival_timed_out",
+] as const;
+const RAIL_CODE_KEYS = ["arrival_mode", "result", "final_result"] as const;
+
+function copyNumericFields<Source extends object, Key extends keyof Source>(
+  source: Source,
+  target: Partial<Record<Key, number>>,
+  keys: readonly Key[],
+  roundToTwo = false,
+): void {
+  for (const key of keys) {
+    const value = finiteNonNeg(source[key], roundToTwo);
+    if (value !== undefined) target[key] = value;
+  }
+}
+
+function copyBooleanFields<Source extends object, Key extends keyof Source>(
+  source: Source,
+  target: Partial<Record<Key, boolean>>,
+  keys: readonly Key[],
+): void {
+  for (const key of keys) {
+    const value = source[key];
+    if (typeof value === "boolean") target[key] = value;
+  }
+}
+
+function copySafeCodeFields<Source extends object, Key extends keyof Source>(
+  source: Source,
+  target: Partial<Record<Key, string>>,
+  keys: readonly Key[],
+): void {
+  for (const key of keys) {
+    const value = source[key];
+    if (typeof value === "string" && SAFE_CODE_RE.test(value.trim())) {
+      target[key] = value.trim().toLowerCase();
+    }
+  }
+}
+
+function buildSeekDiag(seek: ClientSeekDiag): ClientSeekDiag {
+  const entry: ClientSeekDiag = {};
+  copyNumericFields(seek, entry, SEEK_NUMERIC_KEYS);
+  copyBooleanFields(seek, entry, SEEK_BOOLEAN_KEYS);
+  copySafeCodeFields(seek, entry, SEEK_CODE_KEYS);
+  return entry;
+}
+
+function buildRailDiag(rail: ClientRailDiag): ClientRailDiag {
+  const entry: ClientRailDiag = {};
+  copyNumericFields(rail, entry, RAIL_NUMERIC_KEYS);
+  copyNumericFields(rail, entry, RAIL_ROUNDED_NUMERIC_KEYS, true);
+  copyBooleanFields(rail, entry, RAIL_BOOLEAN_KEYS);
+  copySafeCodeFields(rail, entry, RAIL_CODE_KEYS);
+  return entry;
+}
+
+function buildPerfEntry(input: ClientPerfDiagInput): ClientPerfDiagEntry {
   const entry: ClientPerfDiagEntry = {
     plugin: "paseo-client",
     op: typeof input.op === "string" && SAFE_OP_RE.test(input.op) ? input.op : "unknown_op",
     ts: finiteNonNeg(input.ts) ?? Date.now(),
-    duration_ms: durationMs,
-    ok,
+    duration_ms: finiteNonNeg(input.duration_ms, true) ?? 0,
+    ok: Boolean(input.ok),
   };
-
-  if (!ok && input.error_code !== undefined) {
+  if (!entry.ok && input.error_code !== undefined) {
     entry.error_code = sanitizeClientErrorCode(input.error_code);
   }
-  const rowCount = finiteNonNeg(input.row_count);
-  if (rowCount !== undefined) entry.row_count = rowCount;
-  const renderedCount = finiteNonNeg(input.rendered_count);
-  if (renderedCount !== undefined) entry.rendered_count = renderedCount;
-  const windowStart = finiteNonNeg(input.window_start);
-  if (windowStart !== undefined) entry.window_start = windowStart;
-  const windowEnd = finiteNonNeg(input.window_end);
-  if (windowEnd !== undefined) entry.window_end = windowEnd;
-  const pageCount = finiteNonNeg(input.page_count);
-  if (pageCount !== undefined) entry.page_count = pageCount;
-  const candidateCount = finiteNonNeg(input.candidate_count);
-  if (candidateCount !== undefined) entry.candidate_count = candidateCount;
-  if (typeof input.cache_hit === "boolean") entry.cache_hit = input.cache_hit;
-  if (typeof input.virtualized === "boolean") entry.virtualized = input.virtualized;
-  if (input.seek && typeof input.seek === "object") {
-    const seek: ClientSeekDiag = {};
-    const numericKeys = [
-      "target_order",
-      "row_candidates",
-      "with_history_row_id",
-      "with_message_id",
-      "user_message_inside",
-      "user_message_outside",
-      "assistant_message_inside",
-      "assistant_message_outside",
-      "mounted_min_order",
-      "mounted_max_order",
-      "best_gap",
-      "scroll_position",
-      "scroll_extent",
-      "older_requests",
-    ] as const;
-    for (const key of numericKeys) {
-      const value = finiteNonNeg(input.seek[key]);
-      if (value !== undefined) seek[key] = value;
-    }
-    for (const key of [
-      "needle_outside_rows",
-      "older_edge_reached",
-      "virtual_index_zero_mounted",
-      "pagination_slot_mounted",
-      "pagination_pending",
-      "pagination_observed",
-      "spinner_mounted",
-      "paging_inflight",
-    ] as const) {
-      if (typeof input.seek[key] === "boolean") seek[key] = input.seek[key];
-    }
-    for (const key of ["target_kind", "cutoff"] as const) {
-      const value = input.seek[key];
-      if (typeof value === "string" && SAFE_CODE_RE.test(value.trim())) {
-        seek[key] = value.trim().toLowerCase();
-      }
-    }
-    entry.seek = seek;
-  }
-  if (input.rail && typeof input.rail === "object") {
-    const rail: ClientRailDiag = {};
-    for (const key of [
-      "target_seq",
-      "tick_count",
-      "tick_seq",
-      "mount_timeout_ms",
-      "idle_timeout_ms",
-      "progress_events",
-      "arrival_timeout_ms",
-    ] as const) {
-      const value = finiteNonNeg(input.rail[key]);
-      if (value !== undefined) rail[key] = value;
-    }
-    for (const key of [
-      "click_at_ms",
-      "mount_detected_at_ms",
-      "mount_timeout_at_ms",
-      "idle_fallback_at_ms",
-      "active_tick_observed_at_ms",
-      "arrival_detected_at_ms",
-      "arrival_timeout_at_ms",
-      "settle_ms",
-      "navigate_ms",
-      "rail_phase_ms",
-      "fallback_ms",
-      "total_ms",
-    ] as const) {
-      const value = finiteNonNeg(input.rail[key], true);
-      if (value !== undefined) rail[key] = value;
-    }
-    for (const key of [
-      "tick_found",
-      "mount_detected",
-      "mount_timed_out",
-      "idle_fallback",
-      "target_exact_tick",
-      "tick_active_initially",
-      "active_tick_observed",
-      "arrival_detected",
-      "arrival_timed_out",
-    ] as const) {
-      if (typeof input.rail[key] === "boolean") rail[key] = input.rail[key];
-    }
-    for (const key of ["arrival_mode", "result", "final_result"] as const) {
-      const value = input.rail[key];
-      if (typeof value === "string" && SAFE_CODE_RE.test(value.trim())) {
-        rail[key] = value.trim().toLowerCase();
-      }
-    }
-    entry.rail = rail;
-  }
+  copyNumericFields(input, entry, ENTRY_NUMERIC_KEYS);
+  copyBooleanFields(input, entry, ENTRY_BOOLEAN_KEYS);
+  if (input.seek && typeof input.seek === "object") entry.seek = buildSeekDiag(input.seek);
+  if (input.rail && typeof input.rail === "object") entry.rail = buildRailDiag(input.rail);
+  return entry;
+}
 
+function appendPerfEntry(entry: ClientPerfDiagEntry): void {
   ring.push(entry);
   if (ring.length > MAX_CLIENT_PERF_DIAG_ENTRIES) {
     ring.splice(0, ring.length - MAX_CLIENT_PERF_DIAG_ENTRIES);
   }
   publishGlobalHandle();
+}
 
+function logPerfEntry(
+  entry: ClientPerfDiagEntry,
+  input: ClientPerfDiagInput,
+  mode: ClientPerfDiagMode,
+): void {
   const slowThreshold = finiteNonNeg(input.slow_threshold_ms) ?? DEFAULT_SLOW_MS;
-  const isSlow = !ok || durationMs >= slowThreshold;
-  if (mode === "verbose" || (mode === "slow" && isSlow)) {
-    if (typeof process !== "undefined" && typeof process.stderr?.write === "function") {
-      try {
-        process.stderr.write(`[session-nav:perf] ${JSON.stringify(entry)}\n`);
-      } catch {
-        // Ignore diagnostic write errors.
-      }
-    } else if (
-      typeof (globalThis as { window?: unknown }).window !== "undefined" &&
-      typeof console.debug === "function"
-    ) {
-      console.debug("[session-nav:perf]", entry);
+  const isSlow = !entry.ok || entry.duration_ms >= slowThreshold;
+  if (mode !== "verbose" && !(mode === "slow" && isSlow)) return;
+  if (typeof process !== "undefined" && typeof process.stderr?.write === "function") {
+    try {
+      process.stderr.write(`[session-nav:perf] ${JSON.stringify(entry)}\n`);
+    } catch {
+      // Ignore diagnostic write errors.
     }
+    return;
   }
+  if (
+    typeof (globalThis as { window?: unknown }).window !== "undefined" &&
+    typeof console.debug === "function"
+  ) {
+    console.debug("[session-nav:perf]", entry);
+  }
+}
 
+export function recordClientPerf(input: ClientPerfDiagInput): ClientPerfDiagEntry {
+  const mode = clientPerfDiagMode();
+  const entry = buildPerfEntry(input);
+  appendPerfEntry(entry);
+  logPerfEntry(entry, input, mode);
   return entry;
 }
 
