@@ -16,8 +16,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import websockets
 
+from chrome_bin import build_headless_chrome_args
+
 PORT = 19322
-CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 DEFAULT_URL = 'http://127.0.0.1:17680/'
 HERMES = 'aa0c9d63-0830-40e7-90d2-b8faa79ac64d'
 SANDBOX_HERMES = '7b2e4a11-9c3d-4e5f-8a6b-1d2f3a4b5c6d'
@@ -42,10 +43,12 @@ def chrome(port, profile):
     except (OSError, ValueError):
         pass
     os.makedirs(profile, exist_ok=True)
-    subprocess.Popen([CHROME, '--headless=new', '--disable-gpu', '--no-first-run',
-                      '--no-default-browser-check', '--use-mock-keychain', f'--remote-debugging-port={port}',
-                      f'--user-data-dir={profile}', '--window-size=1400,1000', 'about:blank'],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    subprocess.Popen(
+        build_headless_chrome_args(port, profile, use_mock_keychain=True),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
     for _ in range(100):
         try:
             endpoint('/json/version', port)

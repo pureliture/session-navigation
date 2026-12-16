@@ -26,6 +26,8 @@ import urllib.request
 
 import websockets
 
+from chrome_bin import build_headless_chrome_args
+
 ROOT = Path("/tmp/sn-rapid-switch")
 RESULTS = Path("/tmp/sn-rapid-results")
 PASEO_HOME = ROOT / "home"
@@ -36,7 +38,6 @@ PLUGIN = Path(__file__).resolve().parents[2] / "paseo-plugin"
 LISTEN_ADDR = "127.0.0.1:17689"
 BASE_URL = "http://127.0.0.1:17689/"
 CDP_PORT = 19329
-CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 WORKSPACE_ID = "wks_6e914dd0930622d7"
 PROJECT_ID = "prj_64b1a7ce436dfcc7"
@@ -216,7 +217,11 @@ def start_daemon():
             fp = PASEO_HOME / name
             if fp.is_file():
                 text += fp.read_text(errors="replace")
-        if "Agent registry loaded" in text and "Server listening" in text and health_ok():
+        plugin_loaded = any(
+            '"pluginId":"paseo-plugin"' in line and ('"msg":"Loaded plugin"' in line or "Plugin ready" in line)
+            for line in text.splitlines()
+        )
+        if "Agent registry loaded" in text and "Server listening" in text and plugin_loaded and health_ok():
             return proc, log_fp, env
         time.sleep(0.25)
     raise RuntimeError("sandbox daemon did not become healthy")
@@ -225,9 +230,7 @@ def start_daemon():
 def start_chrome():
     CHROME_PROFILE.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
-        [CHROME, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-         f"--remote-debugging-port={CDP_PORT}", f"--user-data-dir={CHROME_PROFILE}",
-         "--window-size=1400,1000", "about:blank"],
+        build_headless_chrome_args(CDP_PORT, CHROME_PROFILE),
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
     )
     for _ in range(100):
@@ -552,6 +555,26 @@ async def detach_probe(cdp: CDP):
       try { document.removeEventListener('scroll', x.scrollListener, true); } catch (e) {}
       return true; })()""")
 
+async def allow_plugin_if_prompted(cdp: CDP) -> bool:
+    clicked = False
+    for _ in range(3):
+        found = await cdp.js(f"""(() => {{
+            if (!document.body || !/Allow plugin in this app|플러그인.*허용/i.test(document.body.innerText)) return false;
+            const btn = Array.from(document.querySelectorAll('button,[role=button]')).find(e => {{
+                const t = (e.textContent || '').trim();
+                const r = e.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && /^(Allow|허용)$/i.test(t);
+            }});
+            return btn ? ({CLICK_JS})(btn) : false;
+        }})()""")
+        if found:
+            clicked = True
+            await asyncio.sleep(0.8)
+        else:
+            break
+    return clicked
+
+
 async def setup(cdp: CDP, server_id: str, report: dict):
     await cdp.call("Page.navigate", url=BASE_URL)
     await wait_for(cdp, "(document.body && (document.body.innerText.includes('Sandbox Rapid Outline') || Array.from(document.querySelectorAll('button,[role=button]')).some(e=>/연결|Connect/i.test(e.textContent.trim()))))", 15)
@@ -561,17 +584,29 @@ async def setup(cdp: CDP, server_id: str, report: dict):
     ws_url = f"{BASE_URL}h/{server_id}/workspace/{WORKSPACE_ID}"
     await cdp.call("Page.navigate", url=ws_url)
     await wait_for(cdp, "document.body && document.body.innerText.length > 100", 15)
+    report["setup"]["plugin_allowed"] = await allow_plugin_if_prompted(cdp)
     report["setup"]["workspace"] = await ensure_workspace_expanded(cdp)
     sel_a = await select_session(cdp, TITLE_A)
     report["setup"]["selected_a"] = sel_a
     await asyncio.sleep(1.0)
-    if not await cdp.js("!!document.querySelector('[aria-label=\"Refresh outline\"]')"):
-        await click_box(cdp, "Array.from(document.querySelectorAll('button,[role=button]')).find(e=>/사이드 패널 열기|Open (right )?sidebar|Open side panel/i.test((e.getAttribute('aria-label')||'')+' '+(e.getAttribute('title')||'')))")
+    await allow_plugin_if_prompted(cdp)
+    for _ in range(3):
+        if await cdp.js("!!document.querySelector('[aria-label=\"Refresh outline\"]')"):
+            break
+        if await allow_plugin_if_prompted(cdp):
+            report["setup"]["plugin_allowed"] = True
+            await asyncio.sleep(1.0)
+        await click_box(cdp, "Array.from(document.querySelectorAll('button,[role=button]')).find(e=>/사이드 패널 열기|Open (right |Explorer )?sidebar|Open side panel/i.test((e.getAttribute('aria-label')||'')+' '+(e.getAttribute('title')||'')))")
         await asyncio.sleep(0.8)
         await click_box(cdp, "Array.from(document.querySelectorAll('button,[role=button]')).find(e=>{let r=e.getBoundingClientRect();return r.x>900&&r.y<80&&/새 탭|New tab/i.test((e.getAttribute('aria-label')||'')+' '+(e.getAttribute('title')||'')+' '+e.textContent)})")
         await asyncio.sleep(0.6)
         await click_box(cdp, "Array.from(document.querySelectorAll('*')).filter(e=>e.children.length===0&&e.textContent.trim()==='Session navigation').at(-1)")
         await asyncio.sleep(1.2)
+        if await allow_plugin_if_prompted(cdp):
+            report["setup"]["plugin_allowed"] = True
+            await asyncio.sleep(1.0)
+        if await wait_for(cdp, f"!!({FIND_SCROLLER}) && !!({PANEL})", 5):
+            break
     ready = await wait_for(cdp, f"!!({FIND_SCROLLER}) && !!({PANEL})", 15)
     report["setup"]["outline_ready"] = bool(ready)
     report["setup"]["url"] = await cdp.js("location.href")
