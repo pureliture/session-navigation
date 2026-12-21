@@ -1885,7 +1885,6 @@ async function navigate(
       version,
       options,
       failure,
-      restoreRef,
       targetIdx: rowPositionIndex(rows, row),
       seekGap,
       restoreUnlessProgress,
@@ -1903,7 +1902,6 @@ async function seekToRowInChat(input: {
   version: number;
   options: NavigationOptions;
   failure?: ChatNavigationFailure;
-  restoreRef?: { fn?: () => void };
   targetIdx: number;
   seekGap: { initial: number | null; best: number };
   restoreUnlessProgress: () => void;
@@ -1916,7 +1914,6 @@ async function seekToRowInChat(input: {
     version,
     options,
     failure,
-    restoreRef,
     targetIdx,
     seekGap,
     restoreUnlessProgress,
