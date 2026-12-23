@@ -69,13 +69,15 @@ paseo plugin ls
 
 Installing the OMP extension registers `manage_context` (alongside `hide_context`, `summarize_context`, `list_context_items`, and `unhide_context`) and adds the interactive `/manage-context` TUI overlay.
 
-Tested with `@oh-my-pi/pi-coding-agent` **18.18.3** and **Bun 1.4.4** (requires Bun **>=1.4.4**):
+Tested with `@oh-my-pi/pi-coding-agent` **18.18.3** and **Bun 1.4.4** (requires Bun **>=1.4.4**).
+
+The SQLite version actually loaded by OMP must be **3.51.3 or newer**; this minimum also applies when the state DB is in DELETE mode. On macOS, Bun uses the system SQLite by default, and installing a separate SQLite executable alone does not change the loaded SQLite version. See [the OMP installation guide](packages/omp/README.md#install) for details.
 
 ```bash
 omp plugin install @pureliterature/manage-context-omp
 ```
 
-For development or before npm publication, build and install from a checkout:
+For development, build and install from a checkout:
 
 ```bash
 (cd packages/omp && bun install)
@@ -224,7 +226,7 @@ Canonical Python sources stay in `src/session_navigation/` and `adapters/hermes/
 
 ## Distribution and publication
 
-The Paseo npm package is at **0.1.1**, the Hermes catalog entry is at **0.1.0**, and the OMP package is at **0.1.3** in this repository (`latest` on npm is **0.1.2** until `0.1.3` is published). Release only a reviewed, merged commit; there is no automated GitHub Actions publishing workflow.
+The Paseo npm package is at **0.1.1**, and the Hermes catalog entry is at **0.1.0**. The [OMP npm package page](https://www.npmjs.com/package/@pureliterature/manage-context-omp) is the reference for the latest published OMP release. Release only a reviewed, merged commit; there is no automated GitHub Actions publishing workflow.
 
 | Host | Distribution channel | Install command |
 | --- | --- | --- |

@@ -172,6 +172,12 @@ synthetic scroll/wheel 이벤트)로 older-history pagination을 유도하는 �
 `@oh-my-pi/pi-coding-agent` **18.18.3**, Bun **1.4.4**에서 검증했습니다.
 Bun 최소 요구 버전은 검증된 최저 버전인 **1.4.4**입니다.
 
+OMP가 실제로 로드하는 SQLite 버전은 **3.51.3 이상**이어야 하며, 이 최소 버전은
+상태 DB가 DELETE 모드일 때도 적용됩니다. macOS에서 Bun은 기본적으로 시스템 SQLite를
+사용하므로, 별도 SQLite 실행 파일을 설치하는 것만으로는 로드되는 SQLite 버전이
+바뀌지 않습니다. 자세한 방법은 [OMP 설치 안내](../packages/omp/README.md#install)를
+참고하세요.
+
 ```bash
 omp plugin install @pureliterature/manage-context-omp
 ```
@@ -349,8 +355,8 @@ Python 패키지는 wheel/sdist가 빌드되지만 PyPI 게시 자동화는 아�
 
 ## 배포 / 게시 현황
 
-Paseo npm 패키지는 **0.1.1**, Hermes 카탈로그 항목은 **0.1.0**, 저장소의
-OMP 패키지는 **0.1.3**(npm `latest`는 **0.1.2**)입니다. 자동 게시 워크플로는 없습니다.
+Paseo npm 패키지는 **0.1.1**, Hermes 카탈로그 항목은 **0.1.0**입니다.
+OMP의 최신 배포 버전은 [npm 패키지 페이지](https://www.npmjs.com/package/@pureliterature/manage-context-omp)를 기준으로 확인하세요. 자동 게시 워크플로는 없습니다.
 
 - **OMP:** npm `@pureliterature/manage-context-omp` (`omp plugin install @pureliterature/manage-context-omp`).
 - **Paseo:** [Paseo 레지스트리 `pureliture/session-navigation`](https://paseo.sh/plugins/pureliture/session-navigation) (`paseo plugin add pureliture/session-navigation`) 및 npm `@pureliterature/session-navigation-paseo@0.1.1`. MIT LICENSE와 내장 Worker가 포함됩니다.
